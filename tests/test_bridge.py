@@ -656,6 +656,37 @@ sys.exit(1)
         )
         self.assertEqual(self.bridge.normalize_prose_wrapping(message), message)
 
+    def long_url(self):
+        query = "&".join(f"p{i}=" + ("AbC9_-x" * 6) for i in range(10))
+        return "https://auth.example.com/oauth/authorize?" + query
+
+    def hard_wrap(self, text, width=108):
+        return "\n".join(text[i:i + width] for i in range(0, len(text), width))
+
+    def test_a_hard_wrapped_url_on_its_own_line_is_rejoined_without_spaces(self):
+        url = self.long_url()
+        self.assertGreater(len(url), 400)
+        message = "Open this link to sign in:\n\n" + self.hard_wrap(url) + "\n\nThen come back here."
+        self.assertEqual(self.bridge.normalize_prose_wrapping(message),
+                         "Open this link to sign in:\n\n" + url + "\n\nThen come back here.")
+
+    def test_a_url_cut_mid_line_inside_prose_is_rejoined_without_a_space(self):
+        url = self.long_url()
+        lead = "Please open the sign in page in your browser now and approve it there: "
+        wrapped = self.hard_wrap(lead + url + " and tell me when it is done so I can carry on with the setup.")
+        out = self.bridge.normalize_prose_wrapping(wrapped)
+        self.assertIn(url, out)
+        self.assertNotIn("\n", out)
+
+    def test_word_wrapped_prose_still_gets_its_spaces(self):
+        line = "This is ordinary prose that a terminal wrapped at a word boundary, nothing long in it"
+        self.assertEqual(self.bridge.normalize_prose_wrapping(line + "\nand it carries on here with more words."),
+                         line + " and it carries on here with more words.")
+
+    def test_a_hash_or_token_cut_by_the_wrap_is_whole_again_even_in_short_runs(self):
+        token = "f" * 60 + "0123456789" * 9
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(token, 80)), token)
+
     def test_preserves_json_logs_and_unfenced_commands(self):
         message = (
             '{"message":"A long JSON record with all sorts of content and spacing"}\n'

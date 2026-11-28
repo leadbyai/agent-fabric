@@ -951,6 +951,68 @@ def is_hermes_pane(known: dict, session: str, pane_id: str) -> bool:
     return str(agent.get("agent") or "") == "hermes"
 
 
+def wrap_width(lines: list[str]) -> int:
+    return max((len(line.rstrip()) for line in lines), default=0)
+
+
+def splits_a_token(previous: str, line: str, run: list[str]) -> bool:
+    """Was the break between these two lines cut through one unbroken token (a URL, a hash)?
+
+    A word wrap breaks at a space, so the line before it stops short of the full width or ends a word.
+    A hard wrap fills the line to the width and cuts a token that is too long to move: a URL, a path,
+    a hash. Ordinary words are never that long, so only those join without a space.
+    """
+    if len(previous.rstrip()) < wrap_width(run) or previous.endswith((" ", "\t")) or line[:1].isspace():
+        return False
+    last = previous.split()[-1] if previous.split() else ""
+    return "://" in last or len(last) >= 30
+
+
+def rejoin_cut_tokens(text: str) -> str:
+    """Make whole again any token (a URL, a hash) a terminal hard-wrapped, outside fenced code.
+
+    Claude Code draws code blocks without their fences, so a URL in one reaches us as full-width
+    rows. Each paragraph's wrap width is its longest line; a row filled to it whose break cuts a
+    long token joins the next row with nothing between them.
+    """
+    if "\n" not in text:
+        return text
+    fence = re.compile(r'^\s{0,3}(`{3,}|~{3,})')
+    out: list[str] = []
+    paragraph: list[str] = []
+    fenced = ""
+
+    def close() -> None:
+        if paragraph:
+            kept = [paragraph[0]]
+            for previous, line in zip(paragraph, paragraph[1:]):
+                if splits_a_token(previous, line, paragraph):
+                    kept[-1] = kept[-1].rstrip() + line.strip()
+                else:
+                    kept.append(line)
+            out.extend(kept)
+            paragraph.clear()
+
+    for line in text.split("\n"):
+        marker = fence.match(line)
+        if fenced:
+            out.append(line)
+            if marker and marker.group(1)[0] == fenced:
+                fenced = ""
+            continue
+        if marker:
+            close()
+            fenced = marker.group(1)[0]
+            out.append(line)
+        elif not line.strip():
+            close()
+            out.append(line)
+        else:
+            paragraph.append(line)
+    close()
+    return "\n".join(out)
+
+
 def normalize_prose_wrapping(text: str) -> str:
     """Undo apparent terminal-style wrapping in ordinary prose only.
 
@@ -958,6 +1020,7 @@ def normalize_prose_wrapping(text: str) -> str:
     then wraps those already-broken lines again. Only reflow sufficiently long,
     clearly prose-like runs; keep Markdown layout and ambiguous text verbatim.
     """
+    text = rejoin_cut_tokens(text)
     if "\n" not in text:
         return text
 
