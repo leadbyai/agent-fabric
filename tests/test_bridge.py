@@ -715,6 +715,16 @@ sys.exit(1)
         row = "x" * 50 + "https://example.com/" + "p" * 40
         self.assertEqual(self.bridge.normalize_prose_wrapping(row + "\ntail", width=None), row + "\ntail")
 
+    def test_health_states_the_file_limits_openbot_sends_within(self):
+        handler = self.bridge.Handler.__new__(self.bridge.Handler)
+        handler.path = "/health"
+        sent = {}
+        handler.json_response = lambda status, body: sent.update(status=status, body=body)
+        handler.do_GET()
+        self.assertEqual(sent["status"], 200)
+        self.assertEqual(sent["body"]["files"], {"max_count": 4, "max_bytes": 25 * 1024 * 1024,
+                                                 "max_total": 32 * 1024 * 1024})
+
     def test_preserves_json_logs_and_unfenced_commands(self):
         message = (
             '{"message":"A long JSON record with all sorts of content and spacing"}\n'
