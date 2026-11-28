@@ -955,20 +955,65 @@ def wrap_width(lines: list[str]) -> int:
     return max((len(line.rstrip()) for line in lines), default=0)
 
 
-def splits_a_token(previous: str, line: str, run: list[str]) -> bool:
-    """Was the break between these two lines cut through one unbroken token (a URL, a hash)?
+# A hard-wrapped row fills the pane to within the agent's own margin: Claude Code leaves 2 columns
+# (108 in a 110-column pane), the Hermes TUI 4 once its frame is stripped (116 in 120).
+TOKEN_ROW_MARGIN = 4
+# A row that starts a new item is never the tail of a cut token.
+NEW_ITEM = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|>|\|)|^\s*[A-Za-z][A-Za-z0-9+.-]*://")
 
-    A word wrap breaks at a space, so the line before it stops short of the full width or ends a word.
-    A hard wrap fills the line to the width and cuts a token that is too long to move: a URL, a path,
-    a hash. Ordinary words are never that long, so only those join without a space.
+
+def splits_a_token(previous: str, line: str, run: list[str], width: int | None = None) -> bool:
+    """Was the break between these two rows cut through one unbroken token (a URL, a hash)?
+
+    A word wrap breaks at a space; a hard wrap fills the row and cuts a token too long to move.
+    With the pane's real width, a row counts as full only within the agent's margin of it. Without
+    it, only a run with at least two rows at one width of 100+ columns counts (a lone long link or a
+    hash list is never joined to the next line). Either way the previous row must end in a long token.
     """
-    if len(previous.rstrip()) < wrap_width(run) or previous.endswith((" ", "\t")) or line[:1].isspace():
+    body = previous.rstrip()
+    if not body or not line.strip() or NEW_ITEM.match(line):
         return False
-    last = previous.split()[-1] if previous.split() else ""
+    if width:
+        if not width - TOKEN_ROW_MARGIN <= len(body) <= width:
+            return False
+    else:
+        widest = wrap_width(run)
+        if (widest < 100 or len(body) != widest or line[:1].isspace() or
+                sum(1 for row in run if len(row.rstrip()) == widest) < 2):
+            return False
+    last = body.split()[-1]
     return "://" in last or len(last) >= 30
 
 
-def rejoin_cut_tokens(text: str) -> str:
+def soft_wrapped(previous: str, line: str, width: int | None) -> bool:
+    """Could a word wrap have broken here? Never after a link, a hash or a path, nor before one,
+    and (with the pane width) only when the next word would not have fitted on the row."""
+    body = previous.rstrip()
+    words = line.split()
+    if not body or not words:
+        return False
+    last, first = body.split()[-1], words[0]
+    if "://" in last or len(last) >= 30 or "://" in first or first.startswith(("/", "~/")) or len(first) >= 30:
+        return False
+    if width and len(body) + 1 + len(first) <= width - TOKEN_ROW_MARGIN:
+        return False
+    return True
+
+
+def pane_width(session: str, pane_id: str) -> int | None:
+    """The pane's terminal width in columns (Herdr `pane layout`), or None when it can't be read."""
+    try:
+        layout = json.loads(command("pane", "layout", "--pane", pane_id, session=session)).get("result", {}).get("layout", {})
+        for pane in layout.get("panes", []):
+            if pane.get("pane_id") == pane_id:
+                width = pane.get("rect", {}).get("width")
+                return width if isinstance(width, int) and 20 <= width <= 1000 else None
+    except Exception:  # best effort: without the width the conservative rule applies
+        return None
+    return None
+
+
+def rejoin_cut_tokens(text: str, width: int | None = None) -> str:
     """Make whole again any token (a URL, a hash) a terminal hard-wrapped, outside fenced code.
 
     Claude Code draws code blocks without their fences, so a URL in one reaches us as full-width
@@ -986,7 +1031,7 @@ def rejoin_cut_tokens(text: str) -> str:
         if paragraph:
             kept = [paragraph[0]]
             for previous, line in zip(paragraph, paragraph[1:]):
-                if splits_a_token(previous, line, paragraph):
+                if splits_a_token(previous, line, paragraph, width):
                     kept[-1] = kept[-1].rstrip() + line.strip()
                 else:
                     kept.append(line)
@@ -1013,14 +1058,14 @@ def rejoin_cut_tokens(text: str) -> str:
     return "\n".join(out)
 
 
-def normalize_prose_wrapping(text: str) -> str:
+def normalize_prose_wrapping(text: str, width: int | None = None) -> str:
     """Undo apparent terminal-style wrapping in ordinary prose only.
 
     Herdr may return literal newlines in what is visually one paragraph. OpenBot
     then wraps those already-broken lines again. Only reflow sufficiently long,
     clearly prose-like runs; keep Markdown layout and ambiguous text verbatim.
     """
-    text = rejoin_cut_tokens(text)
+    text = rejoin_cut_tokens(text, width)
     if "\n" not in text:
         return text
 
@@ -1037,12 +1082,22 @@ def normalize_prose_wrapping(text: str) -> str:
     fence_length = 0
     in_structured_block = False
 
-    def flush() -> None:
-        if (len(pending) > 1 and len(pending[0]) >= 60 and
-                all(len(re.findall(r"[A-Za-z]+", line)) >= 4 for line in pending)):
-            output.append(" ".join(line.strip() for line in pending))
+    def reflow(run: list[str]) -> None:
+        if (len(run) > 1 and len(run[0]) >= 60 and
+                all(len(re.findall(r"[A-Za-z]+", line)) >= 4 for line in run)):
+            output.append(" ".join(line.strip() for line in run))
         else:
-            output.extend(pending)
+            output.extend(run)
+
+    def flush() -> None:
+        # A run is reflowed only between rows a word wrap could have made; a list of links, hashes
+        # or paths keeps its line breaks.
+        start = 0
+        for index in range(1, len(pending)):
+            if not soft_wrapped(pending[index - 1], pending[index], width):
+                reflow(pending[start:index])
+                start = index
+        reflow(pending[start:])
         pending.clear()
 
     for line in text.split("\n"):
@@ -1528,7 +1583,7 @@ class Handler(BaseHTTPRequestHandler):
                 reply = extract_reply(transcript, marker_id)
                 if is_hermes_pane(initial_agent, session, pane_id):
                     reply = strip_tui_frame(reply)
-                return normalize_prose_wrapping(reply)
+                return normalize_prose_wrapping(reply, pane_width(session, pane_id))
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 screen = pane_screen(session, pane_id)
                 shown = activity_line.signed_out(screen) if screen else None

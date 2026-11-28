@@ -685,7 +685,35 @@ sys.exit(1)
 
     def test_a_hash_or_token_cut_by_the_wrap_is_whole_again_even_in_short_runs(self):
         token = "f" * 60 + "0123456789" * 9
-        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(token, 80)), token)
+        # Claude Code leaves a 2-column margin: 80-column rows in an 82-column pane.
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(token, 80), width=82), token)
+
+    def test_a_two_row_url_is_rejoined_when_the_pane_width_is_known(self):
+        url = "https://auth.example.com/cb?" + "state=" + "Zx9_" * 30
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(url, 108), width=110), url)
+        # A Hermes TUI row is 4 short of the pane once its frame is stripped.
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(url, 116), width=120), url)
+
+    def assert_untouched(self, message):
+        for width in (None, 110, 120):
+            self.assertEqual(self.bridge.normalize_prose_wrapping(message, width=width), message, width)
+
+    def test_two_links_on_consecutive_lines_stay_apart(self):
+        self.assert_untouched("https://a.example/x/" + "seg/" * 15 + "end\nhttps://b.example/y")
+
+    def test_a_hash_list_stays_apart(self):
+        self.assert_untouched("bridge.py " + "a1" * 32 + "\nledger " + "8e" * 32 + "\nfiles " + "c7" * 32)
+
+    def test_list_items_after_a_long_link_stay_apart(self):
+        self.assert_untouched("- see https://docs.example.com/" + "deep/" * 14 + "page\n- other item\n- third item")
+
+    def test_a_path_list_stays_apart(self):
+        self.assert_untouched("/opt/openbot-herdr-bridge/" + "dir/" * 12 + "bridge.py\n/etc/openbot-herdr-bridge/config.env")
+
+    def test_a_lone_full_row_without_the_width_is_left_alone(self):
+        # Without the pane width only a run of two or more full rows is trusted.
+        row = "x" * 50 + "https://example.com/" + "p" * 40
+        self.assertEqual(self.bridge.normalize_prose_wrapping(row + "\ntail", width=None), row + "\ntail")
 
     def test_preserves_json_logs_and_unfenced_commands(self):
         message = (
