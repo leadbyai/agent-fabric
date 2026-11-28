@@ -1165,7 +1165,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self.json_response(200, {"ok": True, "version": "0.7.0", "mode": "multi-agent",
                                      "busy_wait_enabled": BUSY_WAIT_SECONDS > 0,
-                                     "model_control": {"read": True, "switch": MODEL_SWITCH}})
+                                     "model_control": {"read": True, "switch": MODEL_SWITCH},
+                                     # What one message may carry, so OpenBot sends files only within it.
+                                     "files": {"max_count": MAX_FILES, "max_bytes": MAX_INBOUND_FILE_SIZE,
+                                               "max_total": MAX_INBOUND_TOTAL}})
             return
         # Public capability links do not carry the gateway's broad bearer
         # credential. Possession of a 256-bit random path is the only grant.
