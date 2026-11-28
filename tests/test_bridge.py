@@ -656,6 +656,65 @@ sys.exit(1)
         )
         self.assertEqual(self.bridge.normalize_prose_wrapping(message), message)
 
+    def long_url(self):
+        query = "&".join(f"p{i}=" + ("AbC9_-x" * 6) for i in range(10))
+        return "https://auth.example.com/oauth/authorize?" + query
+
+    def hard_wrap(self, text, width=108):
+        return "\n".join(text[i:i + width] for i in range(0, len(text), width))
+
+    def test_a_hard_wrapped_url_on_its_own_line_is_rejoined_without_spaces(self):
+        url = self.long_url()
+        self.assertGreater(len(url), 400)
+        message = "Open this link to sign in:\n\n" + self.hard_wrap(url) + "\n\nThen come back here."
+        self.assertEqual(self.bridge.normalize_prose_wrapping(message),
+                         "Open this link to sign in:\n\n" + url + "\n\nThen come back here.")
+
+    def test_a_url_cut_mid_line_inside_prose_is_rejoined_without_a_space(self):
+        url = self.long_url()
+        lead = "Please open the sign in page in your browser now and approve it there: "
+        wrapped = self.hard_wrap(lead + url + " and tell me when it is done so I can carry on with the setup.")
+        out = self.bridge.normalize_prose_wrapping(wrapped)
+        self.assertIn(url, out)
+        self.assertNotIn("\n", out)
+
+    def test_word_wrapped_prose_still_gets_its_spaces(self):
+        line = "This is ordinary prose that a terminal wrapped at a word boundary, nothing long in it"
+        self.assertEqual(self.bridge.normalize_prose_wrapping(line + "\nand it carries on here with more words."),
+                         line + " and it carries on here with more words.")
+
+    def test_a_hash_or_token_cut_by_the_wrap_is_whole_again_even_in_short_runs(self):
+        token = "f" * 60 + "0123456789" * 9
+        # Claude Code leaves a 2-column margin: 80-column rows in an 82-column pane.
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(token, 80), width=82), token)
+
+    def test_a_two_row_url_is_rejoined_when_the_pane_width_is_known(self):
+        url = "https://auth.example.com/cb?" + "state=" + "Zx9_" * 30
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(url, 108), width=110), url)
+        # A Hermes TUI row is 4 short of the pane once its frame is stripped.
+        self.assertEqual(self.bridge.normalize_prose_wrapping(self.hard_wrap(url, 116), width=120), url)
+
+    def assert_untouched(self, message):
+        for width in (None, 110, 120):
+            self.assertEqual(self.bridge.normalize_prose_wrapping(message, width=width), message, width)
+
+    def test_two_links_on_consecutive_lines_stay_apart(self):
+        self.assert_untouched("https://a.example/x/" + "seg/" * 15 + "end\nhttps://b.example/y")
+
+    def test_a_hash_list_stays_apart(self):
+        self.assert_untouched("bridge.py " + "a1" * 32 + "\nledger " + "8e" * 32 + "\nfiles " + "c7" * 32)
+
+    def test_list_items_after_a_long_link_stay_apart(self):
+        self.assert_untouched("- see https://docs.example.com/" + "deep/" * 14 + "page\n- other item\n- third item")
+
+    def test_a_path_list_stays_apart(self):
+        self.assert_untouched("/opt/openbot-herdr-bridge/" + "dir/" * 12 + "bridge.py\n/etc/openbot-herdr-bridge/config.env")
+
+    def test_a_lone_full_row_without_the_width_is_left_alone(self):
+        # Without the pane width only a run of two or more full rows is trusted.
+        row = "x" * 50 + "https://example.com/" + "p" * 40
+        self.assertEqual(self.bridge.normalize_prose_wrapping(row + "\ntail", width=None), row + "\ntail")
+
     def test_preserves_json_logs_and_unfenced_commands(self):
         message = (
             '{"message":"A long JSON record with all sorts of content and spacing"}\n'
