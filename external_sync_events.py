@@ -70,8 +70,10 @@ class ImportEvent:
 class TranscriptState:
     """State must be persisted along with the watcher cursor after an ACK.
 
-    True means the current Claude turn originated in OpenBot. Its response is
-    already visible there and therefore must not be imported a second time.
+    True means the current Claude turn was not started by a person typing in the
+    terminal: it originated in OpenBot (its response is already visible there and
+    must not be imported a second time), or it was started by another session, a
+    background event or anything else that cannot be shown to be a person.
     """
 
     suppress_openbot_turn: bool = False
@@ -106,6 +108,41 @@ def _user_text(record: dict[str, Any]) -> str | None:
         return None
     content = message.get("content")
     return content if isinstance(content, str) else None
+
+
+# What another session, a background task or the harness puts into an agent's prompt. A turn that opens
+# with one of these was not started by a person, so neither it nor the agent's reply is mirrored.
+_NOT_A_PERSON_PREFIXES = (
+    "another claude session sent a message",
+    "<cross-session-message",
+    "<task-notification>",
+    "[system notification",
+    "this session is being continued from a previous conversation",
+)
+_NOT_A_PERSON_ORIGINS = ("peer", "task-notification")
+_SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL | re.IGNORECASE)
+
+
+def _person_text(record: dict[str, Any], content: str) -> str | None:
+    """The prompt as a person typed it, or None when the record cannot be shown to be one.
+
+    Fails closed: only a record the CLI marks as typed (or queued) by a human, that is not
+    harness metadata or a compaction summary, and whose text is not a peer message, background
+    event or system reminder, counts as a person."""
+    origin = record.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "human":
+        return None
+    if record.get("isMeta") or record.get("isCompactSummary") or record.get("isVisibleInTranscriptOnly"):
+        return None
+    if record.get("promptSource") not in ("typed", "queued"):
+        return None
+    body = _SYSTEM_REMINDER.sub("", content).strip()
+    if not body:
+        return None
+    head = body[:400].lower()
+    if head.startswith(_NOT_A_PERSON_PREFIXES) or "<cross-session-message" in head:
+        return None
+    return content
 
 
 def classify_claude_records(
@@ -152,22 +189,12 @@ def classify_claude_records(
             if content is None:
                 continue  # tool_result and attachments are never mirrored
 
-            origin = record.get("origin")
-            source = record.get("promptSource")
-            if isinstance(origin, dict) and origin.get("kind") == "peer":
-                yield ImportEvent(
-                    id=_message_id(session_id, uuid, "peer"),
-                    source_uuid=uuid,
-                    session_id=session_id,
-                    kind="peer",
-                    sender="Peer agent",
-                    timestamp=timestamp,
-                    content=redact_content(content).strip() or "Received agent message",
-                )
-                continue
-            if not isinstance(origin, dict) or origin.get("kind") != "human":
-                continue
-            if record.get("isMeta") or source not in ("typed", "queued"):
+            if _person_text(record, content) is None:
+                # Another session's message, a background event, a reminder, a compaction summary or
+                # anything whose origin cannot be told: never mirrored, and neither is the agent's
+                # reply to it, up to the next person's prompt.
+                state.suppress_openbot_turn = True
+                openbot_ancestors[uuid] = True
                 continue
 
             if _OPENBOT_MARKER.search(content) or "[OpenBot pilot request " in content:
