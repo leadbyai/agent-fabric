@@ -43,9 +43,10 @@ DENY_SESSIONS=""
 DISCOVERY_SHA256=""
 VERIFY_TOKEN_FILE=""
 OPENBOT_BROWSER_URL=""
+INSTANCE=""
 
 usage() {
-  printf 'Usage: sudo bash install.sh --user USER --sessions NAME[,NAME] --roots DIR[:DIR] [--artifact-mode inline|signed_url --public-origin https://AGENT-HOST] [--legacy-target NAME --legacy-workdir DIR] [--token-file PATH] [--port 8766] [--busy-wait-seconds 600] [--recovery-seconds 600] [--source-dir DIR [--expect-bridge-sha256 HEX] [--expect-ledger-sha256 HEX] [--expect-extra-sha256 MODULE.py=HEX ...]] [--bind 127.0.0.1|TAILSCALE-IP] [--token-file PATH | --token-sha256 HEX] [--route-token-sha256 SESSION/PANE=HEX ... [--route-tokens-only]] [--sessions auto --deny-sessions NAME[,NAME]] [--discovery-token-sha256 HEX] [--openbot-browser-url https://OPENBOT-HOST/api/agent-fabric/browser] [--no-start]\n'
+  printf 'Usage: sudo bash install.sh --user USER --sessions NAME[,NAME] --roots DIR[:DIR] [--artifact-mode inline|signed_url --public-origin https://AGENT-HOST] [--legacy-target NAME --legacy-workdir DIR] [--token-file PATH] [--port 8766] [--busy-wait-seconds 600] [--recovery-seconds 600] [--source-dir DIR [--expect-bridge-sha256 HEX] [--expect-ledger-sha256 HEX] [--expect-extra-sha256 MODULE.py=HEX ...]] [--bind 127.0.0.1|TAILSCALE-IP] [--token-file PATH | --token-sha256 HEX] [--route-token-sha256 SESSION/PANE=HEX ... [--route-tokens-only]] [--sessions auto --deny-sessions NAME[,NAME]] [--discovery-token-sha256 HEX] [--openbot-browser-url https://OPENBOT-HOST/api/agent-fabric/browser] [--instance NAME] [--no-start]\n'
 }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -78,7 +79,7 @@ esac
 
 while (($#)); do
   case "$1" in
-    --user|--sessions|--roots|--legacy-target|--legacy-workdir|--token-file|--port|--busy-wait-seconds|--recovery-seconds|--source-dir|--public-origin|--artifact-mode|--bind|--token-sha256|--route-token-sha256|--expect-bridge-sha256|--expect-ledger-sha256|--expect-extra-sha256|--deny-sessions|--discovery-token-sha256|--verify-token-file|--openbot-browser-url)
+    --user|--sessions|--roots|--legacy-target|--legacy-workdir|--token-file|--port|--busy-wait-seconds|--recovery-seconds|--source-dir|--public-origin|--artifact-mode|--bind|--token-sha256|--route-token-sha256|--expect-bridge-sha256|--expect-ledger-sha256|--expect-extra-sha256|--deny-sessions|--discovery-token-sha256|--verify-token-file|--openbot-browser-url|--instance)
       (($# >= 2)) || die "Missing value for $1"
       case "$1" in
         --user) RUN_USER="$2" ;;
@@ -103,6 +104,7 @@ while (($#)); do
         --deny-sessions) DENY_SESSIONS="$2" ;;
         --discovery-token-sha256) DISCOVERY_SHA256="$2" ;;
         --verify-token-file) VERIFY_TOKEN_FILE="$2" ;;
+        --instance) INSTANCE="$2" ;;
       esac
       shift 2 ;;
     --no-start) SKIP_START=1; shift ;;
@@ -116,6 +118,9 @@ done
 [[ "$RUN_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Specify a valid --user"
 id -u "$RUN_USER" >/dev/null 2>&1 || die "User $RUN_USER does not exist"
 [[ "$GATEWAY_PORT" =~ ^[0-9]{4,5}$ ]] || die "Invalid port"
+# A named instance is a second gateway beside the default one (for example for another user's Herdr):
+# its own unit, code, config and state paths, so installing it never touches the default gateway.
+[[ -z "$INSTANCE" || "$INSTANCE" =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die "--instance must be lowercase letters, digits and dashes (at most 31), starting with a letter"
 ((GATEWAY_PORT >= 1024 && GATEWAY_PORT <= 65535)) || die "Invalid port"
 [[ "$BUSY_WAIT_SECONDS" =~ ^[0-9]{1,4}$ ]] || die "Invalid busy wait"
 [[ "$RECOVERY_SECONDS" =~ ^[0-9]{1,4}$ ]] || die "Invalid recovery wait"
@@ -147,6 +152,25 @@ if [[ "$BIND_HOST" != "127.0.0.1" ]]; then
     || die "--bind must be 127.0.0.1 or a Tailscale 100.64.0.0/10 address"
   ip -o -4 addr show | awk '{print $4}' | cut -d/ -f1 | grep -qx "$BIND_HOST" || die "--bind $BIND_HOST is not an address of this host"
 fi
+APP_BASE="/opt/openbot-herdr-bridge"
+CONF_BASE="/etc/openbot-herdr-bridge"
+STATE_BASE="/var/lib/openbot-herdr-gateway"
+UNIT_DIR="/etc/systemd/system"
+SERVICE_NAME="openbot-herdr-gateway${INSTANCE:+-$INSTANCE}"
+APP_DIR="$APP_BASE${INSTANCE:+-$INSTANCE}"
+CONF_DIR="$CONF_BASE${INSTANCE:+-$INSTANCE}"
+STATE_DIR="$STATE_BASE${INSTANCE:+-$INSTANCE}"
+ARTIFACT_DIR="$STATE_DIR/artifacts"
+UNIT_FILE="$UNIT_DIR/$SERVICE_NAME.service"
+# Two gateways on one address and port would fight for it: refuse a port another installed instance uses.
+for other in "$CONF_BASE"/config.env "$CONF_BASE"-*/config.env; do
+  [[ -f "$other" && "$other" != "$CONF_DIR/config.env" ]] || continue
+  other_port="$(sed -n 's/^OPENBOT_BRIDGE_PORT=//p' "$other" | tail -n 1)"
+  other_host="$(sed -n 's/^OPENBOT_BRIDGE_HOST=//p' "$other" | tail -n 1)"
+  if [[ "$other_port" == "$GATEWAY_PORT" && ( "$other_host" == "$BIND_HOST" || "$other_host" == 0.0.0.0 || "$BIND_HOST" == 0.0.0.0 ) ]]; then
+    die "Port $GATEWAY_PORT on $BIND_HOST is already used by the gateway configured in $other"
+  fi
+done
 # Credentials: the bridge-wide token file (default), a bridge-wide SHA-256, or per-agent SHA-256s.
 [[ -z "$TOKEN_SHA256" || "$TOKEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || die "--token-sha256 must be 64 lowercase hex characters"
 # One bridge-wide credential at most (--token-file or --token-sha256); route tokens may sit beside it.
@@ -154,8 +178,8 @@ fi
 # Route tokens alone used to replace the bridge-wide token and shred its file. Never do that silently:
 # an existing bridge token stays unless the operator passes --route-tokens-only to drop it on purpose.
 if ((${#ROUTE_HASHES[@]})) && [[ -z "$TOKEN_SOURCE" && -z "$TOKEN_SHA256" ]]; then
-  if [[ -f "/etc/openbot-herdr-bridge/bridge.token" ]] && ((ROUTE_TOKENS_ONLY == 0)); then
-    die "--route-token-sha256 without --token-file would remove the existing bridge-wide token. Pass --token-file /etc/openbot-herdr-bridge/bridge.token to keep it beside the route tokens, or --route-tokens-only to drop it"
+  if [[ -f "$CONF_DIR/bridge.token" ]] && ((ROUTE_TOKENS_ONLY == 0)); then
+    die "--route-token-sha256 without --token-file would remove the existing bridge-wide token. Pass --token-file $CONF_DIR/bridge.token to keep it beside the route tokens, or --route-tokens-only to drop it"
   fi
 fi
 ROUTE_TOKENS=""
@@ -213,11 +237,6 @@ if [[ -n "$SOURCE_DIR" ]]; then
   done
 fi
 
-APP_DIR="/opt/openbot-herdr-bridge"
-CONF_DIR="/etc/openbot-herdr-bridge"
-STATE_DIR="/var/lib/openbot-herdr-gateway"
-ARTIFACT_DIR="$STATE_DIR/artifacts"
-UNIT_FILE="/etc/systemd/system/openbot-herdr-gateway.service"
 [[ ! -L "$APP_DIR" && ! -L "$CONF_DIR" && ! -L "$STATE_DIR" && ! -L "$UNIT_FILE" ]] || die "Managed destination cannot be a symlink"
 if [[ -f "$UNIT_FILE" ]] && ! grep -q 'Managed by openbot-herdr-bridge installer' "$UNIT_FILE"; then
   die "Unmanaged service already exists at $UNIT_FILE"
@@ -381,7 +400,7 @@ install -m 0600 "$CONFIG_TEMP" "$CONF_DIR/config.env"
 cat > "$UNIT_FILE" <<EOF
 # Managed by openbot-herdr-bridge installer ($RELEASE_VERSION)
 [Unit]
-Description=OpenBot multi-agent Herdr gateway
+Description=OpenBot multi-agent Herdr gateway${INSTANCE:+ ($INSTANCE)}
 After=network-online.target
 Wants=network-online.target
 
@@ -397,7 +416,7 @@ Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
-StateDirectory=openbot-herdr-gateway
+StateDirectory=${STATE_DIR##*/}
 StateDirectoryMode=0700
 
 [Install]
@@ -406,8 +425,8 @@ EOF
 chmod 0644 "$UNIT_FILE"
 systemctl daemon-reload
 if ((SKIP_START == 0)); then
-  systemctl enable openbot-herdr-gateway.service
-  systemctl restart openbot-herdr-gateway.service
+  systemctl enable "$SERVICE_NAME.service"
+  systemctl restart "$SERVICE_NAME.service"
   HEALTHY=0
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     if curl -fsS --max-time 2 "http://$BIND_HOST:$GATEWAY_PORT/health"; then
@@ -431,7 +450,7 @@ if ((SKIP_START == 0)); then
       printf 'GET /agents verified (%s sessions).\n' "$(printf '%s' "$AGENTS_JSON" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["sessions"]))')"
     fi
   fi
-  if ((HEALTHY != 1)) || ! systemctl is-active --quiet openbot-herdr-gateway.service; then
+  if ((HEALTHY != 1)) || ! systemctl is-active --quiet "$SERVICE_NAME.service"; then
     if [[ -f "$APP_DIR/bridge.py.bak.$BACKUP_STAMP" &&
           -f "$CONF_DIR/config.env.bak.$BACKUP_STAMP" &&
           -f "$UNIT_FILE.bak.$BACKUP_STAMP" ]]; then
@@ -454,13 +473,13 @@ if ((SKIP_START == 0)); then
         fi
       done
       systemctl daemon-reload
-      systemctl restart openbot-herdr-gateway.service || true
+      systemctl restart "$SERVICE_NAME.service" || true
       die "Gateway failed health check; attempted restoration of previous code, config and service"
     fi
     die "Gateway failed health check; no previous deployment available to restore"
   fi
 else
-  printf 'Prepared; run sudo systemctl enable --now openbot-herdr-gateway.service after review.\n'
+  printf 'Prepared; run sudo systemctl enable --now %s.service after review.\n' "$SERVICE_NAME"
 fi
 if [[ -n "$EXPECT_BRIDGE_SHA256" ]]; then
   printf 'Gateway installed: reviewed source build (bridge.py %s), user=%s, sessions=%s, bind=%s, port=%s\n' \
@@ -480,7 +499,7 @@ elif [[ -n "$TOKEN_SHA256" ]]; then
 else
   printf 'Bearer token stored locally at %s (not printed).\n' "$CONF_DIR/bridge.token"
 fi
-printf 'Existing pilot bridge and Herdr sessions were not modified.\n'
+printf 'Service %s%s. Existing pilot bridge and Herdr sessions were not modified.\n' "$SERVICE_NAME" "${INSTANCE:+ (instance $INSTANCE; the default gateway was not touched)}"
 
 if [[ "$BACKEND" == both ]]; then
   # Additive Hermes bridge, installed as the same user's own systemd --user service.
