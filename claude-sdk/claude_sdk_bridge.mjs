@@ -97,6 +97,56 @@ export function userText(body) {
   return text;
 }
 
+// ------------------------------------------------------------------------------------- slash commands
+// A message the SDK receives starting with "/" runs as a Claude Code command, so every such message passes
+// the same policy as the Herdr gateway's (slash_commands.py): commands that end, replace or reconfigure the
+// session, or need an interactive screen, are never run; /compact only for the Bot's owner; anything the
+// SDK did not list is refused. OpenBot's picker sends the command in forwardedProps.lbaiCommand.
+const SAFE_BUILTINS = {
+  compact: "Summarise the conversation so far to free up the agent's context",
+  context: "Show how much of the agent's context is in use",
+  cost: "Show the cost and length of the agent's current session",
+  review: "Review a pull request",
+  "security-review": "Review the pending changes for security issues",
+  "pr-comments": "Read the comments on a pull request",
+};
+const OWNER_ONLY = new Set(["compact"]);
+export const BLOCKED_COMMANDS = new Set(("clear reset new resume rewind exit quit logout login config settings permissions hooks mcp " +
+  "agents model terminal-setup vim install-github-app install-slack-app upgrade update doctor init memory output-style " +
+  "statusline ide add-dir privacy-settings export import restart undo rollback bashes todos release-notes bug feedback").split(" "));
+const COMMAND_NAME = /^[a-z0-9][a-z0-9_.:-]{0,63}$/;
+
+/** A message that is a slash command: { name, args } or null for ordinary text. */
+export function slashCommand(text) {
+  const m = /^\/([^\s/]+)(?:[ \t]+([\s\S]*))?$/.exec(String(text ?? "").trim());
+  return m ? { name: m[1].toLowerCase(), args: (m[2] ?? "").trim() } : null;
+}
+
+/** The exact prompt to run for a command, or { refused } with one sentence for the person. */
+export function checkCommand(command, listed, owner) {
+  const { name, args } = command;
+  if (!COMMAND_NAME.test(name)) return { refused: `/${name.slice(0, 40)} isn't a command name.` };
+  if (BLOCKED_COMMANDS.has(name))
+    return { refused: `/${name} isn't available from OpenBot: it would change or end the agent's session, or needs its own screen.` };
+  if (/[\r\n]/.test(args) || args.length > 500) return { refused: "A command takes one line of at most 500 characters." };
+  const known = name in SAFE_BUILTINS || (Array.isArray(listed) && listed.includes(name));
+  if (!known) return { refused: `This agent has no /${name} command.` };
+  if (OWNER_ONLY.has(name) && !owner) return { refused: `Only this Bot's owner can run /${name}.` };
+  return { prompt: `/${name}${args ? ` ${args}` : ""}` };
+}
+
+/** What the picker lists: the safe built-ins, then the commands and skills the SDK reported. */
+export function commandList(listed) {
+  const out = Object.entries(SAFE_BUILTINS).map(([name, description]) =>
+    ({ name, description, source: "builtin", ownerOnly: OWNER_ONLY.has(name) }));
+  for (const name of Array.isArray(listed) ? listed : []) {
+    const n = String(name).toLowerCase();
+    if (COMMAND_NAME.test(n) && !BLOCKED_COMMANDS.has(n) && !(n in SAFE_BUILTINS) && out.length < 200)
+      out.push({ name: n, description: "Command", source: "command", ownerOnly: false });
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------------------------------ workspace
 /** Short, path-safe conversation id derived from the OpenBot thread (raw thread ids never reach paths). */
 export const conversationId = (thread) => stableId("conversation", thread).slice(0, 16);
@@ -200,6 +250,7 @@ export function createBridge({ query, config, ledger }) {
   const workspaceFor = (thread) => (config.profile ?? "pilot") === "pilot" ? config.workspace
     : conversationWorkspace(config.agent.workspaceRoot, thread, config.agent.templatePins);
   let reportedVersion = null;
+  let listedCommands = null;                     // the SDK's own slash_commands, from the latest init
 
   async function runTurn(thread, text, emit, signal) {
     const known = ledger.session(thread);
@@ -218,6 +269,7 @@ export function createBridge({ query, config, ledger }) {
           continue;
         }
         sessionId = bound = m.session_id;
+        if (Array.isArray(m.slash_commands)) listedCommands = m.slash_commands.map((c) => String(c).replace(/^\//, ""));
         if (m.claude_code_version && m.claude_code_version !== reportedVersion) {
           reportedVersion = m.claude_code_version;
           console.log(`Claude Code CLI version ${reportedVersion}`);
@@ -264,11 +316,22 @@ export function createBridge({ query, config, ledger }) {
       const r = ledger.get(url.pathname.slice("/requests/".length));
       return r ? json(200, { id: r.key, state: r.state, reply: r.state === "finished" ? r.reply : null }) : json(404, { error: "not_found" });
     }
+    if (req.method === "GET" && url.pathname === "/commands")
+      return json(200, { agent: "claude-sdk", supported: true, commands: commandList(listedCommands) });
     if (req.method !== "POST" || url.pathname !== "/ag-ui") return json(404, { error: "not_found" });
     let raw = "";
     for await (const chunk of req) { raw += chunk; if (raw.length > MAX_BODY) return json(413, { error: "request_too_large" }); }
     let body, text;
     try { body = JSON.parse(raw); text = userText(body); } catch (e) { return json(400, { error: String(e.message) }); }
+    // A slash command, whether picked (forwardedProps.lbaiCommand) or typed: checked before anything runs.
+    const props = body?.forwardedProps && typeof body.forwardedProps === "object" ? body.forwardedProps : {};
+    const asked = typeof props.lbaiCommand === "string" && props.lbaiCommand.trim() ? props.lbaiCommand : text;
+    const command = slashCommand(asked);
+    let refusal = null;
+    if (command) {
+      const verdict = checkCommand(command, listedCommands, props.lbaiOwner === true);
+      if (verdict.refused) refusal = verdict.refused; else text = verdict.prompt;
+    }
     const thread = String(body.threadId || randomUUID()), run = String(body.runId || randomUUID());
     const key = sha256(JSON.stringify([thread, run])), fingerprint = sha256(text);
     const previous = ledger.get(key);
@@ -286,6 +349,15 @@ export function createBridge({ query, config, ledger }) {
         emit({ type: "TEXT_MESSAGE_END", messageId: id });
         emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
       } else emit({ type: "RUN_ERROR", message: `Request ${key} is already ${previous.state}. No duplicate prompt sent.` });
+      return res.end();
+    }
+    if (refusal) {
+      stream(); emit({ type: "RUN_STARTED", threadId: thread, runId: run });
+      const id = randomUUID();
+      emit({ type: "TEXT_MESSAGE_START", messageId: id, role: "assistant" });
+      emit({ type: "TEXT_MESSAGE_CONTENT", messageId: id, delta: refusal });
+      emit({ type: "TEXT_MESSAGE_END", messageId: id });
+      emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
       return res.end();
     }
     // Synchronous from here to runTurn: no other request can slip between these checks and the claim.
