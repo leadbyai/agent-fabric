@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { Ledger, bearerOk, createBridge, userText, workspacePolicy } from "./claude_sdk_bridge.mjs";
+import { BLOCKED_COMMANDS, Ledger, bearerOk, checkCommand, commandList, createBridge, slashCommand, userText, workspacePolicy } from "./claude_sdk_bridge.mjs";
 
 const TOKEN = "t".repeat(43);
 const HASH = createHash("sha256").update(TOKEN).digest("hex");
@@ -15,7 +15,7 @@ function fakeQuery(state) {
   return ({ prompt, options }) => (async function* () {
     state.calls.push({ prompt, resume: options.resume ?? null, title: options.title ?? null });
     const sid = options.resume ?? state.forceSession ?? `S${++state.created}`;
-    yield { type: "system", subtype: "init", session_id: sid };
+    yield { type: "system", subtype: "init", session_id: sid, slash_commands: ["compact", "cost", "clear", "standup", "/deploy-check"] };
     for (const ch of ["Hel", "lo"]) yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: ch } } };
     yield { type: "stream_event", parent_tool_use_id: "T1", event: { type: "content_block_delta", delta: { type: "text_delta", text: "SUBAGENT" } } };
     yield { type: "assistant", message: { content: [{ type: "tool_use", id: "T1", name: "Agent", input: { subagent_type: "word-counter" } }] } };
@@ -397,4 +397,41 @@ test("a repeated init in one run (background task re-entry) is accepted; a diffe
   second = "other";
   const bad = await post("bg", "r3");
   assert.deepEqual([bad.at(-1).type, bad.at(-1).code], ["RUN_ERROR", "session_changed"]);
+});
+
+// ------------------------------------------------------------------------------------- slash commands
+test("a slash command: only the safe and listed ones run, typed or picked; blocked ones never reach the SDK", async (t) => {
+  const s = await setup(t);
+  const reply = async (body) => (await s.events(await s.post(body))).filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("");
+  assert.match(await reply(s.run("t", "r1", "/clear")), /isn't available from OpenBot/);
+  assert.match(await reply(s.run("t", "r2", "/model opus")), /isn't available/);
+  assert.match(await reply(s.run("t", "r3", "/compact")), /Only this Bot's owner/);
+  assert.equal(s.state.calls.length, 0);
+  // The list the SDK reports arrives with the first run's init.
+  await reply(s.run("t", "r4", "hello"));
+  const picked = s.run("t", "r5", "/standup today");
+  picked.forwardedProps = { lbaiCommand: "/standup today" };
+  await reply(picked);
+  const owner = s.run("t", "r6", "/compact");
+  owner.forwardedProps = { lbaiCommand: "/compact", lbaiOwner: true };
+  await reply(owner);
+  assert.match(await reply(s.run("t", "r7", "/nope")), /has no \/nope/);
+  assert.deepEqual(s.state.calls.map((c) => c.prompt), ["hello", "/standup today", "/compact"]);
+  // Paths and ordinary text are not commands.
+  assert.equal(slashCommand("/etc/hosts is broken"), null);
+  assert.equal(slashCommand("hello /cost"), null);
+});
+
+test("the picker list: safe built-ins plus what the SDK listed, never a blocked one", async (t) => {
+  const s = await setup(t);
+  const list = async () => (await (await fetch(s.base + "/commands", { headers: { authorization: `Bearer ${TOKEN}` } })).json()).commands;
+  assert.equal((await fetch(s.base + "/commands")).status, 401);
+  assert.ok((await list()).some((c) => c.name === "compact" && c.ownerOnly));
+  await s.events(await s.post(s.run("t", "r1", "hello")));
+  const names = (await list()).map((c) => c.name);
+  assert.ok(names.includes("standup") && names.includes("deploy-check"));
+  assert.ok(!names.includes("clear"));
+  assert.ok(BLOCKED_COMMANDS.has("resume"));
+  assert.equal(checkCommand({ name: "review", args: "1\n2" }, [], false).refused, "A command takes one line of at most 500 characters.");
+  assert.equal(commandList(["clear", "x y"]).some((c) => c.name === "clear" || c.name === "x y"), false);
 });
