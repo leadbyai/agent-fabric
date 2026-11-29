@@ -81,18 +81,80 @@ class ClassifierTests(unittest.TestCase):
         ])
         self.assertEqual([e.content for e in events], ["Ran shell command", "Completed"])
 
-    def test_peer_messages_are_included_without_raw_tool_arguments(self):
+    def test_a_terminal_turn_keeps_its_tool_summaries(self):
         events = self.events([
-            user("u1", "other peer", origin="peer", isMeta=True),
-            user("u2", "scheduled task", origin="task-notification"),
-            user("u3", "child task", isSidechain=True),
-            user("u4", "not typed", source="system"),
+            user("u1", "Ask the reviewer"),
             assistant("a1", [{"type": "tool_use", "name": "SendMessage",
-                              "input": {"message": "private outbound body"}}]),
+                              "input": {"message": "private outbound body"}}], parentUuid="u1"),
         ])
-        self.assertEqual([e.content for e in events],
-                         ["other peer", "Sent a message to another agent"])
-        self.assertEqual([e.kind for e in events], ["peer", "peer"])
+        self.assertEqual([e.content for e in events], ["Ask the reviewer", "Sent a message to another agent"])
+        self.assertNotIn("private outbound body", repr(events))
+
+    def test_turns_no_person_started_are_never_mirrored(self):
+        """Another session's message, a background event or a reminder, and the agent's reply to it."""
+        starts = [
+            user("p1", "Another Claude session sent a message:\n<cross-session-message from=\"x\">hi</cross-session-message>",
+                 origin="peer", source="system", isMeta=True),
+            # The same wrapper, even when the record claims a typed human origin.
+            user("p2", "Another Claude session sent a message:\n<cross-session-message from=\"x\">hi</cross-session-message>"),
+            user("p3", "<cross-session-message from=\"x\">hi</cross-session-message>"),
+            user("p4", "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+                 origin="task-notification", source="system"),
+            user("p5", "[SYSTEM NOTIFICATION - NOT USER INPUT]\nTask finished"),
+            user("p6", "<system-reminder>\nA reminder\n</system-reminder>"),
+            user("p7", "This session is being continued from a previous conversation that ran out of context.",
+                 origin=None, source=None),
+            user("p8", "a meta prompt", isMeta=True),
+            user("p9", "no origin at all", origin=None),
+            user("p10", "not typed", source="system"),
+            user("p11", "a summary", isCompactSummary=True),
+        ]
+        for start in starts:
+            with self.subTest(start["uuid"]):
+                state = TranscriptState()
+                events = self.events([
+                    start,
+                    assistant("a1", [{"type": "text", "text": "Reply to the peer"},
+                                     {"type": "tool_use", "name": "SendMessage", "input": {}}],
+                              parentUuid=start["uuid"]),
+                    {"type": "user", "uuid": "t1", "parentUuid": "a1", "timestamp": "2026-11-13T12:00:02Z",
+                     "sessionId": SID, "message": {"content": [{"type": "tool_result", "content": "ok"}]}},
+                    assistant("a2", [{"type": "text", "text": "Still the peer's turn"}], parentUuid="t1"),
+                    # A reply with no local parent link falls back to the carried turn state.
+                    assistant("a3", [{"type": "text", "text": "And this"}]),
+                ], state)
+                self.assertEqual(events, [])
+                self.assertTrue(state.suppress_openbot_turn)
+
+    def test_a_person_turn_after_a_peer_turn_imports_unchanged(self):
+        state = TranscriptState()
+        peer = self.events([
+            user("p1", "Another Claude session sent a message: hi", origin="peer", source="system", isMeta=True),
+            assistant("a1", [{"type": "text", "text": "Reply to the peer"}], parentUuid="p1"),
+        ], state)
+        self.assertEqual(peer, [])
+        # The next batch: a person types, across the batch boundary.
+        events = self.events([
+            user("u1", "What is the status?", parentUuid="a1"),
+            assistant("a2", [{"type": "text", "text": "On track."}], parentUuid="u1"),
+        ], state)
+        self.assertEqual([(e.kind, e.sender, e.content) for e in events],
+                         [("human", "Derek (terminal)", "What is the status?"), ("assistant", "Agent", "On track.")])
+        self.assertFalse(state.suppress_openbot_turn)
+
+    def test_a_peer_message_mid_turn_stops_the_rest_of_that_turn(self):
+        events = self.events([
+            user("u1", "Check the logs"),
+            assistant("a1", [{"type": "text", "text": "Looking."}], parentUuid="u1"),
+            user("p1", "Another Claude session sent a message: also do X", origin="peer", source="system",
+                 isMeta=True, parentUuid="a1"),
+            assistant("a2", [{"type": "text", "text": "Answering the peer"}], parentUuid="p1"),
+        ])
+        self.assertEqual([e.content for e in events], ["Check the logs", "Looking."])
+
+    def test_a_person_prompt_with_an_attached_reminder_still_counts(self):
+        events = self.events([user("u1", "<system-reminder>note</system-reminder>\nWhat changed today?")])
+        self.assertEqual([e.kind for e in events], ["human"])
 
     def test_other_session_and_unidentified_records_fail_closed(self):
         events = self.events([
