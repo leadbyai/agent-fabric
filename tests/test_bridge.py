@@ -524,7 +524,9 @@ sys.exit(1)
         self.assertNotIn(".env", [call[3] for call in sent])
         prompt = self.prompts[-1][2]
         self.assertIn("other files you made", prompt)
-        self.assertIn("Only put a credential, key or passphrase in your reply when the person in this chat asked for it", prompt)
+        self.assertIn("Only put a credential, key or passphrase in your reply when the person "
+                      "you are answering asked for it", prompt)
+        self.assertNotIn("private between", prompt)
         self.assertIn("never one that belongs to an agent's own setup", prompt)
         self.assertNotIn("Never put credentials", prompt)
 
