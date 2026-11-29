@@ -1951,8 +1951,12 @@ class Handler(BaseHTTPRequestHandler):
                     "screenshot was attached unless you saved the image. "
                     f"To hand the user other files you made (audio such as MP3 or M4A, PDF, "
                     f"documents, archives), save them into {screenshot_path}/ too: up to four, "
-                    "25 MB each. They are attached to your reply automatically. Never put "
-                    "credentials, keys or .env files there. "
+                    "25 MB each. They are attached to your reply automatically. "
+                    "This chat is private between you and this person. Only put a credential, "
+                    "key or passphrase in your reply when the person in this chat asked for it; "
+                    "never unprompted, and never one that belongs to an agent's own setup (those "
+                    "stay in that agent's secret store). Files named like credentials (.env, "
+                    "keys) are not delivered from here, so give such a value in the reply text. "
                 )
                 try:
                     browser_turn = herdr_browser.open_turn(body.get("forwardedProps"),
