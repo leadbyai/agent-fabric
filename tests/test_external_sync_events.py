@@ -44,7 +44,7 @@ class ClassifierTests(unittest.TestCase):
             assistant("a1", [{"type": "text", "text": "On track."}]),
         ])
         self.assertEqual([e.content for e in events], ["What is the status?", "On track."])
-        self.assertEqual([e.sender for e in events], ["Derek (terminal)", "Agent"])
+        self.assertEqual([e.sender for e in events], ["Terminal", "Agent"])
         self.assertTrue(all(e.id.startswith("afx-") for e in events))
 
     def test_a_pasted_turn_shows_the_text_without_the_wrapper_tags(self):
@@ -55,6 +55,12 @@ class ClassifierTests(unittest.TestCase):
         ])
         self.assertEqual([e.content for e in events],
                          ["Review phase 1.\nThen report.", "Before inline after", "Talk about the <pasted_content> tag in prose"])
+
+    def test_the_default_terminal_sender_names_no_one(self):
+        # A terminal turn cannot be shown to be any particular person (another agent can type into a pane),
+        # so the default label is neutral; a binding may set a specific name (terminalSender).
+        events = self.events([user("u1", "Status?")])
+        self.assertEqual(events[0].sender, "Terminal")
 
     def test_ids_are_repeatable_and_part_index_separates_blocks(self):
         records = [assistant("a1", [{"type": "text", "text": "One"}, {"type": "text", "text": "Two"}])]
@@ -148,7 +154,7 @@ class ClassifierTests(unittest.TestCase):
             assistant("a2", [{"type": "text", "text": "On track."}], parentUuid="u1"),
         ], state)
         self.assertEqual([(e.kind, e.sender, e.content) for e in events],
-                         [("human", "Derek (terminal)", "What is the status?"), ("assistant", "Agent", "On track.")])
+                         [("human", "Terminal", "What is the status?"), ("assistant", "Agent", "On track.")])
         self.assertFalse(state.suppress_openbot_turn)
 
     def test_a_peer_message_mid_turn_stops_the_rest_of_that_turn(self):
