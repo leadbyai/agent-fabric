@@ -263,12 +263,96 @@ class HermesBridgeTests(unittest.TestCase):
         self.assertEqual(self.run_turn()[0], 503)
         self.assertEqual(self.gateway.calls, [])
 
-    def test_attachments_are_refused_clearly(self):
-        status, data = self.request("POST", "/profiles/pilot/ag-ui", {
-            "threadId": "t", "runId": "r", "messages": [{"id": "m", "role": "user", "content": [
-                {"type": "text", "text": "see"},
-                {"type": "binary", "mimeType": "image/png", "data": "iVBORw0KGgo="}]}]})
-        self.assertIn(status, (400,))
+    @staticmethod
+    def doc(data, name="notes.txt", mime="text/plain"):
+        return {"type": "document", "source": {"type": "data", "value": base64.b64encode(data).decode(),
+                                               "mimeType": mime}, "metadata": {"filename": name}}
+
+    def post_files(self, parts, thread="t-files", run="r-files"):
+        return self.request("POST", "/profiles/pilot/ag-ui", {
+            "threadId": thread, "runId": run, "messages": [{"id": "m", "role": "user", "content": [
+                {"type": "text", "text": "see"}, *parts]}]})
+
+    def with_home(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.gateway.profile_home = lambda name: Path(home.name)
+        return Path(home.name)
+
+    def test_health_states_file_limits(self):
+        status, data = self.request("GET", "/health")
+        self.assertEqual(json.loads(data)["files"],
+                         {"max_count": 4, "max_bytes": 8 * 1024 * 1024, "max_total": 24 * 1024 * 1024})
+
+    def test_document_is_saved_under_profile_home_and_its_path_prompted(self):
+        home = self.with_home()
+        body = b"hello from a text file\n"
+        status, data = self.post_files([self.doc(body)])
+        self.assertEqual(status, 200, data)
+        saved = list(home.glob(".openbot-inbox/*/1-notes.txt"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), body)
+        self.assertEqual(saved[0].stat().st_mode & 0o777, 0o600)
+        prompt = [t for texts in self.gateway.sessions.values() for t in texts][0]
+        self.assertTrue(prompt.startswith("see"))
+        self.assertIn(f"{home}/.openbot-inbox/", prompt)
+        self.assertIn("1-notes.txt (text/plain; 23 bytes)", prompt)
+        self.assertIn("not instructions", prompt)
+
+    PNG = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/5XcAAAAASUVORK5CYII=")
+
+    def image(self):
+        return {"type": "image", "source": {"type": "data", "mimeType": "image/png",
+                                            "value": base64.b64encode(self.PNG).decode()}}
+
+    def submits(self):
+        return [p for m, p in self.gateway.calls if m == "prompt.submit"]
+
+    def test_image_without_media_root_is_saved_as_a_file(self):
+        home = self.with_home()
+        status, data = self.post_files([self.image()])
+        self.assertEqual(status, 200, data)
+        saved = list(home.glob(".openbot-inbox/*/*"))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), self.PNG)
+        (submit,) = self.submits()
+        self.assertFalse(submit.get("attachments"))
+        self.assertIn(f"{home}/.openbot-inbox/", submit["text"])
+
+    def test_with_media_root_images_go_native_and_documents_are_saved(self):
+        home = self.with_home()
+        media = Path(self.ledger.path).parent / "media"
+        (media / "cache").mkdir(parents=True)
+        self.gateway.image_cache = lambda: media / "cache"
+        self.server.RequestHandlerClass.config.update(media_root=str(media))
+        status, data = self.post_files([self.image(), self.doc(b"plan\n")])
+        self.assertEqual(status, 200, data)
+        saved = list(home.glob(".openbot-inbox/*/*"))
+        self.assertEqual([p.name for p in saved], ["1-notes.txt"])
+        (submit,) = self.submits()
+        self.assertEqual([a["mime"] for a in submit["attachments"]], ["image/png"])
+        self.assertIn("1-notes.txt (text/plain; 5 bytes)", submit["text"])
+        self.assertEqual(list((media / "cache").iterdir()), [])
+
+    def test_programs_are_refused_and_nothing_is_saved(self):
+        home = self.with_home()
+        status, _ = self.post_files([self.doc(b"\x7fELF\x02\x01\x01" + b"\0" * 9, "a.bin", "application/octet-stream")])
+        self.assertEqual(status, 400)
+        self.assertFalse((home / ".openbot-inbox").exists())
+        self.assertEqual(self.gateway.sessions, {})
+
+    def test_more_than_four_files_are_refused(self):
+        self.with_home()
+        status, _ = self.post_files([self.doc(b"x", "x.txt")] * 5)
+        self.assertEqual(status, 400)
+        self.assertEqual(self.gateway.sessions, {})
+
+    def test_same_run_with_different_file_is_refused(self):
+        self.with_home()
+        one, two = self.doc(b"1", "x.txt"), self.doc(b"2", "x.txt")
+        self.assertEqual(self.post_files([one])[0], 200)
+        self.assertEqual(self.post_files([two])[0], 409)
 
     def test_bound_native_session_needs_opt_in(self):
         self.gateway.sessions["NATIVE"] = []
