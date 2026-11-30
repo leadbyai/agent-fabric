@@ -123,6 +123,18 @@ _NOT_A_PERSON_ORIGINS = ("peer", "task-notification")
 _SYSTEM_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.DOTALL | re.IGNORECASE)
 
 
+# Claude Code wraps a multi-line paste as <pasted_content id="..."> ... </pasted_content> in the transcript.
+# The tags are the terminal's bookkeeping, not what was said, so a mirrored turn shows only the text inside.
+_PASTED = re.compile(r"<pasted_content(?:\s[^<>]{0,200})?>[ \t]*\n?(.*?)\n?[ \t]*</pasted_content\s*>",
+                     re.IGNORECASE | re.DOTALL)
+
+
+def unwrap_pasted(text: str) -> str:
+    """The text of a terminal turn without Claude Code's paste wrapper (only a matched open/close pair is
+    removed; the pasted text itself is kept, and a lone tag in prose is left alone)."""
+    return _PASTED.sub(lambda match: match.group(1), text)
+
+
 def _person_text(record: dict[str, Any], content: str) -> str | None:
     """The prompt as a person typed it, or None when the record cannot be shown to be one.
 
@@ -204,7 +216,7 @@ def classify_claude_records(
 
             state.suppress_openbot_turn = False
             openbot_ancestors[uuid] = False
-            cleaned = redact_content(content).strip()
+            cleaned = redact_content(unwrap_pasted(content)).strip()
             if cleaned:
                 yield ImportEvent(
                     id=_message_id(session_id, uuid, "human"),

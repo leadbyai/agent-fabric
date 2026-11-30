@@ -47,6 +47,15 @@ class ClassifierTests(unittest.TestCase):
         self.assertEqual([e.sender for e in events], ["Derek (terminal)", "Agent"])
         self.assertTrue(all(e.id.startswith("afx-") for e in events))
 
+    def test_a_pasted_turn_shows_the_text_without_the_wrapper_tags(self):
+        events = self.events([
+            user("u1", '<pasted_content id="16da">\nReview phase 1.\nThen report.\n</pasted_content>'),
+            user("u2", 'Before <pasted_content id="a1">inline</pasted_content> after'),
+            user("u3", "Talk about the <pasted_content> tag in prose"),
+        ])
+        self.assertEqual([e.content for e in events],
+                         ["Review phase 1.\nThen report.", "Before inline after", "Talk about the <pasted_content> tag in prose"])
+
     def test_ids_are_repeatable_and_part_index_separates_blocks(self):
         records = [assistant("a1", [{"type": "text", "text": "One"}, {"type": "text", "text": "Two"}])]
         first, second = self.events(records), self.events(records)
