@@ -223,7 +223,7 @@ def classify_claude_records(
                     source_uuid=uuid,
                     session_id=session_id,
                     kind="human",
-                    sender="Derek (terminal)",
+                    sender="Terminal",
                     timestamp=timestamp,
                     content=cleaned,
                 )

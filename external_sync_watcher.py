@@ -46,7 +46,7 @@ class Binding:
     claude_config_dir: Path
     cwd: Path
     native_session_id: str | None = None
-    terminal_sender: str = "Derek (terminal)"
+    terminal_sender: str = "Terminal"
     backfill_on_first_start: bool = False
 
 
@@ -224,7 +224,7 @@ def main():
         cfg["botId"], cfg["herdrSession"], cfg["paneId"],
         Path(cfg["claudeConfigDir"]).resolve(), Path(cfg["cwd"]).resolve(),
         cfg.get("nativeSessionId"),
-        cfg.get("terminalSender", "Derek (terminal)"),
+        cfg.get("terminalSender", "Terminal"),
         cfg.get("backfillOnFirstStart") is True,
     )
     if (not re.fullmatch(r"[\w.-]{1,128}", binding.bot_id, flags=re.ASCII)

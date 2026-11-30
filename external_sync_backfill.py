@@ -65,7 +65,7 @@ def main():
     binding = Binding(
         config["botId"], config["herdrSession"], config["paneId"],
         Path(config["claudeConfigDir"]).resolve(), Path(config["cwd"]).resolve(),
-        config["nativeSessionId"], config.get("terminalSender", "Derek (terminal)"),
+        config["nativeSessionId"], config.get("terminalSender", "Terminal"),
     )
     source = resolve_claude(binding, herdr_bin=args.herdr)
     with tempfile.TemporaryDirectory(prefix="afx-backfill-preview-") as tmp:
