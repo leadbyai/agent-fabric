@@ -22,15 +22,17 @@
 //   (user,project), SDK_BRIDGE_SETTINGS (optional extra settings file), SDK_BRIDGE_TOOLS ("preset" or a list),
 //   SDK_BRIDGE_PERMISSION_MODE (default | acceptEdits | dontAsk | plan | bypassPermissions),
 //   SDK_BRIDGE_STRICT_MCP (0), SDK_BRIDGE_CLAUDEAI_MCP (0).
+// SDK_BRIDGE_FILES_URL (optional): OpenBot's /api/agent-fabric/attachments; agents hand people files (agent_files.mjs).
 // CLAUDE_CONFIG_DIR is passed through, so the SDK uses that account's own sign-in where it already is;
 // the bridge never reads or copies credentials.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
 
-export const VERSION = "0.2.0-sdk-agent";
+export const VERSION = "0.2.1-sdk-agent";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 const SETTING_SOURCES = ["user", "project", "local"];
@@ -193,7 +195,7 @@ export function sdkOptions(config, cwd, env = process.env) {
     ...(a.strictMcp ? { strictMcpConfig: true, mcpServers: {} } : {}) };
 }
 
-export function createBridge({ query, config, ledger }) {
+export function createBridge({ query, config, ledger, fetchImpl = globalThis.fetch }) {
   const denied = new Set(config.denySessions ?? []);
   const active = new Set();                      // threads with a run in flight (single flight per conversation)
   const maxConcurrent = config.maxConcurrent ?? 1;
@@ -201,10 +203,29 @@ export function createBridge({ query, config, ledger }) {
     : conversationWorkspace(config.agent.workspaceRoot, thread, config.agent.templatePins);
   let reportedVersion = null;
 
-  async function runTurn(thread, text, emit, signal) {
+  async function runTurn(thread, text, emit, signal, files = null) {
     const known = ledger.session(thread);
     if (known && denied.has(known)) throw new BridgeError("denied_session", "Refusing to resume a denied session");
-    const options = { ...sdkOptions(config, workspaceFor(thread)), abortController: signal,
+    const cwd = workspaceFor(thread);
+    // A private per-reply folder inside the conversation workspace (not a pinned template file).
+    let outbox = null;
+    if (files) {
+      // A failure here never fails the turn: log it and run without the files folder.
+      const root = path.join(cwd, ".openbot-outbox");
+      const box = path.join(root, stableId("reply", thread, files.run).slice(0, 24));
+      try {
+        if (existsSync(root) && (lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory())) throw new Error("unsafe root");
+        mkdirSync(box, { recursive: true, mode: 0o700 });
+        chmodSync(box, 0o700); chmodSync(root, 0o700);
+        if (!folderSafe(box)) throw new Error("unsafe folder");
+        outbox = box;
+        text += replyFilesPrompt(outbox);
+      } catch (e) {
+        console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
+      }
+    }
+    try {
+    const options = { ...sdkOptions(config, cwd), abortController: signal,
       ...(known ? { resume: known } : { title: sessionTitle(config, thread) }) };
     const messageId = randomUUID();
     let started = false, reply = "", sessionId = known, bound = null;
@@ -251,8 +272,21 @@ export function createBridge({ query, config, ledger }) {
       if (m.type === "result" && m.subtype !== "success")
         throw new BridgeError(/^[a-z_]{1,64}$/.test(String(m.subtype)) ? m.subtype : "sdk_error", `SDK result ${m.subtype}`);
     }
+    if (outbox) {
+      // Files the agent left for the person: their link lines close the same message.
+      const base = reply.trim();
+      const done = await deliverFiles(base, outbox, { url: config.filesUrl, credential: files.credential,
+        assertion: files.assertion, fetchImpl, log: (line) => console.log(`${line} thread=${stableId(thread).slice(0, 12)}`) });
+      if (done !== base) {
+        const extra = base && done.startsWith(base) ? done.slice(base.length) : done;
+        if (!started) { emit({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" }); started = true; }
+        emit({ type: "TEXT_MESSAGE_CONTENT", messageId, delta: extra });
+        reply = done;
+      }
+    }
     if (started) emit({ type: "TEXT_MESSAGE_END", messageId });
     return reply.trim();
+    } finally { if (outbox && folderSafe(outbox)) rmSync(outbox, { recursive: true, force: true }); }
   }
 
   return async function handle(req, res) {
@@ -298,7 +332,10 @@ export function createBridge({ query, config, ledger }) {
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), config.timeoutSeconds * 1000);
     try {
-      const reply = await runTurn(thread, text, emit, abort);
+      const assertion = body.forwardedProps?.openbotRun;
+      const files = config.filesUrl && typeof assertion === "string" && assertion
+        ? { run, assertion, credential: req.headers.authorization } : null;
+      const reply = await runTurn(thread, text, emit, abort, files);
       ledger.finish(key, reply);
       emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
     } catch (e) {
@@ -333,7 +370,10 @@ export function configFromEnv(env = process.env) {
     timeoutSeconds: Number(env.SDK_BRIDGE_TIMEOUT_SECONDS || 600),
     maxConcurrent: Number(env.SDK_BRIDGE_MAX_CONCURRENT || 1),
     denySessions: list(env.SDK_BRIDGE_DENY_SESSIONS),
+    filesUrl: (env.SDK_BRIDGE_FILES_URL || "").trim() || undefined,
   };
+  if (config.filesUrl && !filesUrlOk(config.filesUrl))
+    throw new Error("SDK_BRIDGE_FILES_URL must be OpenBot's https (or private http) /api/agent-fabric/attachments");
   if (!/^[0-9a-f]{64}$/.test(config.tokenSha256)) throw new Error("SDK_BRIDGE_TOKEN_SHA256 must be a 64-character hex SHA-256");
   if (!path.isAbsolute(config.ledger)) throw new Error("SDK_BRIDGE_LEDGER must be an absolute path");
   if (!Number.isInteger(config.port) || config.port < 1024 || config.port > 65535) throw new Error("SDK_BRIDGE_PORT must be 1024-65535");
