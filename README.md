@@ -120,8 +120,8 @@ Without these options the install is exactly as above (loopback bind, one bridge
 
 - No agent input is submitted while Herdr marks that agent `working` or `blocked`.
 - With the bounded queue on (`OPENBOT_BRIDGE_BUSY_WAIT_SECONDS` > 0), a message to a busy agent waits its
-  turn and OpenBot shows "<agent> is busy with another task. Your message is queued (position N) and goes
-  to <agent> as soon as it's free." If the wait runs out, the chat gets a plain "Not delivered: nothing was
+  turn and OpenBot shows "Queued (position N): <agent> is busy with another task. Your message goes
+  in as soon as it's free." If the wait runs out, the chat gets a plain "Not delivered: nothing was
   sent to <agent>. Please resend this message." Nothing is ever submitted after that.
 - With the bounded queue on, a message to an agent that is
   waiting on a question (`blocked`) is **held, not refused**. OpenBot shows "<agent> is waiting for an

@@ -28,9 +28,7 @@ unmodified until an operator installs a tagged release.
   not yet written to SQLite. Waiting requests are canceled on a disconnected
   stream or gateway restart; they have *not* been submitted to Herdr.
 - Waiting is capped at 3,600 seconds, and the gateway admits at most 64
-  queued HTTP requests. While a message waits, OpenBot shows "<agent> is busy
-  with another task. Your message is queued (position N) and goes to <agent>
-  as soon as it's free." in place of "Thinking" (position 1 = next in). At the
+  queued HTTP requests. While a message waits, OpenBot shows "Queued (position N): <agent> is busy with another task. Your message goes in as soon as it's free." in place of "Thinking" (position 1 = next in). At the
   configured deadline the run ends with a plain chat message, "Not delivered:
   nothing was sent to <agent>. Please resend this message." (`RUN_FINISHED`,
   not only an error, so the person cannot miss it), and the journal's

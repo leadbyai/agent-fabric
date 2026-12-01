@@ -387,8 +387,9 @@ class WaitExpired(RuntimeError):
 
 def queued_line(title: str, position: int) -> str:
     """What OpenBot shows in place of "Thinking" while a message waits for a busy agent."""
-    return (f"{title} is busy with another task. Your message is queued (position {position}) "
-            f"and goes to {title} as soon as it's free.")
+    # Key words first: OpenBot cuts this line to one row, and on a phone only the start shows.
+    return (f"Queued (position {position}): {title} is busy with another task. "
+            "Your message goes in as soon as it's free.")
 
 
 def not_delivered_line(title: str) -> str:

@@ -797,8 +797,8 @@ sys.exit(1)
         self.assertEqual(content, ["Not delivered: nothing was sent to Demo. Please resend this message."])
         lines = [e["value"].get("line") for e in events if e.get("name") == "agent-fabric.progress"
                  and e["value"]["state"] == "queued" and e["value"].get("line")]
-        self.assertEqual(lines, ["Demo is busy with another task. Your message is queued (position 1) "
-                                 "and goes to Demo as soon as it's free."])
+        self.assertEqual(lines, ["Queued (position 1): Demo is busy with another task. "
+                                 "Your message goes in as soon as it's free."])
         self.assertEqual(self.prompts, [])
 
     def test_queue_positions_are_shown_and_follow_the_line(self):
@@ -823,7 +823,7 @@ sys.exit(1)
         def positions(body):
             return [e["value"]["line"].split("(position ")[1].split(")")[0] for e in self.events(body)
                     if e.get("name") == "agent-fabric.progress" and e["value"].get("line")
-                    and "queued (position" in e["value"]["line"]]
+                    and e["value"]["line"].startswith("Queued (position")]
 
         self.assertEqual(positions(bodies["first"]), ["1"])
         # The second waited behind the first, which already held the agent.
@@ -836,7 +836,7 @@ sys.exit(1)
         self.enable_bounded_queue()
         status, body = self.request("POST", "/ag-ui", self.message("Straight in"))
         self.assertFalse(any(e.get("name") == "agent-fabric.progress" and e["value"].get("line")
-                             and "queued" in e["value"]["line"] for e in self.events(body)))
+                             and "Queued" in e["value"]["line"] for e in self.events(body)))
         self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
 
     def test_expired_wait_journals_the_pane(self):
