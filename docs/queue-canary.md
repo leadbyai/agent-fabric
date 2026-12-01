@@ -28,8 +28,13 @@ unmodified until an operator installs a tagged release.
   not yet written to SQLite. Waiting requests are canceled on a disconnected
   stream or gateway restart; they have *not* been submitted to Herdr.
 - Waiting is capped at 3,600 seconds, and the gateway admits at most 64
-  queued HTTP requests. At the configured deadline it returns `RUN_ERROR`
-  that explicitly states **no prompt was submitted**.
+  queued HTTP requests. While a message waits, OpenBot shows "<agent> is busy
+  with another task. Your message is queued (position N) and goes to <agent>
+  as soon as it's free." in place of "Thinking" (position 1 = next in). At the
+  configured deadline the run ends with a plain chat message, "Not delivered:
+  nothing was sent to <agent>. Please resend this message." (`RUN_FINISHED`,
+  not only an error, so the person cannot miss it), and the journal's
+  `run failed` line names the pane.
 - Once the ledger reserves a run for submission, a crash can leave that run
   `uncertain`. This is intentional: a nontransactional Herdr command can have
   reached the agent before a network or process failure. Inspect Herdr and

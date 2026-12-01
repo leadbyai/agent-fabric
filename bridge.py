@@ -381,6 +381,20 @@ def agent_title(agent: dict, pane_id: str) -> str:
     return str(agent.get("terminal_title_stripped") or agent.get("name") or pane_id)
 
 
+class WaitExpired(RuntimeError):
+    """A queued message that was never submitted: the chat says so plainly, as a message."""
+
+
+def queued_line(title: str, position: int) -> str:
+    """What OpenBot shows in place of "Thinking" while a message waits for a busy agent."""
+    return (f"{title} is busy with another task. Your message is queued (position {position}) "
+            f"and goes to {title} as soon as it's free.")
+
+
+def not_delivered_line(title: str) -> str:
+    return f"Not delivered: nothing was sent to {title}. Please resend this message."
+
+
 def held_line(title: str, question: str | None) -> str:
     """What OpenBot shows in place of "Thinking" while a message is held."""
     waiting = f"{title} is waiting for an answer on its own screen"
@@ -1782,6 +1796,8 @@ class Handler(BaseHTTPRequestHandler):
             f"Not delivered: {agent_title(agent, pane_id)} still has a question open on its own screen "
             f"after {hold_minutes} min. No prompt submitted. Answer it there, then send this again.")
         last_progress = 0.0
+        last_queued = None
+        title = agent_title(agent, pane_id)
 
         def progress_if_due(state: str) -> None:
             nonlocal last_progress
@@ -1789,6 +1805,16 @@ class Handler(BaseHTTPRequestHandler):
             if now - last_progress >= HEARTBEAT_SECONDS:
                 self.send_progress(state)
                 last_progress = now
+
+        def show_queued(position: int) -> None:
+            # A visible line the first time, and again only when the position changes.
+            nonlocal last_queued, last_progress
+            if position != last_queued:
+                last_queued = position
+                self.send_progress_line("queued", queued_line(title, position))
+                last_progress = time.monotonic()
+            else:
+                progress_if_due("queued")
 
         try:
             if wait_enabled:
@@ -1816,6 +1842,8 @@ class Handler(BaseHTTPRequestHandler):
                             have_lock = True
                             queue_ticket = None
                             break
+                        # Place in line (1 = next in): messages queued ahead, plus one already holding this agent.
+                        position = pane_queue.index(queue_ticket) + (2 if lock.locked() else 1)
                     with WAIT_QUEUES_GUARD:
                         hold = HOLDS.get((session, pane_id))
                     if hold is not None:
@@ -1823,9 +1851,12 @@ class Handler(BaseHTTPRequestHandler):
                         deadline = max(deadline, hold["until"])
                     if time.monotonic() >= deadline:
                         if hold is not None:
-                            raise RuntimeError(question_expired)
-                        raise RuntimeError("Agent is still busy; waiting expired. No prompt submitted.")
-                    progress_if_due("queued")
+                            raise WaitExpired(question_expired)
+                        raise WaitExpired("Agent is still busy; waiting expired. No prompt submitted.")
+                    if hold is None:
+                        show_queued(position)
+                    else:
+                        progress_if_due("queued")
                     time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
             current_agent = agent_record(session, pane_id)
@@ -1847,7 +1878,7 @@ class Handler(BaseHTTPRequestHandler):
                 if state == "blocked":
                     hold = hold_for(hold_key)
                     if time.monotonic() >= hold["until"]:
-                        raise RuntimeError(question_expired)
+                        raise WaitExpired(question_expired)
                     # After the answer the agent usually works on; wait for that turn too.
                     deadline = max(deadline, time.monotonic() + BUSY_WAIT_SECONDS)
                     line = held_line(agent_title(current_agent, pane_id), held_question(session, pane_id))
@@ -1860,8 +1891,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     end_hold(hold_key)
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("Agent is still working; waiting expired. No prompt submitted.")
-                    progress_if_due("queued")
+                        raise WaitExpired("Agent is still working; waiting expired. No prompt submitted.")
+                    show_queued(1)
                 time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
                 current_agent = agent_record(session, pane_id)
                 updated_ref = current_agent.get("agent_session", {}).get("value") if isinstance(
@@ -1887,7 +1918,7 @@ class Handler(BaseHTTPRequestHandler):
             if wait_enabled:
                 while not GLOBAL_SLOTS.acquire(blocking=False):
                     if time.monotonic() >= deadline:
-                        raise RuntimeError("Bridge is still at capacity; waiting expired. No prompt submitted.")
+                        raise WaitExpired("Bridge is still at capacity; waiting expired. No prompt submitted.")
                     progress_if_due("waiting_for_capacity")
                     time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
                 have_slot = True
@@ -2021,12 +2052,18 @@ class Handler(BaseHTTPRequestHandler):
             if ledger_reserved and LEDGER:
                 LEDGER.uncertain(request_key)
             # Journal every failed run, so a monitor sees it (the stream's error reaches only OpenBot).
-            self.log_message("run failed request=%s pilot=%s submitted=%s reason=%s",
+            self.log_message("run failed request=%s pilot=%s pane=%s submitted=%s reason=%s",
                              request_key[:12] if request_key else "-", locals().get("marker_id", "-"),
+                             f"{session}/{pane_id}",
                              "yes" if ledger_reserved or locals().get("reserved") else "unknown",
                              re.sub(r"\s+", " ", str(exc))[:160])
             try:
-                self.send_event({"type": "RUN_ERROR", "message": str(exc)})
+                if isinstance(exc, WaitExpired) and stream_started and not ledger_reserved:
+                    # Never submitted: say so as a chat message the person cannot miss, not only as an error.
+                    shown = str(exc) if str(exc).startswith("Not delivered:") else not_delivered_line(title)
+                    self.send_reply(msg_id, thread_id, run_id, shown)
+                else:
+                    self.send_event({"type": "RUN_ERROR", "message": str(exc)})
             except (BrokenPipeError, ConnectionResetError):
                 pass
         except (BrokenPipeError, ConnectionResetError):
