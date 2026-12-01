@@ -64,6 +64,20 @@ Set `HERMES_FOLLOW_PROFILE_CONFIG=0` to opt out.
 - **Binding:** loopback or the host's Tailscale (100.64.0.0/10) address only. Text only for now;
   attachments are refused with a clear error.
 
+## Files the agent hands back (0.8.0-hermes.7)
+
+With `--files-url https://<openbot>/api/agent-fabric/attachments` (unit env `OPENBOT_FILES_URL`), each OpenBot run that carries a signed run (`forwardedProps.openbotRun`) gets a private per-reply folder, `<profile home>/.openbot-outbox/<id>/` (0700). The prompt tells the agent to save a copy of any file the person should download there, and never to answer with a server path or a `MEDIA:` line.
+
+When the turn ends, `agent_files.deliver_files` (the same module as the Herdr gateway) sends each regular file to OpenBot's file route, using the credential OpenBot presented and the signed run. The link lines close the same reply message. Then the folder is removed.
+
+Refused, as on the Herdr gateway:
+- links and hard links;
+- credential-like names;
+- private-key contents;
+- more than 4 files, more than 25 MB per file, or more than 50 MB per reply.
+
+Paths or `MEDIA:` lines in the reply text are never read. Without `--files-url`, or without a signed run, nothing changes.
+
 ## Install (as the profiles' Unix user; additive user service)
 ```bash
 bash install-hermes.sh --source-dir <reviewed checkout> --profiles <a>,<b> --bind <tailscale-ip> --port 8767 \

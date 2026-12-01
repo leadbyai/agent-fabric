@@ -8,6 +8,7 @@
 #        [--hermes-home ~/.hermes] [--hermes-agent-dir DIR] [--python PATH]
 #        [--profile-token-sha256 NAME=HEX ...]     # per-profile hashes: each token reaches one profile
 #        [--token-sha256 HEX | --token-file PATH]   # bridge-wide: one token reaches every listed profile
+#        [--files-url URL]   # OpenBot .../api/agent-fabric/attachments: agents hand people files (hermes.7)
 #        [--timeout-seconds 900] [--no-start]
 #   bash install-hermes.sh --uninstall        # rollback: stop, disable and remove the unit and files
 set -euo pipefail
@@ -18,20 +19,21 @@ CONF_DIR="$HOME/.config/agent-fabric-hermes"
 STATE_DIR="$HOME/.local/state/agent-fabric-hermes"
 UNIT_DIR="$HOME/.config/systemd/user"
 SOURCE_DIR=""; PROFILES=""; BIND=""; PORT="8767"; HERMES_HOME_DIR="$HOME/.hermes"
-AGENT_DIR=""; PY=""; TOKEN_SOURCE=""; TOKEN_SHA256=""; PROFILE_HASHES=(); TIMEOUT_SECONDS="900"; SKIP_START=0; UNINSTALL=0
+AGENT_DIR=""; PY=""; TOKEN_SOURCE=""; TOKEN_SHA256=""; PROFILE_HASHES=(); TIMEOUT_SECONDS="900"; FILES_URL=""; SKIP_START=0; UNINSTALL=0
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() { sed -n '2,13p' "$0"; }
 
 while (($#)); do
   case "$1" in
-    --source-dir|--profiles|--bind|--port|--hermes-home|--hermes-agent-dir|--python|--token-file|--token-sha256|--profile-token-sha256|--timeout-seconds)
+    --source-dir|--profiles|--bind|--port|--hermes-home|--hermes-agent-dir|--python|--token-file|--token-sha256|--profile-token-sha256|--timeout-seconds|--files-url)
       (($# >= 2)) || die "Missing value for $1"
       case "$1" in
         --source-dir) SOURCE_DIR="$2" ;; --profiles) PROFILES="$2" ;; --bind) BIND="$2" ;;
         --port) PORT="$2" ;; --hermes-home) HERMES_HOME_DIR="$2" ;; --hermes-agent-dir) AGENT_DIR="$2" ;;
         --python) PY="$2" ;; --token-file) TOKEN_SOURCE="$2" ;; --token-sha256) TOKEN_SHA256="$2" ;;
         --profile-token-sha256) PROFILE_HASHES+=("$2") ;; --timeout-seconds) TIMEOUT_SECONDS="$2" ;;
+        --files-url) FILES_URL="$2" ;;
       esac
       shift 2 ;;
     --no-start) SKIP_START=1; shift ;;
@@ -54,8 +56,10 @@ if ((UNINSTALL)); then
   exit 0
 fi
 
-[[ -n "$SOURCE_DIR" && -f "$SOURCE_DIR/hermes_bridge.py" && -f "$SOURCE_DIR/bridge.py" && -f "$SOURCE_DIR/request_ledger.py" ]] \
-  || die "--source-dir must contain hermes_bridge.py, bridge.py and request_ledger.py (a checkout of the reviewed commit)"
+[[ -n "$SOURCE_DIR" && -f "$SOURCE_DIR/hermes_bridge.py" && -f "$SOURCE_DIR/bridge.py" && -f "$SOURCE_DIR/request_ledger.py" && -f "$SOURCE_DIR/agent_files.py" ]] \
+  || die "--source-dir must contain hermes_bridge.py, bridge.py, request_ledger.py and agent_files.py (a checkout of the reviewed commit)"
+[[ -z "${FILES_URL:-}" || "$FILES_URL" =~ ^https?://[A-Za-z0-9.:-]+/api/agent-fabric/attachments$ ]] \
+  || die "--files-url must be OpenBot's .../api/agent-fabric/attachments (no query, no credentials)"
 [[ "$PROFILES" =~ ^[a-z0-9][a-z0-9_-]{0,63}(,[a-z0-9][a-z0-9_-]{0,63})*$ ]] || die "Invalid --profiles"
 [[ "$PORT" =~ ^[0-9]{4,5}$ ]] && ((PORT >= 1024 && PORT <= 65535)) || die "Invalid --port"
 [[ "$TIMEOUT_SECONDS" =~ ^[0-9]{2,4}$ ]] && ((TIMEOUT_SECONDS >= 30 && TIMEOUT_SECONDS <= 3600)) || die "Invalid --timeout-seconds"
@@ -115,7 +119,7 @@ PY
 
 umask 077
 install -d -m 0700 "$APP_DIR" "$CONF_DIR" "$STATE_DIR" "$UNIT_DIR"
-for file in hermes_bridge.py bridge.py request_ledger.py; do
+for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py; do
   install -m 0600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
 done
 if [[ -n "$PROFILE_TOKENS" ]]; then
@@ -163,6 +167,7 @@ Environment=OPENBOT_BRIDGE_TIMEOUT_SECONDS=$TIMEOUT_SECONDS
 Environment=HERMES_APPROVAL_WAIT_SECONDS=0
 Environment=HERMES_ALLOW_NATIVE_ATTACH=0
 Environment=HERMES_FOLLOW_PROFILE_CONFIG=1
+${FILES_URL:+Environment=OPENBOT_FILES_URL=$FILES_URL}
 ExecStart=$PY -E -s $APP_DIR/hermes_bridge.py
 Restart=on-failure
 RestartSec=5
