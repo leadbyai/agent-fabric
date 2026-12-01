@@ -25,6 +25,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -36,10 +37,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import agent_files
 import bridge
 from request_ledger import RequestLedger
 
-VERSION = "0.8.0-hermes.6"
+VERSION = "0.8.0-hermes.7"
 PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 ROUTE_RE = re.compile(r"/profiles/([a-z0-9][a-z0-9_-]{0,63})/ag-ui\Z")
 SESSION_SOURCE = "gui"
@@ -78,7 +80,35 @@ def env_config() -> dict:
         "bound_session": os.environ.get("HERMES_BOUND_SESSION_ID", "").strip(),
         "media_root": os.environ.get("HERMES_BRIDGE_MEDIA_ROOT", "").strip(),
         "follow_profile": os.environ.get("HERMES_FOLLOW_PROFILE_CONFIG", "1").strip() != "0",
+        "files_url": os.environ.get("OPENBOT_FILES_URL", "").strip(),
     }
+
+
+def files_url_ok(value: str) -> bool:
+    """OpenBot's file route: https, or http to a loopback/private address. No credentials or query."""
+    parts = urlsplit(value)
+    if parts.username or parts.password or parts.query or parts.fragment or not parts.hostname:
+        return False
+    if not parts.path.endswith("/api/agent-fabric/attachments"):
+        return False
+    if parts.scheme == "https":
+        return True
+    try:
+        address = ipaddress.ip_address(parts.hostname)
+    except ValueError:
+        return False
+    return parts.scheme == "http" and (address.is_loopback or address.is_private
+                                       or address in ipaddress.ip_network("100.64.0.0/10"))
+
+
+def reply_files_prompt(outbox: Path) -> str:
+    """Tells the agent how to hand the person a file. Only this folder is read; paths in the reply are not."""
+    return (
+        "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, anything they should download): "
+        f"save a copy directly in {outbox.as_posix()}/ before you finish. Every file there is attached "
+        "to your reply as a download, up to 4 files of 25 MB each. The person may be on a phone and "
+        "cannot reach this server, so never answer with a server path or a MEDIA: line instead."
+    )
 
 
 def check_bind_host(host: str) -> None:
@@ -379,7 +409,7 @@ class Turn:
                 self.failure = str(payload.get("failure_reason") or payload.get("error") or status)[:300]
             self.final = text or self.streamed
 
-    async def run(self, attachments=(), *, outbox: Path | None = None) -> str:
+    async def run(self, attachments=(), *, outbox: Path | None = None, finish=None) -> str:
         receipt = await self.client.rpc("prompt.submit", session_id=self.session_id,
                                         input_id=self.input_id, text=self.text,
                                         **({"attachments": attachments} if attachments else {}))
@@ -420,6 +450,13 @@ class Turn:
                     preview = ("\n\n" if self.final else "") + screenshots
                     self._text(preview)
                     self.final += preview
+            if finish is not None:
+                # Files the agent left for the person: their link lines close the same message.
+                done = finish(self.final or "")
+                base = (self.final or "").rstrip()
+                if done != (self.final or ""):
+                    self._text(done[len(base):] if base and done.startswith(base) else done)
+                    self.final = done
             return self.final
         finally:
             if self.started_text:
@@ -620,6 +657,33 @@ class HermesHandler(bridge.Handler):
                 self.json_response(500, {"error": "The attached files could not be saved; nothing was sent"})
                 return
             prompt += files_prompt(saved)
+        forwarded = body.get("forwardedProps")
+        assertion = forwarded.get("openbotRun") if isinstance(forwarded, dict) else None
+        reply_box = None
+        if self.config.get("files_url") and isinstance(assertion, str) and assertion:
+            reply_box = (self.connector.profile_home(name) / ".openbot-outbox"
+                         / stable_id("reply", endpoint.profile_id, thread_id, run_id, length=24))
+            try:
+                reply_box.mkdir(mode=0o700, parents=True, exist_ok=True)
+                os.chmod(reply_box, 0o700)
+                os.chmod(reply_box.parent, 0o700)
+            except OSError as exc:
+                self.log_message("Reply file folder failed: %s", type(exc).__name__)
+                reply_box = None
+            else:
+                prompt += reply_files_prompt(reply_box)
+        credential = self.headers.get("Authorization", "")
+
+        def finish(reply: str) -> str:
+            if reply_box is None:
+                return reply
+            try:
+                return agent_files.deliver_files(
+                    reply, reply_box, url=self.config["files_url"], credential=credential, assertion=assertion,
+                    log=lambda line: self.log_message("%s request=%s", line, key[:12]))
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.log_message("Reply files failed: %s", type(exc).__name__)
+                return reply.rstrip() + "\n\nNot attached: the files could not be read."
         self.start_stream(thread_id, run_id)
         detached = {"value": False}
 
@@ -654,7 +718,7 @@ class HermesHandler(bridge.Handler):
                                 input_id=stable_id("input", endpoint.profile_id, thread_id, run_id),
                                 text=turn_prompt, timeout=self.config["timeout"],
                                 approval_wait=self.config["approval_wait"])
-                    return await turn.run(images, outbox=outbox)
+                    return await turn.run(images, outbox=outbox, finish=finish)
 
         try:
             reply = asyncio.run(work())
@@ -664,6 +728,9 @@ class HermesHandler(bridge.Handler):
             emit({"type": "RUN_ERROR", "message": f"Hermes run did not complete ({type(exc).__name__}). "
                                                   f"No duplicate prompt will be sent; check /requests/{key}."})
             return
+        finally:
+            if reply_box is not None:
+                shutil.rmtree(reply_box, ignore_errors=True)
         self.ledger.finish(key, reply)
         emit({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 
@@ -709,6 +776,8 @@ def main() -> None:
         sys.exit("OPENBOT_BRIDGE_TIMEOUT_SECONDS must be between 30 and 3600")
     if not 0 <= config["approval_wait"] <= 600:
         sys.exit("HERMES_APPROVAL_WAIT_SECONDS must be between 0 and 600")
+    if config["files_url"] and not files_url_ok(config["files_url"]):
+        sys.exit("OPENBOT_FILES_URL must be OpenBot's https (or private http) /api/agent-fabric/attachments")
     os.umask(0o077)
     HermesHandler.config = config
     HermesHandler.ledger = HermesLedger(config["ledger"])
