@@ -597,5 +597,113 @@ class HermesBridgeTests(unittest.TestCase):
                 hermes_bridge.check_bind_host(bad)
 
 
+
+class ReplyFilesTests(unittest.TestCase):
+    """hermes.7: files the agent saves in its per-reply folder reach the person as OpenBot downloads."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name) / "profiles"
+        self.gateway = FakeGateway()
+        self.gateway.profile_home = lambda name: self.home / name
+        self.ledger = hermes_bridge.HermesLedger(str(Path(tmp.name) / "ledger.sqlite3"))
+        self.sent = []
+        original = hermes_bridge.agent_files.upload
+
+        def fake_upload(url, credential, assertion, name, data, timeout=120):
+            self.sent.append((url, credential, assertion, name, data))
+            return {"id": "0" * 8 + "-0000-0000-0000-" + "0" * 12, "mimeType": "application/pdf"}
+        hermes_bridge.agent_files.upload = fake_upload
+        self.addCleanup(setattr, hermes_bridge.agent_files, "upload", original)
+        self.files_url = "https://chat.example.test/api/agent-fabric/attachments"
+        handler = type("H", (hermes_bridge.HermesHandler,), {
+            "config": {"token": TOKEN, "profiles": ("pilot",), "timeout": 30, "approval_wait": 0,
+                       "allow_native": False, "files_url": self.files_url},
+            "connector": self.gateway, "ledger": self.ledger,
+            "log_message": lambda *a: None})
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def post(self, forwarded):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+        body = {"threadId": "t-files", "runId": "r-files", "forwardedProps": forwarded,
+                "messages": [{"id": "m1", "role": "user", "content": "send me the pdf"}]}
+        conn.request("POST", "/profiles/pilot/ag-ui", json.dumps(body),
+                     {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        return response.status, response.read().decode()
+
+    def outbox_from_prompt(self, sid):
+        text = self.gateway.sessions[sid][-1]
+        start = text.index("save a copy directly in ") + len("save a copy directly in ")
+        return Path(text[start:text.index("/ before you finish")])
+
+    def script_saving(self, files):
+        def script(sid, admission):
+            outbox = self.outbox_from_prompt(sid)
+            for name, data in files.items():
+                (outbox / name).write_bytes(data)
+            return [("message.complete", {"text": "Here it is.", "status": "complete"})]
+        self.gateway.script = script
+
+    def test_saved_file_is_uploaded_and_linked_in_the_same_message(self):
+        self.script_saving({"resume.pdf": b"%PDF-1.7 test"})
+        status, data = self.post({"openbotRun": "signed-run"})
+        self.assertEqual(status, 200)
+        events = HermesBridgeTests.events(data)
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("Here it is.", text)
+        self.assertIn('[resume.pdf](/api/attachments/', text)
+        self.assertEqual([e["type"] for e in events].count("TEXT_MESSAGE_START"), 1)
+        self.assertEqual(self.sent[0][0], self.files_url)
+        self.assertEqual(self.sent[0][1], f"Bearer {TOKEN}")
+        self.assertEqual(self.sent[0][2], "signed-run")
+        self.assertEqual(self.sent[0][3:], ("resume.pdf", b"%PDF-1.7 test"))
+        prompt = self.gateway.sessions["S1"][-1]
+        self.assertIn("never answer with a server path", prompt)
+        self.assertFalse(any((self.home / "pilot" / ".openbot-outbox").iterdir()), "folder removed after the run")
+        self.assertIn("/api/attachments/", self.ledger.get(
+            hermes_bridge.RequestLedger.key(PROFILE_ID, "hermes", "t-files", "r-files"))["reply"])
+
+    def test_credential_named_and_private_key_files_are_refused(self):
+        self.script_saving({".env": b"A=1", "notes.txt": b"-----BEGIN PRIVATE KEY-----\nx"})
+        status, data = self.post({"openbotRun": "signed-run"})
+        self.assertEqual(status, 200)
+        text = "".join(e.get("delta", "") for e in HermesBridgeTests.events(data)
+                       if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertEqual(self.sent, [])
+        self.assertIn("notes.txt: contains a private key", text)
+
+    def test_paths_in_the_reply_are_never_picked_up(self):
+        secret = self.home / "pilot" / "memories" / "MEMORY.md"
+        secret.parent.mkdir(parents=True)
+        secret.write_text("private")
+        self.gateway.script = lambda sid, adm: [("message.complete", {
+            "text": f"MEDIA:{secret}\n{secret}", "status": "complete"})]
+        status, _ = self.post({"openbotRun": "signed-run"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.sent, [])
+
+    def test_without_a_signed_run_no_folder_is_offered(self):
+        self.gateway.script = lambda sid, adm: [("message.complete", {"text": "ok", "status": "complete"})]
+        status, _ = self.post({})
+        self.assertEqual(status, 200)
+        self.assertNotIn("save a copy directly in", self.gateway.sessions["S1"][-1])
+        self.assertFalse((self.home / "pilot" / ".openbot-outbox").exists())
+
+    def test_files_url_must_be_openbots_route(self):
+        ok = hermes_bridge.files_url_ok
+        self.assertTrue(ok("https://openbot.example.test/api/agent-fabric/attachments"))
+        self.assertTrue(ok("http://127.0.0.1:3001/api/agent-fabric/attachments"))
+        self.assertTrue(ok("http://100.100.10.20:3001/api/agent-fabric/attachments"))
+        self.assertFalse(ok("http://example.com/api/agent-fabric/attachments"))
+        self.assertFalse(ok("https://openbot.example.test/api/agent-fabric/browser"))
+        self.assertFalse(ok("https://u:p@openbot.example.test/api/agent-fabric/attachments"))
+        self.assertFalse(ok("https://openbot.example.test/api/agent-fabric/attachments?x=1"))
+
+
 if __name__ == "__main__":
     unittest.main()
