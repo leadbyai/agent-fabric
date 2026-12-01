@@ -466,6 +466,9 @@ class ModelRouteTests(unittest.TestCase):
         self.env_patch = patch.dict(os.environ, env)
         self.env_patch.start()
         self.addCleanup(self.env_patch.stop)
+        # The catalogues come from HOME above; a runner's own CLAUDE_CONFIG_DIR or CODEX_HOME would win over it.
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            os.environ.pop(name, None)
         spec = importlib.util.spec_from_file_location("bridge_model_test", PACKAGE_ROOT / "bridge.py")
         self.bridge = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.bridge)
