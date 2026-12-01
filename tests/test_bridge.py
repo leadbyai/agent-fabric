@@ -789,11 +789,65 @@ sys.exit(1)
         self.enable_bounded_queue(seconds=0.12)
         self.roster["Main"][0]["agent_status"] = "working"
         status, body = self.request("POST", "/ag-ui", self.message("Never delivered"))
-        self.assertEqual(status, 200)  # AG-UI errors use RUN_ERROR after stream starts.
+        self.assertEqual(status, 200)
         events = self.events(body)
-        self.assertEqual(events[-1]["type"], "RUN_ERROR")
-        self.assertIn("No prompt submitted", events[-1]["message"])
+        # Never submitted: the chat gets a plain message, not only an error.
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        content = [e["delta"] for e in events if e.get("type") == "TEXT_MESSAGE_CONTENT"]
+        self.assertEqual(content, ["Not delivered: nothing was sent to Demo. Please resend this message."])
+        lines = [e["value"].get("line") for e in events if e.get("name") == "agent-fabric.progress"
+                 and e["value"]["state"] == "queued" and e["value"].get("line")]
+        self.assertEqual(lines, ["Queued (position 1): Demo is busy with another task. "
+                                 "Your message goes in as soon as it's free."])
         self.assertEqual(self.prompts, [])
+
+    def test_queue_positions_are_shown_and_follow_the_line(self):
+        self.enable_bounded_queue(seconds=2)
+        agent = self.roster["Main"][0]
+        agent["agent_status"] = "working"
+        bodies = {}
+
+        def send(name, text):
+            bodies[name] = self.request("POST", "/ag-ui", self.message(text))[1]
+
+        first = threading.Thread(target=send, args=("first", "One"))
+        first.start()
+        time.sleep(0.15)
+        second = threading.Thread(target=send, args=("second", "Two"))
+        second.start()
+        time.sleep(0.15)
+        agent["agent_status"] = "idle"
+        first.join(timeout=5)
+        second.join(timeout=5)
+
+        def positions(body):
+            return [e["value"]["line"].split("(position ")[1].split(")")[0] for e in self.events(body)
+                    if e.get("name") == "agent-fabric.progress" and e["value"].get("line")
+                    and e["value"]["line"].startswith("Queued (position")]
+
+        self.assertEqual(positions(bodies["first"]), ["1"])
+        # The second waited behind the first, which already held the agent.
+        self.assertEqual(positions(bodies["second"]), ["2"])
+        self.assertEqual(self.events(bodies["first"])[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(self.events(bodies["second"])[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_a_message_that_finds_the_agent_idle_shows_no_queued_line(self):
+        self.enable_bounded_queue()
+        status, body = self.request("POST", "/ag-ui", self.message("Straight in"))
+        self.assertFalse(any(e.get("name") == "agent-fabric.progress" and e["value"].get("line")
+                             and "Queued" in e["value"]["line"] for e in self.events(body)))
+        self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
+
+    def test_expired_wait_journals_the_pane(self):
+        self.enable_bounded_queue(seconds=0.12)
+        self.roster["Main"][0]["agent_status"] = "working"
+        with patch.object(self.bridge.Handler, "log_message") as log:
+            self.request("POST", "/ag-ui", self.message("Never delivered"))
+        failed = [c.args for c in log.call_args_list if c.args and c.args[0].startswith("run failed")]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("pane=%s", failed[0][0])
+        self.assertIn("wA:p1", failed[0][3])
 
     def test_blocked_agent_is_not_queued_or_prompted(self):
         self.enable_bounded_queue()
@@ -890,9 +944,10 @@ sys.exit(1)
         self.roster["Main"][0]["agent_status"] = "blocked"
         status, body = self.request("POST", "/ag-ui", self.message("Never delivered"))
         events = self.events(body)
-        self.assertEqual(events[-1]["type"], "RUN_ERROR")
-        self.assertIn("still has a question open on its own screen", events[-1]["message"])
-        self.assertIn("No prompt submitted", events[-1]["message"])
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        content = "".join(e["delta"] for e in events if e.get("type") == "TEXT_MESSAGE_CONTENT")
+        self.assertTrue(content.startswith("Not delivered: Demo still has a question open on its own screen"))
+        self.assertIn("No prompt submitted", content)
         self.assertEqual(self.prompts, [])
         # The expired hold is gone, so a later message gets a fresh one.
         self.assertEqual(self.bridge.HOLDS, {})
