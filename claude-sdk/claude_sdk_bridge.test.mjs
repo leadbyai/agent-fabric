@@ -398,3 +398,86 @@ test("a repeated init in one run (background task re-entry) is accepted; a diffe
   const bad = await post("bg", "r3");
   assert.deepEqual([bad.at(-1).type, bad.at(-1).code], ["RUN_ERROR", "session_changed"]);
 });
+
+// ------------------------------------------------------------------ files the agent hands back (0.2.1)
+import { existsSync as fexists, linkSync, readdirSync as freaddir, symlinkSync as fsymlink, writeFileSync as fwrite } from "node:fs";
+import { deliverFiles, filesUrlOk, looksLikeCredential } from "./agent_files.mjs";
+
+function savingQuery(files) {
+  return ({ prompt, options }) => (async function* () {
+    yield { type: "system", subtype: "init", session_id: "F1" };
+    const m = /save a copy directly in (\S+?)\/ before you finish/.exec(prompt);
+    if (m) for (const [name, data] of Object.entries(files)) fwrite(path.join(m[1], name), data);
+    yield { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: m ? "Here it is." : "No folder." } } };
+    yield { type: "result", subtype: "success", session_id: "F1" };
+  })();
+}
+
+async function filesSetup(t, files) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkf-"));
+  const sent = [];
+  const fetchImpl = async (url, init) => { const b = JSON.parse(init.body);
+    sent.push({ url, credential: init.headers["x-agent-fabric-credential"], run: b.run, name: b.name, data: Buffer.from(b.data, "base64").toString() });
+    return new Response(JSON.stringify({ id: "00000000-0000-0000-0000-000000000000", mimeType: "application/pdf" }), { status: 200 }); };
+  const handle = createBridge({ query: savingQuery(files), ledger: new Ledger(path.join(dir, "ledger.sqlite3")), fetchImpl,
+    config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30,
+      filesUrl: "https://openbot.example.test/api/agent-fabric/attachments" } });
+  const server = createServer((req, res) => handle(req, res));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const post = async (forwardedProps) => {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/ag-ui`, { method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ threadId: "tf", runId: "rf", forwardedProps, messages: [{ id: "m", role: "user", content: "pdf please" }] }) });
+    const events = (await r.text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+    return { events, text: events.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("") };
+  };
+  return { dir, sent, post };
+}
+
+test("a file the agent saves reaches OpenBot and its link closes the same message; folder removed", async (t) => {
+  const { dir, sent, post } = await filesSetup(t, { "report.pdf": "%PDF-1.7 x" });
+  const { events, text } = await post({ openbotRun: "signed" });
+  assert.match(text, /Here it is\.\n\n\[report\.pdf\]\(\/api\/attachments\/0{8}-/);
+  assert.equal(events.filter((e) => e.type === "TEXT_MESSAGE_START").length, 1);
+  assert.deepEqual(sent, [{ url: "https://openbot.example.test/api/agent-fabric/attachments", credential: `Bearer ${TOKEN}`,
+    run: "signed", name: "report.pdf", data: "%PDF-1.7 x" }]);
+  assert.deepEqual(freaddir(path.join(dir, ".openbot-outbox")), []);
+});
+
+test("credential names and private keys are refused; nothing without a signed run", async (t) => {
+  const a = await filesSetup(t, { ".env": "A=1", "id_rsa": "x", "notes.txt": "-----BEGIN PRIVATE KEY-----\nx" });
+  const { text } = await a.post({ openbotRun: "signed" });
+  assert.deepEqual(a.sent, []);
+  assert.match(text, /id_rsa: looks like a credential/);
+  assert.match(text, /notes\.txt: contains a private key/);
+  const b = await filesSetup(t, { "report.pdf": "%PDF" });
+  const r = await b.post({});
+  assert.equal(r.text, "No folder.");
+  assert.equal(fexists(path.join(b.dir, ".openbot-outbox")), false);
+});
+
+test("links and hard links in the folder are not sent", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkl-"));
+  fwrite(path.join(dir, "..secret"), "s");
+  const box = path.join(dir, "box"); (await import("node:fs")).mkdirSync(box);
+  fsymlink(path.join(dir, "..secret"), path.join(box, "link.pdf"));
+  linkSync(path.join(dir, "..secret"), path.join(box, "hard.pdf"));
+  const sent = [];
+  const out = await deliverFiles("ok", box, { url: "https://x.test/api/agent-fabric/attachments", credential: "B", assertion: "r",
+    fetchImpl: async () => { sent.push(1); return new Response("{}"); } });
+  assert.deepEqual(sent, []);
+  assert.match(out, /hard\.pdf: hard links are not sent/);
+  assert.match(out, /link\.pdf: links are not sent/);
+});
+
+test("files url must be OpenBot's route; credential names", () => {
+  assert.equal(filesUrlOk("https://openbot.example.test/api/agent-fabric/attachments"), true);
+  assert.equal(filesUrlOk("http://127.0.0.1:3001/api/agent-fabric/attachments"), true);
+  assert.equal(filesUrlOk("http://172.17.0.1:3001/api/agent-fabric/attachments"), true);
+  assert.equal(filesUrlOk("http://example.com/api/agent-fabric/attachments"), false);
+  assert.equal(filesUrlOk("https://u:p@openbot.example.test/api/agent-fabric/attachments"), false);
+  assert.equal(filesUrlOk("https://openbot.example.test/api/agent-fabric/browser"), false);
+  for (const n of [".env.local", "auth.json", "server.key", "id_ed25519", "bridge.token"]) assert.equal(looksLikeCredential(n), true, n);
+  assert.equal(looksLikeCredential("report.pdf"), false);
+});
