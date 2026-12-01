@@ -481,3 +481,33 @@ test("files url must be OpenBot's route; credential names", () => {
   for (const n of [".env.local", "auth.json", "server.key", "id_ed25519", "bridge.token"]) assert.equal(looksLikeCredential(n), true, n);
   assert.equal(looksLikeCredential("report.pdf"), false);
 });
+
+test("a symlinked reply folder or parent is never read", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdks-"));
+  const real = path.join(dir, "real"); (await import("node:fs")).mkdirSync(real);
+  fwrite(path.join(real, "MEMORY.md"), "private");
+  fsymlink(real, path.join(dir, "box"));
+  const sent = [];
+  const opts = { url: "https://x.test/api/agent-fabric/attachments", credential: "B", assertion: "r",
+    fetchImpl: async () => { sent.push(1); return new Response("{}"); } };
+  assert.match(await deliverFiles("ok", path.join(dir, "box"), opts), /Not attached: the reply folder is not safe/);
+  const parent = path.join(dir, "parent"); fsymlink(dir, parent);
+  assert.match(await deliverFiles("ok", path.join(parent, "real"), opts), /not safe/);
+  assert.deepEqual(sent, []);
+});
+
+test("a symlinked or unusable .openbot-outbox in the workspace: the turn runs without files", async (t) => {
+  const a = await filesSetup(t, { "report.pdf": "%PDF" });
+  const elsewhere = mkdtempSync(path.join(os.tmpdir(), "sdke-"));
+  fsymlink(elsewhere, path.join(a.dir, ".openbot-outbox"));
+  const r1 = await a.post({ openbotRun: "signed" });
+  assert.equal(r1.text, "No folder.");
+  assert.deepEqual(freaddir(elsewhere), []);
+  assert.deepEqual(a.sent, []);
+  const b = await filesSetup(t, { "report.pdf": "%PDF" });
+  fwrite(path.join(b.dir, ".openbot-outbox"), "not a folder");
+  const r2 = await b.post({ openbotRun: "signed" });
+  assert.equal(r2.text, "No folder.");
+  assert.ok(r2.events.some((e) => e.type === "RUN_FINISHED"));
+  assert.deepEqual(b.sent, []);
+});

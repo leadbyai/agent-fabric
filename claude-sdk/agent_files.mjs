@@ -9,7 +9,7 @@
 // Refused before anything is sent: links (O_NOFOLLOW), hard links, anything that is not a regular file,
 // credential-like names, files holding a private-key PEM header, more than 4 files, more than 25 MB per
 // file or 50 MB per reply. Paths named in the reply text are never read; only the per-reply folder is.
-import { closeSync, constants, fstatSync, openSync, readSync, readdirSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync } from "node:fs";
 import path from "node:path";
 
 export const MAX_FILES = 4;
@@ -56,6 +56,14 @@ export function replyFilesPrompt(outbox) {
     + "never answer with a server path instead.";
 }
 
+/** The reply folder and its parent must be real directories, never symbolic links (checked before every read). */
+export function folderSafe(outbox) {
+  try {
+    const box = lstatSync(outbox), parent = lstatSync(path.dirname(outbox));
+    return box.isDirectory() && !box.isSymbolicLink() && parent.isDirectory() && !parent.isSymbolicLink();
+  } catch { return false; }
+}
+
 function deliverableNames(outbox) {
   return readdirSync(outbox).sort().filter((n) => !n.startsWith(".") && !n.endsWith(".tmp"));
 }
@@ -63,6 +71,7 @@ function deliverableNames(outbox) {
 export function readSafely(outbox, name) {
   if (name === "." || name === ".." || name.includes("/") || /[\r\n]/.test(name) || name.length > 255) throw new Error("unsafe file name");
   if (looksLikeCredential(name)) throw new Error("looks like a credential");
+  if (!folderSafe(outbox)) throw new Error("the reply folder is not safe");
   let fd;
   try { fd = openSync(path.join(outbox, name), constants.O_RDONLY | constants.O_NOFOLLOW); }
   catch (e) { throw new Error(e?.code === "ELOOP" ? "links are not sent" : "could not be opened"); }
@@ -100,6 +109,10 @@ const linkName = (n) => (n.replace(/[\[\]\r\n"]/g, "_").trim() || "file").slice(
 
 /** The reply with one link line per delivered file, and a plain note for any that was not. */
 export async function deliverFiles(reply, outbox, { url, credential, assertion, log = () => {}, fetchImpl = fetch }) {
+  if (!folderSafe(outbox)) {
+    log("agent files refused: reply folder or its parent is not a plain directory");
+    return (reply.trim() ? reply.trimEnd() + "\n\n" : "") + "Not attached: the reply folder is not safe.";
+  }
   let names;
   try { names = deliverableNames(outbox); } catch { return reply; }
   if (!names.length) return reply;

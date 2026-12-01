@@ -30,7 +30,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, read
 import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { deliverFiles, filesUrlOk, replyFilesPrompt } from "./agent_files.mjs";
+import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
 
 export const VERSION = "0.2.1-sdk-agent";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
@@ -210,10 +210,19 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     // A private per-reply folder inside the conversation workspace (not a pinned template file).
     let outbox = null;
     if (files) {
-      outbox = path.join(cwd, ".openbot-outbox", stableId("reply", thread, files.run).slice(0, 24));
-      mkdirSync(outbox, { recursive: true, mode: 0o700 });
-      chmodSync(outbox, 0o700); chmodSync(path.dirname(outbox), 0o700);
-      text += replyFilesPrompt(outbox);
+      // A failure here never fails the turn: log it and run without the files folder.
+      const root = path.join(cwd, ".openbot-outbox");
+      const box = path.join(root, stableId("reply", thread, files.run).slice(0, 24));
+      try {
+        if (existsSync(root) && (lstatSync(root).isSymbolicLink() || !lstatSync(root).isDirectory())) throw new Error("unsafe root");
+        mkdirSync(box, { recursive: true, mode: 0o700 });
+        chmodSync(box, 0o700); chmodSync(root, 0o700);
+        if (!folderSafe(box)) throw new Error("unsafe folder");
+        outbox = box;
+        text += replyFilesPrompt(outbox);
+      } catch (e) {
+        console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
+      }
     }
     try {
     const options = { ...sdkOptions(config, cwd), abortController: signal,
@@ -277,7 +286,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     }
     if (started) emit({ type: "TEXT_MESSAGE_END", messageId });
     return reply.trim();
-    } finally { if (outbox) rmSync(outbox, { recursive: true, force: true }); }
+    } finally { if (outbox && folderSafe(outbox)) rmSync(outbox, { recursive: true, force: true }); }
   }
 
   return async function handle(req, res) {
