@@ -537,6 +537,44 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
         self.assertEqual(len(self.prompts), 1)
 
+    def stalled_with_screen(self, screen):
+        base = self.fake_command
+
+        def stalled(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                base(*args, **kwargs)
+                raise RuntimeError('Herdr command failed (exit=1): {"error":{"code":"agent_prompt_stalled",'
+                                   '"message":"agent prompt produced no observed working or blocked state"}}')
+            if args[:2] == ("agent", "read"):
+                return screen
+            return base(*args, **kwargs)
+
+        self.bridge.command = stalled
+        status, body = self.request("POST", "/ag-ui", self.message("Are you there?"))
+        self.assertEqual(status, 200)
+        return self.events(body)[-1]
+
+    def test_signed_out_agent_gets_a_plain_sign_in_message(self):
+        last = self.stalled_with_screen("❯ Are you there?\n\n● Login reached its time limit · Please run /login\n\n"
+                                        "✻ Baked for 0s · done 9:32 PM\n❯ \n  ⏵⏵ bypass permissions on")
+        self.assertEqual(last["type"], "RUN_ERROR")
+        self.assertIn("signed out of Claude", last["message"])
+        self.assertNotIn("agent_prompt_stalled", last["message"])
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_stall_without_sign_in_note_keeps_the_herdr_error(self):
+        last = self.stalled_with_screen("✻ Baked for 0s · done\n"
+                                        "● Remote Control disconnected — OAuth token unavailable — run /login\n❯ ")
+        self.assertEqual(last["type"], "RUN_ERROR")
+        self.assertIn("agent_prompt_stalled", last["message"])
+
+    def test_signed_out_screen_reads_only_the_tail(self):
+        old = "● Please run /login\n" + "\n".join(f"line {i}" for i in range(30))
+        self.assertFalse(self.bridge.signed_out_screen(old))
+        self.assertTrue(self.bridge.signed_out_screen("x\n● Invalid API key · Please run /login\n❯"))
+        self.assertFalse(self.bridge.signed_out_screen("❯ why does it say Please run /login?\n❯"))
+        self.assertTrue(self.bridge.signed_out_screen("  ⎿  Not logged in · Please run /login\n❯"))
+
     def test_working_turn_outlives_the_correlation_window(self):
         self.enable_bounded_queue()
         self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "long-reply.sqlite3"))
