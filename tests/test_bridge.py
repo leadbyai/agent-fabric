@@ -572,6 +572,8 @@ class BridgeTests(unittest.TestCase):
         old = "● Please run /login\n" + "\n".join(f"line {i}" for i in range(30))
         self.assertFalse(self.bridge.signed_out_screen(old))
         self.assertTrue(self.bridge.signed_out_screen("x\n● Invalid API key · Please run /login\n❯"))
+        self.assertFalse(self.bridge.signed_out_screen("❯ why does it say Please run /login?\n❯"))
+        self.assertTrue(self.bridge.signed_out_screen("  ⎿  Not logged in · Please run /login\n❯"))
 
     def test_working_turn_outlives_the_correlation_window(self):
         self.enable_bounded_queue()

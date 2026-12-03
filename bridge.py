@@ -227,8 +227,10 @@ SIGNED_OUT_MESSAGE = ("This agent is signed out of Claude, so it could not answe
 
 def signed_out_screen(screen: str, lines: int = 12) -> bool:
     """True when the last lines of the pane show Claude asking for /login (Remote Control-only notes excluded)."""
-    tail = [line for line in screen.splitlines() if line.strip()][-lines:]
-    return any(SIGNED_OUT.search(line) and "Remote Control" not in line for line in tail)
+    tail = [line.strip() for line in screen.splitlines() if line.strip()][-lines:]
+    # Only Claude's own status lines (● or ⎿), so text the person or the agent typed cannot match.
+    return any(line[:1] in ("●", "⎿") and SIGNED_OUT.search(line) and "Remote Control" not in line
+               for line in tail)
 
 
 def normalized_state(agent: dict) -> str:
@@ -1187,8 +1189,9 @@ class Handler(BaseHTTPRequestHandler):
         if timeout_error is not None and "agent_prompt_stalled" in str(timeout_error):
             # Herdr saw no working state: most often Claude refused the prompt because it is signed out.
             try:
-                screen = command("agent", "read", pane_id, session=session, wait_seconds=15)
-            except (RuntimeError, subprocess.TimeoutExpired):
+                screen = command("agent", "read", pane_id, "--source", "visible",
+                                 session=session, wait_seconds=15)
+            except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
                 screen = ""
             if signed_out_screen(screen):
                 raise RuntimeError(SIGNED_OUT_MESSAGE) from timeout_error
