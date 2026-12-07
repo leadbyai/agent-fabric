@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -25,6 +26,8 @@ class Sender:
 
 class DeliverFilesTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ))
+        os.environ.pop("AGENT_FILES_INCLUDE_IMAGES", None)
         self.tmp = tempfile.TemporaryDirectory()
         self.outbox = Path(self.tmp.name) / "outbox"
         self.outbox.mkdir(mode=0o700)
@@ -57,22 +60,14 @@ class DeliverFilesTests(unittest.TestCase):
         (self.outbox / "background.jpg").write_bytes(b"\xff\xd8\xff" + b"\0" * 500)
         (self.outbox / "browser.json").write_text("{}")
         sender = Sender(mime="image/jpeg")
-        old = os.environ.get("AGENT_FILES_INCLUDE_IMAGES")
         os.environ["AGENT_FILES_INCLUDE_IMAGES"] = "1"
-        try:
-            reply = self.deliver(send=sender)
-        finally:
-            if old is None:
-                os.environ.pop("AGENT_FILES_INCLUDE_IMAGES", None)
-            else:
-                os.environ["AGENT_FILES_INCLUDE_IMAGES"] = old
+        reply = self.deliver(send=sender)
         self.assertEqual([call[3] for call in sender.calls], ["background.jpg"])
         self.assertEqual(reply, f'Here it is.\n\n[background.jpg](/api/attachments/{ID} "image/jpeg")')
         self.assertIn("agent file sent", self.logs[0])
 
     def test_pictures_stay_with_the_inline_path_by_default(self):
         (self.outbox / "shot.webp").write_bytes(b"RIFF\0\0\0\0WEBP")
-        os.environ.pop("AGENT_FILES_INCLUDE_IMAGES", None)
         sender = Sender()
         self.assertEqual(self.deliver(send=sender), "Here it is.")
         self.assertEqual(sender.calls, [])

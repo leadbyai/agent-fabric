@@ -38,6 +38,8 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 def include_images() -> bool:
     """True where no other path reads images from this folder (set per gateway, default off)."""
     return os.environ.get("AGENT_FILES_INCLUDE_IMAGES", "").strip() == "1"
+
+
 # Gateway-owned files that live in the outbox and are never deliverables.
 RESERVED = {"browser.json"}
 UUID = re.compile(r"[0-9a-fA-F-]{36}\Z")
