@@ -53,6 +53,30 @@ class DeliverFilesTests(unittest.TestCase):
         (self.outbox / ".hidden").write_text("x")
         self.assertEqual(self.deliver(), "Here it is.")
 
+    def test_pictures_go_out_as_downloads_where_the_gateway_has_no_other_image_path(self):
+        (self.outbox / "background.jpg").write_bytes(b"\xff\xd8\xff" + b"\0" * 500)
+        (self.outbox / "browser.json").write_text("{}")
+        sender = Sender(mime="image/jpeg")
+        old = os.environ.get("AGENT_FILES_INCLUDE_IMAGES")
+        os.environ["AGENT_FILES_INCLUDE_IMAGES"] = "1"
+        try:
+            reply = self.deliver(send=sender)
+        finally:
+            if old is None:
+                os.environ.pop("AGENT_FILES_INCLUDE_IMAGES", None)
+            else:
+                os.environ["AGENT_FILES_INCLUDE_IMAGES"] = old
+        self.assertEqual([call[3] for call in sender.calls], ["background.jpg"])
+        self.assertEqual(reply, f'Here it is.\n\n[background.jpg](/api/attachments/{ID} "image/jpeg")')
+        self.assertIn("agent file sent", self.logs[0])
+
+    def test_pictures_stay_with_the_inline_path_by_default(self):
+        (self.outbox / "shot.webp").write_bytes(b"RIFF\0\0\0\0WEBP")
+        os.environ.pop("AGENT_FILES_INCLUDE_IMAGES", None)
+        sender = Sender()
+        self.assertEqual(self.deliver(send=sender), "Here it is.")
+        self.assertEqual(sender.calls, [])
+
     def test_credentials_are_refused_by_name_and_by_content(self):
         (self.outbox / ".env").write_text("TOKEN=1")
         (self.outbox / "auth.json").write_text("{}")
