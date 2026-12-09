@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 import activity_line
+import slash_commands
 import agent_files
 import herdr_browser
 import model_control
@@ -75,6 +76,8 @@ LEDGER_PATH = os.environ.get("OPENBOT_BRIDGE_LEDGER_PATH", "").strip()
 LEDGER: RequestLedger | None = None
 HEARTBEAT_SECONDS = 15.0
 STATE_POLL_SECONDS = 2.0
+# How long a slash command may run before its answer is left on the agent's own screen (/compact takes a while).
+COMMAND_WAIT_SECONDS = int(os.environ.get("OPENBOT_BRIDGE_COMMAND_WAIT_SECONDS", "900"))
 # OpenBot's Bot activity line (activity_line.py): read the pane every ACTIVITY_SECONDS while a request
 # runs and send what it is doing when that changes. OPENBOT_ACTIVITY_LINE=0 keeps the bare heartbeat.
 ACTIVITY_LINE = os.environ.get("OPENBOT_ACTIVITY_LINE", "1").strip() != "0"
@@ -158,6 +161,8 @@ PANE_RE = re.compile(r"w[0-9A-Za-z]+:p[0-9A-Za-z]+\Z")
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 AGENT_ROUTE = re.compile(r"/sessions/([A-Za-z0-9][A-Za-z0-9_-]{0,63})/agents/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)/ag-ui\Z")
 MODEL_ROUTE = re.compile(r"/sessions/([A-Za-z0-9][A-Za-z0-9_-]{0,63})/agents/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)/model\Z")
+# The slash commands an agent offers (slash_commands.py); same route token as its ag-ui route.
+COMMANDS_ROUTE = re.compile(r"/sessions/([A-Za-z0-9][A-Za-z0-9_-]{0,63})/agents/(w[0-9A-Za-z]+:p[0-9A-Za-z]+)/commands\Z")
 # Session-only model/effort switching (model_control.py). "off" keeps reading but refuses switches.
 MODEL_SWITCH = os.environ.get("OPENBOT_BRIDGE_MODEL_SWITCH", "on").strip().lower() != "off"
 MODEL_CACHE_SECONDS = 600.0
@@ -342,6 +347,75 @@ def public_agent_info(session: str, agent: dict) -> dict:
             "agent": agent.get("agent") or "",
             "cwd": agent.get("foreground_cwd") or agent.get("cwd") or "",
             "ag_ui_path": f"/sessions/{session}/agents/{pane}/ag-ui"}
+
+
+def pane_process(session: str, pane_id: str) -> dict:
+    output = command("pane", "process-info", "--pane", pane_id, session=session)
+    info = json.loads(output).get("result", {}).get("process_info", {})
+    return info if isinstance(info, dict) else {}
+
+
+def _proc_env(pid: int) -> dict[str, str]:
+    try:
+        raw = (Path("/proc") / str(pid) / "environ").read_bytes()
+    except OSError:
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        name, _, value = item.partition(b"=")
+        if name in (b"CLAUDE_CONFIG_DIR", b"HOME", b"HERMES_HOME"):
+            env[name.decode()] = value.decode("utf-8", "replace")
+    return env
+
+
+def hermes_profile_home(info: dict) -> str | None:
+    """The Hermes profile directory a pane's `hermes [-p NAME]` runs in, or None."""
+    for process in info.get("foreground_processes") or []:
+        if not isinstance(process, dict) or process.get("name") != "hermes":
+            continue
+        argv = [str(a) for a in process.get("argv") or []]
+        profile = None
+        for flag in ("-p", "--profile"):
+            if flag in argv and argv.index(flag) + 1 < len(argv):
+                profile = argv[argv.index(flag) + 1]
+        env = _proc_env(process["pid"]) if isinstance(process.get("pid"), int) else {}
+        home = env.get("HERMES_HOME") or (env["HOME"] + "/.hermes" if env.get("HOME") else "")
+        if not home or not os.path.isabs(home):
+            return None
+        if profile is None or profile == "default":
+            return home
+        if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile):
+            return None
+        return str(Path(home) / "profiles" / profile)
+    return None
+
+
+def command_request(body: dict) -> str | None:
+    """The slash command OpenBot asked for (forwardedProps.lbaiCommand), or None for an ordinary message."""
+    forwarded = body.get("forwardedProps")
+    value = forwarded.get("lbaiCommand") if isinstance(forwarded, dict) else None
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def forwarded_flag(body: dict, name: str) -> bool:
+    forwarded = body.get("forwardedProps")
+    return isinstance(forwarded, dict) and forwarded.get(name) is True
+
+
+def pane_commands(session: str, pane_id: str, agent: dict) -> list:
+    """The slash commands this pane's agent offers (slash_commands.py). Raises LookupError for an agent
+    kind that has none, and the usual Herdr errors."""
+    kind = str(agent.get("agent") or "")
+    info = pane_process(session, pane_id)
+    if kind == "claude":
+        found = transcript_reply.claude_process(info)
+        if found is None:
+            raise LookupError("not a Claude Code pane")
+        pid, cwd = found
+        return slash_commands.claude_catalogue(cwd, slash_commands.config_dir_of(_proc_env(pid)))
+    if kind == "hermes":
+        return slash_commands.hermes_catalogue(hermes_profile_home(info))
+    raise LookupError(f"{kind or 'this agent'} has no slash commands here")
 
 
 def live_target(session: str, pane_id: str) -> dict:
@@ -1229,6 +1303,20 @@ class Handler(BaseHTTPRequestHandler):
         if scope == DISCOVERY and path not in ("/agents", "/attention"):
             self.json_response(404, {"error": "not_found"})
             return
+        commands_route = COMMANDS_ROUTE.fullmatch(path.rstrip("/"))
+        if commands_route:
+            agent = self.model_target(scope, commands_route)
+            if agent is not None:
+                try:
+                    listed = pane_commands(*commands_route.groups(), agent)
+                    self.json_response(200, {"agent": str(agent.get("agent") or ""), "supported": True,
+                                             "commands": [c.public() for c in listed]})
+                except LookupError as exc:
+                    self.json_response(200, {"agent": str(agent.get("agent") or ""), "supported": False,
+                                             "reason": str(exc), "commands": []})
+                except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError):
+                    self.json_response(503, {"error": "Herdr session unavailable"})
+            return
         model_route = MODEL_ROUTE.fullmatch(path.rstrip("/"))
         if model_route:
             agent = self.model_target(scope, model_route)
@@ -1460,6 +1548,65 @@ class Handler(BaseHTTPRequestHandler):
             return
         status, result = herdr_browser.call(key, body)
         self.json_response(status, result)
+
+    def run_command(self, session: str, pane_id: str, agent: dict, requested: str, *, owner: bool) -> str:
+        """Type one allowed slash command into the pane and return what it answered (slash_commands.py).
+        A refused command returns its one-sentence reason and types nothing."""
+        kind = str(agent.get("agent") or "")
+        try:
+            catalogue = pane_commands(session, pane_id, agent)
+            line = slash_commands.check(requested, catalogue, owner=owner)
+        except slash_commands.Refused as exc:
+            self.log_message("slash command refused agent=%s/%s reason=%s", session, pane_id, str(exc)[:80])
+            return str(exc)
+        except LookupError as exc:
+            return f"This agent doesn't take slash commands from OpenBot ({exc})."
+        name = line[1:].split(" ", 1)[0]
+        path = None
+        offset = 0
+        if kind == "claude":
+            identity = agent.get("agent_session")
+            herdr_session_id = identity.get("value") if isinstance(identity, dict) else None
+            try:
+                path = transcript_reply.transcript_path(pane_process(session, pane_id), herdr_session_id)
+                offset = slash_commands.transcript_size(path)
+            except transcript_reply.Unavailable:
+                path = None
+        before = ""
+        if path is None:
+            try:
+                before = HerdrPane(session, pane_id).screen()
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                before = ""
+        self.log_message("slash command agent=%s/%s command=/%s", session, pane_id, name)
+        args = ("agent", "prompt", pane_id, line, "--wait", "--until", "idle", "--until", "done",
+                "--until", "blocked", "--timeout", str(TIMEOUT_MS))
+        deadline = time.monotonic() + COMMAND_WAIT_SECONDS
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            submitted = pool.submit(command, *args, session=session, wait_seconds=TIMEOUT_MS / 1000 + 15)
+            while True:
+                try:
+                    submitted.result(timeout=HEARTBEAT_SECONDS)
+                    break
+                except FutureTimeout:
+                    self.send_submitted_progress("working")
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    break  # the command may still be running; read what it wrote below
+        if path is not None:
+            while True:
+                found, reply = slash_commands.claude_command_reply(path, offset, name)
+                if found and reply is not None:
+                    return reply
+                if time.monotonic() >= deadline:
+                    return (f"/{name} was sent; it is still running or printed only to the agent's own "
+                            "screen. Check it in Herdr.")
+                self.send_submitted_progress("working")
+                time.sleep(STATE_POLL_SECONDS)
+        try:
+            after = HerdrPane(session, pane_id).screen()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            after = ""
+        return slash_commands.screen_reply(before, after, line) or f"/{name} done."
 
     def transcript_fallback(self, session: str, pane_id: str, marker_id: str,
                             herdr_session_id: str | None, idle: bool) -> tuple[str, str] | None:
@@ -1933,6 +2080,29 @@ class Handler(BaseHTTPRequestHandler):
                 state = normalized_state(latest_agent)
                 if state not in ("idle", "done"):
                     raise RuntimeError(f"Agent became {state} while queued. No prompt submitted.")
+            requested = command_request(body)
+            if requested is not None:
+                # A slash command: typed into the pane as itself, never wrapped (slash_commands.py).
+                if not stream_started:
+                    self.start_stream(thread_id, run_id)
+                    stream_started = True
+                if attachments:
+                    self.send_reply(msg_id, thread_id, run_id, "A command can't carry attachments. Send the files in a separate message.")
+                    return
+                if LEDGER:
+                    reserved = LEDGER.reserve(request_key, session, pane_id, input_digest, marker_id)
+                    if not reserved["created"]:
+                        self.send_event({"type": "RUN_ERROR", "message":
+                                         f"Request {request_key} is already submitted or uncertain. No duplicate command sent."})
+                        return
+                    ledger_reserved = True
+                reply = self.run_command(session, pane_id, agent, requested,
+                                         owner=forwarded_flag(body, "lbaiOwner"))
+                if LEDGER:
+                    LEDGER.finish(request_key, reply, "command")
+                    ledger_reserved = False
+                self.send_reply(msg_id, thread_id, run_id, reply)
+                return
             try:
                 long_text = prompt_bytes > MAX_PROMPT_BYTES
                 staged_items = list(attachments)
