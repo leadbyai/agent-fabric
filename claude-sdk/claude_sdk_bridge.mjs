@@ -244,7 +244,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
         chmodSync(box, 0o700); chmodSync(root, 0o700);
         if (!folderSafe(box)) throw new Error("unsafe folder");
         outbox = box;
-        text += replyFilesPrompt(outbox);
+        text += replyFilesPrompt(outbox, { sendFile: Boolean(files.sendFile) });
       } catch (e) {
         console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
       }
