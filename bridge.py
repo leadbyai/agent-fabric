@@ -985,6 +985,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_submitted_progress("recovering")
             time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
+    def too_many_files_reply(self, error: "PayloadTooLarge") -> None:
+        """A body over the limit is answered in the chat, not with a 413. On OpenBot 1.2+ every file a Bot
+        sent stays in the conversation's history (base64, upstream ask 16), so a chat that has carried many
+        files eventually sends more than a gateway takes, on every turn. The person is told to start a
+        new chat; nothing reaches the agent. The connection closes, as the rest of the body is unread."""
+        head = getattr(error, "head", b"") or b""
+        ids = {}
+        for key in ("threadId", "runId"):
+            match = re.search(rb'"' + key.encode() + rb'"\s*:\s*"([^"\\]{1,200})"', head)
+            ids[key] = match.group(1).decode("utf-8", "replace") if match else str(uuid.uuid4())
+        self.log_message("request over the body limit: Content-Length=%s limit=%d; answered 'too many files'",
+                         self.headers.get("Content-Length"), MAX_BODY)
+        self.close_connection = True
+        self.start_stream(ids["threadId"], ids["runId"])
+        self.send_reply(str(uuid.uuid4()), ids["threadId"], ids["runId"],
+                        "This chat has too many files in it for me to continue here. "
+                        "Please start a new chat with me, and I'll pick up from there.")
+
     def read_request_body(self) -> bytes:
         """Read bounded JSON bodies using Content-Length or HTTP chunked framing."""
         encoding = self.headers.get("Transfer-Encoding", "").strip().lower()
@@ -1006,7 +1024,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ValueError("Invalid chunk size") from None
                 if size < 0 or total + size > MAX_BODY:
-                    raise PayloadTooLarge("Request exceeds the 64 MiB AG-UI limit")
+                    error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
+                    error.head = b"".join(chunks)[:65536]
+                    raise error
                 if size == 0:
                     # Consume permitted trailers so the framing stays well-formed.
                     trailer_bytes = 0
@@ -1028,7 +1048,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ValueError("Invalid Content-Length") from None
         if size > MAX_BODY:
-            raise PayloadTooLarge("Request exceeds the 64 MiB AG-UI limit")
+            error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
+            # The head of the body names the run (OpenBot sends threadId and runId first); the rest is never read.
+            error.head = self.rfile.read(min(size, 65536))
+            raise error
         if size <= 0:
             raise ValueError("Invalid request size")
         data = self.rfile.read(size)
