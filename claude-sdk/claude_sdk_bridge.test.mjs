@@ -649,3 +649,32 @@ test("an unreadable reply folder is said", () => {
   assert.deepEqual(files, []);
   assert.match(reply, /Not attached/);
 });
+
+// ------------------------------------------------------------------ re-review follow-ups
+test("an over-limit body is answered in the chat, never 413, and never reaches the agent", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdko-"));
+  const calls = [];
+  const query = (input) => { calls.push(input); return savingQuery({})(input); };
+  const handle = createBridge({ query, ledger: new Ledger(path.join(dir, "l.sqlite3")),
+    config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30, maxBodyBytes: 4096 } });
+  const server = createServer((req, res) => handle(req, res));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const r = await fetch(`http://127.0.0.1:${server.address().port}/ag-ui`, { method: "POST",
+    headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+    body: JSON.stringify({ threadId: "t-big", runId: "r-big", messages: [{ id: "m", role: "user", content: "x".repeat(20000) }] }) });
+  assert.equal(r.status, 200);
+  const events = (await r.text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+  assert.deepEqual(events[0], { type: "RUN_STARTED", threadId: "t-big", runId: "r-big" });
+  assert.match(events.find((e) => e.type === "TEXT_MESSAGE_CONTENT").delta, /too many files/);
+  assert.equal(calls.length, 0);
+});
+
+test("the reply-folder prompt states the mode's limits", async (t) => {
+  const s = await sendFileSetup(t, {});
+  await s.post(s.turn);
+  assert.match(s.sdkCalls[0], /8 MB each and 24 MB in all/);
+  assert.match(s.sdkCalls[0], /pictures and screenshots too/);
+  const { post } = await filesSetup(t, {});
+  await post({ openbotRun: "signed" });
+});
