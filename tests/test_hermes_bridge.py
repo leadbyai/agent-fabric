@@ -359,6 +359,26 @@ class HermesBridgeTests(unittest.TestCase):
         legacy = {"profiles": ("pilot", "other"), "token": TOKEN, "token_sha256": "", "profile_hashes": {}}
         self.assertEqual(hermes_bridge.bearer_scope("Bearer " + TOKEN, legacy), ("pilot", "other"))
 
+    def test_client_keys_beside_profile_tokens(self):
+        import hashlib
+        import os
+        import client_keys
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(b'W' * 43).hexdigest()}\n"
+                        f"openwebui hidden {hashlib.sha256(b'W' * 43).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        config = {"profiles": ("pilot", "other"), "token": "", "token_sha256": "",
+                  "profile_hashes": {"pilot": hashlib.sha256(b"A" * 43).hexdigest()},
+                  "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        seen = []
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "A" * 43, config, seen.append), ("pilot",))
+        self.assertEqual(seen, [])                      # OpenBot's own key: not reported as a client
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config, seen.append), ("pilot",))
+        self.assertEqual(seen, ["openwebui"])           # "hidden" is not served, so it is not granted
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "X" * 43, config), ())
+        config["client_keys"] = None                    # feature off: exactly the old behaviour
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config), ())
+
     def test_per_profile_tokens_over_http(self):
         import hashlib
         tok_pilot, tok_other = "p" * 43, "o" * 43
