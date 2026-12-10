@@ -47,6 +47,7 @@ PORT = int(os.environ.get("OPENBOT_BRIDGE_PORT", "8765"))
 TIMEOUT_MS = int(os.environ.get("OPENBOT_BRIDGE_TIMEOUT_MS", "120000"))
 BUSY_WAIT_SECONDS = int(os.environ.get("OPENBOT_BRIDGE_BUSY_WAIT_SECONDS", "0"))
 RECOVERY_SECONDS = int(os.environ.get("OPENBOT_BRIDGE_RECOVERY_SECONDS", "0"))
+ACTIVE_WAIT_SECONDS = int(os.environ.get("OPENBOT_BRIDGE_ACTIVE_WAIT_SECONDS", "7200"))
 LEDGER_PATH = os.environ.get("OPENBOT_BRIDGE_LEDGER_PATH", "").strip()
 LEDGER: RequestLedger | None = None
 HEARTBEAT_SECONDS = 15.0
@@ -61,7 +62,9 @@ WAIT_QUEUES_GUARD = threading.Lock()
 GLOBAL_SLOTS = threading.BoundedSemaphore(8)
 WAITING_SLOTS = threading.BoundedSemaphore(64)
 MAX_BODY = 24 * 1024 * 1024
-MAX_PROMPT = 4000
+# The Herdr CLI prompt is an OS argument. Longer text is saved as a private
+# file for the agent to read, rather than being rejected (agent-fabric c77056b).
+MAX_PROMPT_BYTES = 64 * 1024
 MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_TOTAL_FILES = 12 * 1024 * 1024
 MAX_FILES = 2
@@ -615,7 +618,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def prompt_with_liveness(self, session: str, pane_id: str, prompt: str,
                              marker_id: str) -> str:
-        """Submit exactly once. On an ambiguous timeout, observe; never retry."""
+        """Submit once. Give a working turn time to finish before timing reply correlation."""
+        extend_working = RECOVERY_SECONDS > 0 and ACTIVE_WAIT_SECONDS > 0
+        active_deadline = time.monotonic() + ACTIVE_WAIT_SECONDS
+        initial_agent = agent_record(session, pane_id) if extend_working else {}
+        terminal_id = initial_agent.get("terminal_id")
+
+        def native_session(agent: dict):
+            identity = agent.get("agent_session")
+            return identity.get("value") if isinstance(identity, dict) else None
+
+        session_id = native_session(initial_agent)
         args = ("agent", "prompt", pane_id, prompt, "--wait", "--until", "idle",
                 "--until", "done", "--until", "blocked", "--timeout", str(TIMEOUT_MS))
         timeout_error: Exception | None = None
@@ -639,28 +652,49 @@ class Handler(BaseHTTPRequestHandler):
                          isinstance(timeout_error, subprocess.TimeoutExpired))):
                 raise timeout_error
 
-        # A successful Herdr --wait return does not guarantee the response
-        # markers are already visible in recent-unwrapped. Poll for them even
-        # without an explicit Herdr timeout; otherwise a fast status change
-        # can mark the request uncertain and release the pane to the next run.
-        deadline = time.monotonic() + RECOVERY_SECONDS
+        # Herdr cannot read recent history from an active Claude pane. A CLI
+        # wait timeout does not mean the turn stopped. Only start the shorter
+        # marker-correlation window when the pane is available to read.
+        correlation_deadline = None
         while True:
-            if normalized_state(agent_record(session, pane_id)) == "blocked":
+            agent = agent_record(session, pane_id)
+            state = normalized_state(agent)
+            current_session = native_session(agent)
+            if ((terminal_id and agent.get("terminal_id") != terminal_id)
+                    or (session_id and current_session and current_session != session_id)):
+                raise RuntimeError("Agent session changed after submission. Inspect Herdr before retrying.")
+            session_id = session_id or current_session
+            if state == "blocked":
                 raise RuntimeError(f"Agent {pane_id} needs an approval or answer in Herdr")
+
+            now = time.monotonic()
+            if extend_working and state == "working":
+                if now >= active_deadline:
+                    raise RuntimeError(
+                        "Agent is still working after the gateway's active wait limit. "
+                        "The request was submitted once. Inspect Herdr before retrying."
+                    )
+                correlation_deadline = None
+                self.send_submitted_progress("working")
+                time.sleep(min(STATE_POLL_SECONDS, max(0.0, active_deadline - time.monotonic())))
+                continue
+
+            if correlation_deadline is None:
+                correlation_deadline = now + RECOVERY_SECONDS
             try:
                 transcript = command("agent", "read", pane_id,
                                      "--source", "recent-unwrapped", "--lines", "200",
                                      session=session, wait_seconds=30)
                 return normalize_prose_wrapping(extract_reply(transcript, marker_id))
-            except RuntimeError as exc:
-                if time.monotonic() >= deadline:
+            except (RuntimeError, subprocess.TimeoutExpired) as exc:
+                if time.monotonic() >= correlation_deadline:
                     raise RuntimeError(
                         "Submitted agent reply could not be correlated "
                         "within the recovery window. Inspect Herdr before retrying; "
                         "automatic resubmission is disabled."
                     ) from exc
             self.send_submitted_progress("recovering")
-            time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            time.sleep(min(STATE_POLL_SECONDS, max(0.0, correlation_deadline - time.monotonic())))
 
     def read_request_body(self) -> bytes:
         """Read bounded JSON bodies using Content-Length or HTTP chunked framing."""
@@ -756,8 +790,9 @@ class Handler(BaseHTTPRequestHandler):
             self.log_message("AGUI request shape: %s",
                              json.dumps(redacted_request_shape(body), separators=(",", ":")))
             user_text, attachments = parse_user_message(body)
-            if len(user_text) > MAX_PROMPT or "\x00" in user_text:
-                raise ValueError("User message too large or contains null characters")
+            if "\x00" in user_text:
+                raise ValueError("User message contains an invalid NUL character")
+            prompt_bytes = len(user_text.encode("utf-8"))
         except (ValueError, json.JSONDecodeError, TypeError, TimeoutError) as exc:
             self.json_response(400, {"error": str(exc)})
             return
@@ -882,8 +917,13 @@ class Handler(BaseHTTPRequestHandler):
                 state = normalized_state(latest_agent)
                 if state not in ("idle", "done"):
                     raise RuntimeError(f"Agent became {state} while queued. No prompt submitted.")
+            long_text = prompt_bytes > MAX_PROMPT_BYTES
             try:
-                staged = stage_attachments(attachments, marker_id, workdir,
+                staged_items = list(attachments)
+                if long_text:
+                    staged_items.append(("full-user-instructions.txt", "text/plain",
+                                         user_text.encode("utf-8")))
+                staged = stage_attachments(staged_items, marker_id, workdir,
                                            dynamic=dynamic)
             except (ValueError, OSError) as exc:
                 if stream_started:
@@ -893,6 +933,12 @@ class Handler(BaseHTTPRequestHandler):
             if not stream_started:
                 self.start_stream(thread_id, run_id)
                 stream_started = True
+            if long_text:
+                user_text = (
+                    "The complete user instruction is in the attached full-user-instructions.txt "
+                    "file below. Read the entire file before doing any work; do not "
+                    "answer from this summary alone."
+                )
             attachment_instructions = ""
             if staged:
                 attachment_instructions = (
@@ -982,6 +1028,8 @@ def main() -> None:
         sys.exit("OPENBOT_BRIDGE_BUSY_WAIT_SECONDS must be between 0 and 3600")
     if RECOVERY_SECONDS < 0 or RECOVERY_SECONDS > 3600:
         sys.exit("OPENBOT_BRIDGE_RECOVERY_SECONDS must be between 0 and 3600")
+    if not 0 <= ACTIVE_WAIT_SECONDS <= 86400:
+        sys.exit("OPENBOT_BRIDGE_ACTIVE_WAIT_SECONDS must be between 0 and 86400")
     if BUSY_WAIT_SECONDS and not LEDGER_PATH:
         sys.exit("Enable a persistent OPENBOT_BRIDGE_LEDGER_PATH before enabling busy waiting")
     if LEDGER_PATH:
