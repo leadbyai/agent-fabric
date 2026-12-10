@@ -106,6 +106,22 @@ OUTBOUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ARTIFACT_RE = re.compile(r"/artifacts/([A-Za-z0-9_-]{32,64})\.(png|jpg|webp)\Z")
 
 
+def top_level_id(head: bytes, tail: bytes, key: str) -> str | None:
+    """`"key": "value"` at the top level of a JSON body seen only in part: the first one in the head before
+    the messages array starts, or else the last one in the tail after it ends. Never a nested copy."""
+    pattern = re.compile(rb'"' + key.encode() + rb'"\s*:\s*"([^"\\]{1,200})"')
+    messages_at = head.find(b'"messages"')
+    for match in pattern.finditer(head):
+        if messages_at < 0 or match.start() < messages_at:
+            return match.group(1).decode("utf-8", "replace")
+    last_bracket = tail.rfind(b"]")
+    found = None
+    for match in pattern.finditer(tail):
+        if match.start() > last_bracket:
+            found = match.group(1).decode("utf-8", "replace")
+    return found
+
+
 class PayloadTooLarge(ValueError):
     """A safely bounded but too-large request, reported as HTTP 413."""
 OPENBOT_TEXT_FILE = re.compile(r'\AAttached file "([^"\r\n]{1,160})":\r?\n\r?\n([\s\S]*)\Z')
@@ -1475,14 +1491,35 @@ class Handler(BaseHTTPRequestHandler):
         """A body over the limit is answered in the chat, not with a 413. On OpenBot 1.2+ every file a Bot
         sent stays in the conversation's history (base64, upstream ask 16), so a chat that has carried many
         files eventually sends more than a gateway takes, on every turn. The person is told to start a
-        new chat; nothing reaches the agent. The connection closes, as the rest of the body is unread."""
+        new chat; nothing reaches the agent.
+
+        The run's ids come from the companion's x-openbot-thread-id / x-openbot-run-id headers, or else the
+        body's top-level keys (its head, then its tail). The rest of the body is drained first (bounded,
+        30 s), so the client reads this answer instead of a connection reset (EPIPE in Node clients)."""
         head = getattr(error, "head", b"") or b""
+        tail = head[-65536:]
+        declared = self.headers.get("Content-Length")
+        drained = len(head)
+        if declared and declared.isdigit():
+            left = int(declared) - len(head)
+            deadline = time.monotonic() + 30
+            try:
+                self.connection.settimeout(5)
+                while left > 0 and time.monotonic() < deadline:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    drained += len(chunk)
+                    tail = (tail + chunk)[-65536:]
+            except OSError:
+                pass
         ids = {}
-        for key in ("threadId", "runId"):
-            match = re.search(rb'"' + key.encode() + rb'"\s*:\s*"([^"\\]{1,200})"', head)
-            ids[key] = match.group(1).decode("utf-8", "replace") if match else str(uuid.uuid4())
-        self.log_message("request over the body limit: Content-Length=%s limit=%d; answered 'too many files'",
-                         self.headers.get("Content-Length"), MAX_BODY)
+        for key, header in (("threadId", "X-OpenBot-Thread-Id"), ("runId", "X-OpenBot-Run-Id")):
+            value = (self.headers.get(header) or "").strip()
+            ids[key] = value[:200] if value else (top_level_id(head, tail, key) or str(uuid.uuid4()))
+        self.log_message("request over the body limit: Content-Length=%s drained=%d limit=%d; answered 'too many files'",
+                         declared, drained, MAX_BODY)
         self.close_connection = True
         self.start_stream(ids["threadId"], ids["runId"])
         self.send_reply(str(uuid.uuid4()), ids["threadId"], ids["runId"],
