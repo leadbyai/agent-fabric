@@ -109,6 +109,8 @@ OUTBOUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ARTIFACT_RE = re.compile(r"/artifacts/([A-Za-z0-9_-]{32,64})\.(png|jpg|webp)\Z")
 
 
+# The whole of an under-limit body must arrive within this long.
+BODY_READ_SECONDS = 300.0
 # The drain after an over-limit body: at most this long, and at most this many bytes, then the connection closes.
 DRAIN_SECONDS = 30.0
 DRAIN_MAX_BYTES = 1024 * 1024 * 1024
@@ -1025,6 +1027,23 @@ class Handler(BaseHTTPRequestHandler):
             self.send_submitted_progress("recovering")
             time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
+    def take_buffered(self, limit: int) -> bytes:
+        """The body bytes the header read already buffered, up to `limit`, without waiting for more: a
+        non-blocking read1 returns only what is buffered. Later reads use the socket itself."""
+        out = b""
+        try:
+            self.connection.settimeout(0.0)
+            while len(out) < limit:
+                chunk = self.rfile.read1(limit - len(out))
+                if not chunk:
+                    break
+                out += chunk
+        except (BlockingIOError, OSError):
+            pass
+        finally:
+            self.connection.settimeout(30)
+        return out
+
     def too_many_files_reply(self, error: "PayloadTooLarge") -> None:
         """A body over the limit is answered in the chat, not with a 413. On OpenBot 1.2+ every file a Bot
         sent stays in the conversation's history (base64, upstream ask 16), so a chat that has carried many
@@ -1039,24 +1058,31 @@ class Handler(BaseHTTPRequestHandler):
         declared = self.headers.get("Content-Length")
         drained = len(head)
         if declared and declared.isdigit():
-            # Bounded in time AND bytes: read1 returns what has arrived (never waits for a full MB), the socket
-            # timeout follows the time left, so a slow trickle can't hold this thread past the deadline.
+            # Bounded in time AND bytes. Socket reads only (a timed-out rfile would refuse every later read and
+            # skip the linger below); each wait follows the time left, so a trickle can't hold the thread.
             left = min(int(declared) - len(head), DRAIN_MAX_BYTES)
             deadline = time.monotonic() + DRAIN_SECONDS
-            try:
-                while left > 0:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # What rfile still holds (non-blocking, never a timed-out file object), else the socket.
+                chunk = self.take_buffered(min(left, 1 << 20))
+                if not chunk:
+                    try:
+                        self.connection.settimeout(min(5.0, remaining))
+                        chunk = self.connection.recv(min(left, 1 << 20))
+                    except socket.timeout:
+                        continue
+                    except OSError:
                         break
-                    self.connection.settimeout(min(5.0, remaining))
-                    chunk = self.rfile.read1(min(left, 1 << 20))
-                    if not chunk:
-                        break
-                    left -= len(chunk)
-                    drained += len(chunk)
-                    tail = (tail + chunk)[-65536:]
-            except OSError:
-                pass
+                if not chunk:
+                    break
+                left -= len(chunk)
+                drained += len(chunk)
+                if len(head) < 65536:
+                    head += chunk[: 65536 - len(head)]
+                tail = (tail + chunk)[-65536:]
         # The x-openbot-* headers come from any holder of this gateway's bearer, not only the companion. They
         # only LABEL this answer on this same connection (cut to 200 characters, JSON-escaped by send_event).
         # They must never drive routing, the ledger or anything else, unless trust is limited to
@@ -1081,8 +1107,11 @@ class Handler(BaseHTTPRequestHandler):
             linger_until = time.monotonic() + 2.0
             while (remaining := linger_until - time.monotonic()) > 0:
                 self.connection.settimeout(min(0.5, remaining))
-                if not self.rfile.read1(65536):
-                    break
+                try:
+                    if not self.connection.recv(65536):
+                        break
+                except socket.timeout:
+                    continue
         except OSError:
             pass
 
@@ -1133,16 +1162,32 @@ class Handler(BaseHTTPRequestHandler):
         if size > MAX_BODY:
             error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
             # The head of the body names the run (OpenBot sends threadId and runId first); the rest is never read.
-            try:
-                # Whatever has arrived, up to 64 KB (read1 never waits for all of it); the drain reads the rest.
-                self.connection.settimeout(5)
-                error.head = self.rfile.read1(min(size, 65536))
-            except OSError:
-                error.head = b""
+            # What the header read already buffered; the drain fills the head to 64 KB with the rest.
+            error.head = self.take_buffered(min(size, 65536))
             raise error
         if size <= 0:
             raise ValueError("Invalid request size")
-        data = self.rfile.read(size)
+        # One deadline for the whole body (a sender trickling data can't hold a thread for 30 s per read), and
+        # socket reads after what the header read buffered, so a timeout never poisons the file object.
+        parts = [self.take_buffered(size)]
+        got = len(parts[0])
+        deadline = time.monotonic() + BODY_READ_SECONDS
+        while got < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("The request body did not arrive in time")
+            chunk = self.take_buffered(min(size - got, 1 << 20))
+            if not chunk:
+                self.connection.settimeout(min(30.0, remaining))
+                try:
+                    chunk = self.connection.recv(min(size - got, 1 << 20))
+                except socket.timeout:
+                    continue
+            if not chunk:
+                break
+            parts.append(chunk)
+            got += len(chunk)
+        data = b"".join(parts)
         if len(data) != size:
             raise ValueError("Incomplete request body")
         return data
@@ -1521,7 +1566,8 @@ def main() -> None:
         sys.exit("OPENBOT_BRIDGE_ARTIFACT_TTL_SECONDS must be between one hour and 90 days")
     if ARTIFACT_STORAGE_BYTES < MAX_FILE_SIZE:
         sys.exit("OPENBOT_BRIDGE_ARTIFACT_STORAGE_BYTES must allow at least one screenshot")
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    # A 64-deep listen queue (5 by default): a burst of uploads queues instead of being refused.
+    server = type("Server", (ThreadingHTTPServer,), {"request_queue_size": 64})((HOST, PORT), Handler)
     print(f"Bridge ready on http://{HOST}:{PORT}/agents | "
           f"sessions={'auto' if AUTO_SESSIONS else ','.join(SESSIONS)} deny={len(SESSIONS_DENY)} "
           f"discovery={'on' if DISCOVERY_SHA256 else 'off'} | legacy_target={TARGET or 'disabled'}", flush=True)
