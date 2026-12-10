@@ -329,17 +329,79 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("data:image/png;base64,", text)
         self.assertNotIn("OPENBOT_IMAGE:", text)
 
-    def test_send_file_refuses_credentials_and_keys(self):
+    def test_send_file_takes_pictures_only_and_refuses_credentials_and_keys(self):
         outbox = Path(self.tmp.name) / "demo" / ".openbot-outbox" / "SENDFILE1"
         outbox.mkdir(parents=True)
-        (outbox / ".env").write_text("A=1")
-        (outbox / "id_rsa").write_text("x")
-        (outbox / "note.txt").write_bytes(b"-----BEGIN PRIVATE KEY-----\nx")
-        (outbox / "ok.txt").write_text("fine")
+        (outbox / "shot.png").write_bytes(ONE_PIXEL_PNG)
+        (outbox / "dump.json").write_text("{}")
+        (outbox / "page.html").write_text("<html>")
+        (outbox / "key.png").write_bytes(ONE_PIXEL_PNG + b"-----BEGIN OPENSSH PRIVATE KEY-----")
+        (outbox / "fake.png").write_bytes(b"not a picture")
         reply, files = self.bridge.collect_for_send_file("Done.", outbox)
-        self.assertEqual([name for name, _ in files], ["ok.txt"])
-        self.assertIn("id_rsa: looks like a credential", reply)
-        self.assertIn("note.txt: contains a private key", reply)
+        self.assertEqual([name for name, _ in files], ["shot.png"], "only pictures: JSON and HTML stay behind")
+        self.assertIn("key.png: contains a private key", reply)
+        self.assertIn("fake.png: not a PNG, JPEG or WebP picture", reply)
+
+    # ---- review fixes (S1-S6) --------------------------------------------------------------------
+    FIXTURES = Path(__file__).resolve().parent / "fixtures" / "openbot-1.2.14"
+
+    def fixture(self, name):
+        return json.loads((self.FIXTURES / f"{name}.json").read_text())["body"]
+
+    def test_real_1_2_14_continuations_never_reach_the_pane_and_the_next_turn_does(self):
+        log = self.herdr_log()
+        prompts_before = len(self.prompts)
+        for name in ("continuation-1to1", "continuation-group"):
+            status, body = self.request("POST", "/ag-ui", self.fixture(name))
+            self.assertEqual(status, 200, name)
+            self.assertEqual([e["type"] for e in self.sse_events(body)], ["RUN_STARTED", "RUN_FINISHED"], name)
+        self.assertEqual(len(self.prompts), prompts_before)
+        self.assertNotIn(("agent", "prompt"), log)
+        self.assertIsNone(self.bridge.send_file_continuation(self.fixture("next-turn-after-send-file")))
+
+    def test_a_trailing_system_note_still_never_reaches_the_pane(self):
+        log = self.herdr_log()
+        body = self.continuation([{"ok": True}])
+        body["messages"].append({"id": "s9", "role": "system", "content": "a note OpenBot added"})
+        prompts_before = len(self.prompts)
+        status, _ = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.prompts), prompts_before)
+        self.assertNotIn(("agent", "prompt"), log)
+
+    def test_the_continuation_is_answered_before_the_pane_is_looked_up(self):
+        log = self.herdr_log()
+        status, _ = self.request("POST", "/sessions/Main/agents/w9:p9/ag-ui", self.continuation([{"ok": True}]))
+        self.assertEqual(status, 200)
+        self.assertEqual(log, [], "no Herdr command at all")
+
+    def test_a_reply_folder_error_keeps_the_reply_with_a_note(self):
+        def boom(*args, **kwargs):
+            raise FileNotFoundError("reply folder removed")
+        with patch.object(self.bridge, "collect_for_send_file", boom):
+            status, body = self.request("POST", "/ag-ui", {**self.message("Create a screenshot"),
+                                                           "tools": [self.SEND_FILE_TOOL]})
+        events = self.sse_events(body)
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("Created screenshot.", text)
+        self.assertIn("Not attached: the files could not be read.", text)
+        reply, files = self.bridge.collect_for_send_file("Done.", Path(self.tmp.name) / "gone" / "box")
+        self.assertEqual(files, [])
+        self.assertIn("Not attached: the files could not be read.", reply)
+
+    def test_credential_names_and_key_blocks(self):
+        self.assertTrue(all(self.bridge._looks_like_credential(n) for n in (
+            "credentials", "config", "token.json", "client_secret_9.json", "id.ppk", "svc.token", ".env")))
+        self.assertFalse(self.bridge._looks_like_credential("chart.png"))
+        self.assertTrue(self.bridge._PRIVATE_KEY_RE.search(b"x-----BEGIN PGP PRIVATE KEY BLOCK-----"))
+        self.assertTrue(self.bridge._PRIVATE_KEY_RE.search(b"PuTTY-User-Key-File-3: ssh-rsa"))
+
+    def test_the_refused_file_is_named_from_the_call(self):
+        body = self.continuation([{"ok": False, "error": "too big"}])
+        body["messages"][1]["toolCalls"][0]["function"]["arguments"] = json.dumps({"name": "big.png", "content": "eA=="})
+        status, data = self.request("POST", "/ag-ui", body)
+        self.assertIn("big.png: too big", data)
 
     def test_without_send_file_in_tools_the_inline_picture_is_kept(self):
         status, body = self.request("POST", "/ag-ui", self.message("Create a screenshot"))
