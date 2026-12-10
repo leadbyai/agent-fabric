@@ -31,6 +31,10 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from request_ledger import RequestLedger
+try:
+    import client_keys  # named keys for apps other than OpenBot (docs/client-keys.md)
+except ImportError:  # an install without it: the feature stays off
+    client_keys = None
 
 
 TARGET = os.environ.get("HERDR_AGENT_TARGET", "").strip()
@@ -184,6 +188,8 @@ def parse_route_hashes(text: str) -> dict[tuple[str, str], str]:
 
 ROUTE_HASHES: dict[tuple[str, str], str] = (
     parse_route_hashes(Path(ROUTE_TOKENS_FILE).read_text(encoding="utf-8")) if ROUTE_TOKENS_FILE else {})
+# Named keys for other apps, loaded by main(); None = the feature is off.
+CLIENT_KEYS = None
 
 
 def credential_scope(header: str, token: str = "", token_sha256: str = "",
@@ -212,7 +218,9 @@ def credential_scope(header: str, token: str = "", token_sha256: str = "",
 
 def in_scope(scope, session: str, pane: str) -> bool:
     """May this credential reach (prompt, or read requests of) this agent route? Discovery never may."""
-    return scope == ALL_ROUTES or (isinstance(scope, frozenset) and (session, pane) in scope)
+    # A per-agent scope may also hold (session, "*"): a client key for a whole session.
+    return scope == ALL_ROUTES or (isinstance(scope, frozenset) and
+                                   ((session, pane) in scope or (session, "*") in scope))
 
 
 def may_list(scope, session: str, pane: str) -> bool:
@@ -822,8 +830,14 @@ class Handler(BaseHTTPRequestHandler):
                                           format_string % args))
 
     def scope(self):
-        return credential_scope(self.headers.get("Authorization", ""), TOKEN, TOKEN_SHA256, ROUTE_HASHES,
+        header = self.headers.get("Authorization", "")
+        scope = credential_scope(header, TOKEN, TOKEN_SHA256, ROUTE_HASHES,
                                 DISCOVERY_SHA256)
+        if scope is None and CLIENT_KEYS is not None:
+            client, scope = CLIENT_KEYS.herdr_access(header, ALL_ROUTES, globals().get("DISCOVERY"))
+            if client:
+                self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+        return scope
 
     def authorized(self) -> bool:
         return self.scope() is not None
@@ -1538,7 +1552,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global LEDGER
+    global LEDGER, CLIENT_KEYS
     if TARGET and not re.fullmatch(r"(?:w[0-9A-Za-z]+:p[0-9A-Za-z]+|[a-z][a-z0-9_-]{0,31})", TARGET):
         sys.exit("HERDR_AGENT_TARGET must be an existing agent name or pane ID")
     if AUTO_SESSIONS:
@@ -1573,6 +1587,15 @@ def main() -> None:
         check_bind_host(HOST)
     except ValueError as exc:
         sys.exit(str(exc))
+    if os.environ.get("OPENBOT_BRIDGE_CLIENT_KEYS_FILE", "").strip():
+        if client_keys is None:
+            sys.exit("OPENBOT_BRIDGE_CLIENT_KEYS_FILE is set but client_keys.py is not installed next to bridge.py")
+        try:
+            CLIENT_KEYS = client_keys.from_env("herdr", client_keys.digests_of(
+                tokens=[TOKEN], hashes=[TOKEN_SHA256, globals().get("DISCOVERY_SHA256", ""),
+                                        *ROUTE_HASHES.values()]))
+        except (OSError, ValueError) as exc:
+            sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
     if MACHINE and (SESSION or SOCKET_PATH):
         sys.exit("Use HERDR_MACHINE OR local HERDR_SESSION/SOCKET_PATH, not both")
     if (MACHINE or SOCKET_PATH) and len(SESSIONS) != 1:

@@ -10,6 +10,7 @@
 #        [--token-sha256 HEX | --token-file PATH]   # bridge-wide: one token reaches every listed profile
 #        [--files-url URL]   # OpenBot .../api/agent-fabric/attachments: agents hand people files (hermes.7)
 #        [--timeout-seconds 900] [--no-start]
+#        [--client-keys-file PATH]                   # named keys for other apps (client_keys.py)
 #   bash install-hermes.sh --uninstall        # rollback: stop, disable and remove the unit and files
 set -euo pipefail
 
@@ -19,20 +20,21 @@ CONF_DIR="$HOME/.config/agent-fabric-hermes"
 STATE_DIR="$HOME/.local/state/agent-fabric-hermes"
 UNIT_DIR="$HOME/.config/systemd/user"
 SOURCE_DIR=""; PROFILES=""; BIND=""; PORT="8767"; HERMES_HOME_DIR="$HOME/.hermes"
-AGENT_DIR=""; PY=""; TOKEN_SOURCE=""; TOKEN_SHA256=""; PROFILE_HASHES=(); TIMEOUT_SECONDS="900"; FILES_URL=""; SKIP_START=0; UNINSTALL=0
+AGENT_DIR=""; PY=""; TOKEN_SOURCE=""; TOKEN_SHA256=""; PROFILE_HASHES=(); TIMEOUT_SECONDS="900"; FILES_URL=""; SKIP_START=0; UNINSTALL=0; CLIENT_KEYS_FILE=""
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,13p' "$0"; }
+usage() { sed -n '2,14p' "$0"; }
 
 while (($#)); do
   case "$1" in
-    --source-dir|--profiles|--bind|--port|--hermes-home|--hermes-agent-dir|--python|--token-file|--token-sha256|--profile-token-sha256|--timeout-seconds|--files-url)
+    --source-dir|--profiles|--bind|--port|--hermes-home|--hermes-agent-dir|--python|--token-file|--token-sha256|--profile-token-sha256|--timeout-seconds|--files-url|--client-keys-file)
       (($# >= 2)) || die "Missing value for $1"
       case "$1" in
         --source-dir) SOURCE_DIR="$2" ;; --profiles) PROFILES="$2" ;; --bind) BIND="$2" ;;
         --port) PORT="$2" ;; --hermes-home) HERMES_HOME_DIR="$2" ;; --hermes-agent-dir) AGENT_DIR="$2" ;;
         --python) PY="$2" ;; --token-file) TOKEN_SOURCE="$2" ;; --token-sha256) TOKEN_SHA256="$2" ;;
         --profile-token-sha256) PROFILE_HASHES+=("$2") ;; --timeout-seconds) TIMEOUT_SECONDS="$2" ;;
+        --client-keys-file) CLIENT_KEYS_FILE="$2" ;;
         --files-url) FILES_URL="$2" ;;
       esac
       shift 2 ;;
@@ -119,7 +121,15 @@ PY
 
 umask 077
 install -d -m 0700 "$APP_DIR" "$CONF_DIR" "$STATE_DIR" "$UNIT_DIR"
-for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py; do
+[[ -f "$SOURCE_DIR/client_keys.py" ]] || die "--source-dir must contain client_keys.py"
+if [[ -n "$CLIENT_KEYS_FILE" ]]; then
+  # Read in place (edits apply without a restart): this user's own file, private to it.
+  [[ "$CLIENT_KEYS_FILE" == /* && -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
+    || die "--client-keys-file must be an existing absolute file (not a symlink)"
+  [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == "$(id -u)" ]] || die "--client-keys-file must be owned by $(id -un)"
+  (( (8#$(stat -c %a "$CLIENT_KEYS_FILE") & 8#077) == 0 )) || die "--client-keys-file must be mode 0600"
+fi
+for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py client_keys.py; do
   install -m 0600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
 done
 if [[ -n "$PROFILE_TOKENS" ]]; then
@@ -164,6 +174,7 @@ Environment=OPENBOT_BRIDGE_PORT=$PORT
 Environment=$TOKEN_ENV
 Environment=OPENBOT_BRIDGE_LEDGER_PATH=$STATE_DIR/ledger.sqlite3
 Environment=OPENBOT_BRIDGE_TIMEOUT_SECONDS=$TIMEOUT_SECONDS
+${CLIENT_KEYS_FILE:+Environment=OPENBOT_BRIDGE_CLIENT_KEYS_FILE=$CLIENT_KEYS_FILE}
 Environment=HERMES_APPROVAL_WAIT_SECONDS=0
 Environment=HERMES_ALLOW_NATIVE_ATTACH=0
 Environment=HERMES_FOLLOW_PROFILE_CONFIG=1
