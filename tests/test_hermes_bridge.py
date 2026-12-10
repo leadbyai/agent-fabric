@@ -841,6 +841,38 @@ class FollowUpTests(SendFileTests):
         self.assertIn("too many files", "".join(e.get("delta", "") for e in events))
         self.assertEqual(self.gateway.calls, [])
 
+    def test_a_trickling_client_cannot_hold_the_drain_past_its_deadline(self):
+        import re as re_module
+        import socket as socket_module
+        import time as time_module
+        import bridge as bridge_module
+        for name, value in (("MAX_BODY", 1000), ("DRAIN_SECONDS", 1.5)):
+            self.addCleanup(setattr, bridge_module, name, getattr(bridge_module, name))
+            setattr(bridge_module, name, value)
+        start = time_module.monotonic()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=20)
+        head = b'{"threadId":"t-slow","runId":"r-slow","messages":[{"role":"user","content":"' + b"x" * 2000
+        sock.sendall(b"POST /profiles/pilot/ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + TOKEN.encode()
+                     + b"\r\nContent-Type: application/json\r\nContent-Length: 50000000\r\n\r\n" + head)
+        sock.settimeout(0.2)
+        answer = b""
+        while time_module.monotonic() - start < 15 and b"RUN_FINISHED" not in answer:
+            try:
+                sock.sendall(b"x")        # one byte at a time: a trickle against a declared 50 MB
+            except OSError:
+                pass
+            try:
+                answer += sock.recv(65536)
+            except (socket_module.timeout, BlockingIOError):
+                pass
+            except OSError:
+                break
+        sock.close()
+        self.assertIn(b"too many files", answer)
+        self.assertTrue(re_module.search(rb'"threadId":\s*"t-slow"', answer))
+        self.assertLess(time_module.monotonic() - start, 10, "the drain stopped at its deadline")
+        self.assertEqual(self.gateway.calls, [])
+
     def test_the_companions_run_headers_come_first(self):
         status, data = self.big_body_over_64k(with_headers=True)
         events = HermesBridgeTests.events(data)
