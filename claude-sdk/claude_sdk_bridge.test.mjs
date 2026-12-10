@@ -678,3 +678,21 @@ test("the reply-folder prompt states the mode's limits", async (t) => {
   const { post } = await filesSetup(t, {});
   await post({ openbotRun: "signed" });
 });
+
+test("over-limit: the companion's run headers come first; a nested id is never taken", async (t) => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkh-"));
+  const handle = createBridge({ query: savingQuery({}), ledger: new Ledger(path.join(dir, "l.sqlite3")),
+    config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30, maxBodyBytes: 100000 } });
+  const server = createServer((req, res) => handle(req, res));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const post = async (headers) => {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/ag-ui`, { method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json", ...headers },
+      body: JSON.stringify({ messages: [{ id: "m", role: "user", content: '{"threadId":"nested-no"}' + "x".repeat(300000) }], threadId: "t-tail", runId: "r-tail" }) });
+    return (await r.text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+  };
+  assert.deepEqual((await post({ "x-openbot-thread-id": "t-h", "x-openbot-run-id": "r-h" }))[0], { type: "RUN_STARTED", threadId: "t-h", runId: "r-h" });
+  const ev = await post({});
+  assert.notEqual(ev[0].threadId, "nested-no");
+});
