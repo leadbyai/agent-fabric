@@ -108,9 +108,12 @@ def reply_files_prompt(outbox: Path, *, send_file: bool = False) -> str:
     also where pictures and screenshots go (the media_root folder is not offered there)."""
     limits = ("up to 4 pictures and 4 other files, 8 MB each and 24 MB in all" if send_file
               else "up to 4 files of 25 MB each")
+    # Pictures and screenshots are mentioned only on a send_file server: on 1.0.x a profile with media_root
+    # has its own screenshot folder and instruction, and two would confuse the agent.
+    kinds = ("Word, PDF, spreadsheet, audio, pictures and screenshots too, anything they should see or download"
+             if send_file else "Word, PDF, spreadsheet, audio, anything they should download")
     return (
-        "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, pictures and screenshots too, anything "
-        f"they should see or download): save a copy directly in {outbox.as_posix()}/ before you finish. "
+        f"\n\nGiving the person a file ({kinds}): save a copy directly in {outbox.as_posix()}/ before you finish. "
         f"Every file there is attached to your reply, {limits}. The person may be on a phone and "
         "cannot reach this server, so never answer with a server path or a MEDIA: line instead."
     )
