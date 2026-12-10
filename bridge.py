@@ -1117,9 +1117,12 @@ class Handler(BaseHTTPRequestHandler):
         header = self.headers.get("Authorization", "")
         scope = credential_scope(header, TOKEN, TOKEN_SHA256, ROUTE_HASHES)
         if scope is None and CLIENT_KEYS is not None:
-            client, scope = CLIENT_KEYS.herdr_access(header, ALL_ROUTES, globals().get("DISCOVERY"))
+            path = urlsplit(self.path).path
+            client, scope = CLIENT_KEYS.herdr_access(header, self.command, path, ALL_ROUTES,
+                                                     globals().get("DISCOVERY"))
             if client:
-                self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+                self.log_message("client=%s %s%s %s", client, "" if scope is not None else "refused ",
+                                 self.command, path)
         return scope
 
     def authorized(self) -> bool:

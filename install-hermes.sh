@@ -120,6 +120,9 @@ install -d -m 0700 "$APP_DIR" "$CONF_DIR" "$STATE_DIR" "$UNIT_DIR"
 [[ -f "$SOURCE_DIR/client_keys.py" ]] || die "--source-dir must contain client_keys.py"
 if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   # Read in place (edits apply without a restart): this user's own file, private to it.
+  # Plain characters only: the path is written into the service settings.
+  [[ "$CLIENT_KEYS_FILE" =~ ^/[A-Za-z0-9._/-]+$ && "$CLIENT_KEYS_FILE" != *..* ]] \
+    || die "--client-keys-file must be an absolute path of letters, digits, '.', '_', '-' and '/' (no '..')"
   [[ "$CLIENT_KEYS_FILE" == /* && -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
     || die "--client-keys-file must be an existing absolute file (not a symlink)"
   [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == "$(id -u)" ]] || die "--client-keys-file must be owned by $(id -un)"
