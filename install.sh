@@ -9,11 +9,12 @@ BRIDGE_SHA256="e55f991ddce774baaaf8705e07b35fd8c7ca436512ba70c61246977fe5f3a852"
 LEDGER_SHA256="c675b60a26a462690361951e6569848831f3efecf15577bb34dcb71babf2f49d"
 MODEL_SHA256="3a97e9ff84c9662091851e481fc79da00e6c805fc20bb3465928b1f0a686ed52"
 # OpenBot activity line and browser (activity_line.py, herdr_browser.py, openbot_browser_cli.py).
-EXTRA_MODULES=(activity_line.py herdr_browser.py openbot_browser_cli.py)
+EXTRA_MODULES=(activity_line.py herdr_browser.py openbot_browser_cli.py client_keys.py)
 declare -A EXTRA_SHA256=(
   [activity_line.py]="f05480e88bf2b84cb90c7d974d2e74381df0e743aa066765d6e346972b701866"
   [herdr_browser.py]="c2fd95f826bbfc608d7e270a7f60e1244a3bf6c9f05aab09984b5743f5367573"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
+  [client_keys.py]="e1a809549fe0f17ed44b7000aa97509251b094774e69943acfc84ae7fe4a8ba4"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
@@ -34,9 +35,10 @@ ROUTE_HASHES=()
 EXPECT_BRIDGE_SHA256=""
 EXPECT_LEDGER_SHA256=""
 OPENBOT_BROWSER_URL=""
+CLIENT_KEYS_FILE=""
 
 usage() {
-  printf 'Usage: sudo bash install.sh --user USER --sessions NAME[,NAME] --roots DIR[:DIR] [--artifact-mode inline|signed_url --public-origin https://AGENT-HOST] [--legacy-target NAME --legacy-workdir DIR] [--token-file PATH] [--port 8766] [--busy-wait-seconds 600] [--recovery-seconds 600] [--source-dir DIR [--expect-bridge-sha256 HEX] [--expect-ledger-sha256 HEX]] [--bind 127.0.0.1|TAILSCALE-IP] [--token-sha256 HEX | --route-token-sha256 SESSION/PANE=HEX ...] [--openbot-browser-url https://OPENBOT-HOST/api/agent-fabric/browser] [--no-start]\n'
+  printf 'Usage: sudo bash install.sh --user USER --sessions NAME[,NAME] --roots DIR[:DIR] [--artifact-mode inline|signed_url --public-origin https://AGENT-HOST] [--legacy-target NAME --legacy-workdir DIR] [--token-file PATH] [--port 8766] [--busy-wait-seconds 600] [--recovery-seconds 600] [--source-dir DIR [--expect-bridge-sha256 HEX] [--expect-ledger-sha256 HEX]] [--bind 127.0.0.1|TAILSCALE-IP] [--token-sha256 HEX | --route-token-sha256 SESSION/PANE=HEX ...] [--openbot-browser-url https://OPENBOT-HOST/api/agent-fabric/browser] [--client-keys-file /etc/agent-fabric/client-keys/herdr.sha256] [--no-start]\n'
 }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
@@ -69,7 +71,7 @@ esac
 
 while (($#)); do
   case "$1" in
-    --user|--sessions|--roots|--legacy-target|--legacy-workdir|--token-file|--port|--busy-wait-seconds|--recovery-seconds|--source-dir|--public-origin|--artifact-mode|--bind|--token-sha256|--route-token-sha256|--expect-bridge-sha256|--expect-ledger-sha256|--openbot-browser-url)
+    --user|--sessions|--roots|--legacy-target|--legacy-workdir|--token-file|--port|--busy-wait-seconds|--recovery-seconds|--source-dir|--public-origin|--artifact-mode|--bind|--token-sha256|--route-token-sha256|--expect-bridge-sha256|--expect-ledger-sha256|--openbot-browser-url|--client-keys-file)
       (($# >= 2)) || die "Missing value for $1"
       case "$1" in
         --user) RUN_USER="$2" ;;
@@ -82,6 +84,7 @@ while (($#)); do
         --busy-wait-seconds) BUSY_WAIT_SECONDS="$2" ;;
         --expect-ledger-sha256) EXPECT_LEDGER_SHA256="$2" ;;
         --openbot-browser-url) OPENBOT_BROWSER_URL="$2" ;;
+        --client-keys-file) CLIENT_KEYS_FILE="$2" ;;
         --recovery-seconds) RECOVERY_SECONDS="$2" ;;
         --source-dir) SOURCE_DIR="$2" ;;
         --public-origin) PUBLIC_ORIGIN="$2" ;;
@@ -107,6 +110,15 @@ id -u "$RUN_USER" >/dev/null 2>&1 || die "User $RUN_USER does not exist"
 [[ "$RECOVERY_SECONDS" =~ ^[0-9]{1,4}$ ]] || die "Invalid recovery wait"
 ((BUSY_WAIT_SECONDS <= 3600 && RECOVERY_SECONDS <= 3600)) || die "Waits must be at most 3600 seconds"
 [[ "$HERDR_SESSIONS" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || die "Invalid --sessions"
+if [[ -n "$CLIENT_KEYS_FILE" ]]; then
+  # Named keys for apps other than OpenBot (client_keys.py). Read in place, so edits apply without a
+  # restart: root-owned, not group/other-writable, and readable by the gateway's user.
+  [[ "$CLIENT_KEYS_FILE" == /* && -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
+    || die "--client-keys-file must be an existing absolute file (not a symlink)"
+  [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == 0 ]] || die "--client-keys-file must be owned by root"
+  (( (8#$(stat -c %a "$CLIENT_KEYS_FILE") & 8#022) == 0 )) || die "--client-keys-file must not be group/other-writable"
+  runuser -u "$RUN_USER" -- test -r "$CLIENT_KEYS_FILE" || die "--client-keys-file must be readable by $RUN_USER"
+fi
 [[ -n "$UPLOAD_ROOTS" && "$UPLOAD_ROOTS" =~ ^[A-Za-z0-9_./,:-]+$ ]] || die "Invalid --roots"
 [[ -z "$LEGACY_TARGET" || "$LEGACY_TARGET" =~ ^([a-z][a-z0-9_-]{0,31}|w[0-9A-Za-z]+:p[0-9A-Za-z]+)$ ]] || die "Invalid legacy target"
 [[ -z "$LEGACY_WORKDIR" || "$LEGACY_WORKDIR" =~ ^[A-Za-z0-9_./-]+$ ]] || die "Invalid legacy workdir"
@@ -299,6 +311,7 @@ fi
   printf 'OPENBOT_BRIDGE_ARTIFACT_MODE=%s\n' "$ARTIFACT_MODE"
   printf 'OPENBOT_BRIDGE_PUBLIC_ORIGIN=%s\n' "$PUBLIC_ORIGIN"
   [[ -z "$OPENBOT_BROWSER_URL" ]] || printf 'OPENBOT_BROWSER_CALLBACK_URL=%s\n' "$OPENBOT_BROWSER_URL"
+  [[ -z "$CLIENT_KEYS_FILE" ]] || printf 'OPENBOT_BRIDGE_CLIENT_KEYS_FILE=%s\n' "$CLIENT_KEYS_FILE"
   if (( BUSY_WAIT_SECONDS > 0 || RECOVERY_SECONDS > 0 )); then
     printf 'OPENBOT_BRIDGE_LEDGER_PATH=%s/requests.sqlite3\n' "$STATE_DIR"
   fi
