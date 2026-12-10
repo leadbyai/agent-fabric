@@ -834,7 +834,8 @@ def main() -> None:
         config["hermes_home"], config["agent_dir"],
         dedicated_profile=config["profiles"][0] if config["bound_thread"] else None,
     )
-    server = ThreadingHTTPServer((config["host"], config["port"]), HermesHandler)
+    # A 64-deep listen queue (5 by default): a burst of uploads queues instead of being refused.
+    server = type("Server", (ThreadingHTTPServer,), {"request_queue_size": 64})((config["host"], config["port"]), HermesHandler)
     print(f"Agent Fabric Hermes bridge {VERSION} ready on {config['host']}:{config['port']} "
           f"| profiles={len(config['profiles'])} "
           f"| auth={'per-profile' if config['profile_hashes'] else 'bridge-wide'}", flush=True)
