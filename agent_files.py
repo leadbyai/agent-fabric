@@ -1,7 +1,9 @@
 """Files a Herdr agent hands back to the person (audio first), through OpenBot's file route.
 
-Images in the per-request outbox keep their existing path (`persist_reply_images`). Every other
-regular file there is sent to OpenBot's `/api/agent-fabric/attachments`, with the signed run OpenBot
+Images in the per-request outbox keep their existing path (`persist_reply_images`) where the gateway
+shows them inline from this same folder. A gateway whose screenshot folder is separate (the Hermes
+adapters) sets AGENT_FILES_INCLUDE_IMAGES=1, and then pictures here go out as downloads like any other
+file instead of being silently skipped. Every other regular file there is sent to OpenBot's `/api/agent-fabric/attachments`, with the signed run OpenBot
 put on this request (`forwardedProps.openbotRun`) and the credential OpenBot presented to this
 gateway — the same proof the OpenBot browser uses. OpenBot stores the file in the conversation and
 checks access on every fetch; the reply carries only a short link line per file:
@@ -31,6 +33,13 @@ MAX_FILES = 4
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_TOTAL_BYTES = 50 * 1024 * 1024
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def include_images() -> bool:
+    """True where no other path reads images from this folder (set per gateway, default off)."""
+    return os.environ.get("AGENT_FILES_INCLUDE_IMAGES", "").strip() == "1"
+
+
 # Gateway-owned files that live in the outbox and are never deliverables.
 RESERVED = {"browser.json"}
 UUID = re.compile(r"[0-9a-fA-F-]{36}\Z")
@@ -42,6 +51,7 @@ CLAIMS = {
     ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
     ".pdf": "application/pdf", ".zip": "application/zip", ".csv": "text/csv", ".md": "text/markdown",
     ".txt": "text/plain", ".json": "application/json",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
 }
 
 
@@ -74,9 +84,10 @@ def looks_like_credential(name: str) -> bool:
     )
 
 
-def deliverable_names(outbox_fd: int, *, images: bool = False) -> list[str]:
-    """Outbox entries this module handles: not gateway files, not hidden, and not images unless asked
-    (the file route leaves images to the gateway's own picture path; `send_file` takes them too)."""
+def deliverable_names(outbox_fd: int, *, images: bool | None = None) -> list[str]:
+    """Outbox entries this module handles: not gateway files, not hidden, and not images unless
+    this gateway has no other image path (`include_images`)."""
+    images = include_images() if images is None else images
     with os.scandir(outbox_fd) as entries:
         names = sorted(entry.name for entry in entries)
     return [name for name in names
