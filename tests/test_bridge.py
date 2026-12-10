@@ -477,6 +477,39 @@ class BridgeTests(unittest.TestCase):
             status, data = self.request("POST", "/ag-ui", self.message("Create a screenshot"))
         self.assertEqual(status, 503, data)
 
+    # ---- round 3: drained body, ids from headers or top-level keys -------------------------------
+    def post_big_body(self, headers=None):
+        self.bridge.MAX_BODY = 100_000
+        # messages first and the ids at the end, over 64 KB, read by a client that sends the whole body.
+        raw = json.dumps({"messages": [{"id": "m1", "role": "user", "content": "x" * 300_000},
+                                       {"id": "m2", "role": "user", "content": '{"threadId": "nested-not-this"}'}],
+                          "threadId": "t-tail", "runId": "r-tail"}).encode()
+        con = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
+        con.request("POST", "/ag-ui", body=raw, headers={"Content-Type": "application/json",
+                                                         "Authorization": "Bearer " + "Z" * 48, **(headers or {})})
+        response = con.getresponse()
+        status, payload = response.status, response.read().decode()
+        con.close()
+        return status, payload
+
+    def test_a_body_over_64k_with_ids_at_the_end_is_answered_and_readable(self):
+        log = self.herdr_log()
+        status, data = self.post_big_body()
+        self.assertEqual(status, 200)
+        events = self.sse_events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-tail", "runId": "r-tail"})
+        self.assertIn("too many files", "".join(e.get("delta", "") for e in events))
+        self.assertEqual(log, [])
+
+    def test_the_companions_run_headers_come_first(self):
+        status, data = self.post_big_body({"X-OpenBot-Thread-Id": "t-header", "X-OpenBot-Run-Id": "r-header"})
+        self.assertEqual(self.sse_events(data)[0], {"type": "RUN_STARTED", "threadId": "t-header", "runId": "r-header"})
+
+    def test_top_level_id_never_takes_a_nested_copy(self):
+        f = self.bridge.top_level_id
+        self.assertEqual(f(b'{"messages":[{"content":"\\"threadId\\":\\"no\\""}', b'}],"threadId":"yes"}', "threadId"), "yes")
+        self.assertEqual(f(b'{"threadId":"first","messages":[', b"]}", "threadId"), "first")
+
     def test_screenshot_is_auto_attached_without_marker_over_agui(self):
         status, body = self.request("POST", "/ag-ui",
                                     self.message("Create a screenshot without marker"))
@@ -548,7 +581,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(json.loads(body)["code"], "invalid_nul_character")
         self.assertEqual(self.prompts, [])
 
-    def test_request_body_limit_is_explicit_413_not_ambiguous_400(self):
+    def test_an_over_limit_body_is_answered_in_the_chat_not_413_or_400(self):
         original_limit = self.bridge.MAX_BODY
         try:
             self.bridge.MAX_BODY = 100
