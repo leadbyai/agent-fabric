@@ -138,3 +138,90 @@ export async function deliverFiles(reply, outbox, { url, credential, assertion, 
   if (links.length) parts.push(links.join("\n"));
   return parts.join("\n\n");
 }
+
+// ---------------------------------------------------------------------------------------------------
+// OpenBot 1.2+: files go back through OpenBot's own `send_file` tool, not the file route above.
+// A server that offers it lists `send_file` in the run's `tools`. Each file in the reply folder is then
+// handed back as an AG-UI tool call before RUN_FINISHED; OpenBot runs the tool (it checks the bytes as
+// an upload and stores the file in the conversation) and starts a CONTINUATION RUN carrying only the
+// results. That run is answered by the bridge and never reaches the agent (`sendFileContinuation`).
+// Without `send_file` in the tools (OpenBot 1.0.x) the file route above is used unchanged.
+// ---------------------------------------------------------------------------------------------------
+export const SEND_FILE = "send_file";
+
+/** True when this run's server offers its `send_file` tool. */
+export function offersSendFile(body) {
+  return Array.isArray(body?.tools) && body.tools.some((t) => t && t.name === SEND_FILE);
+}
+
+const callName = (call) => (typeof call?.function?.name === "string" ? call.function.name
+  : typeof call?.name === "string" ? call.name : null);
+
+/** The `send_file` results when this run is OpenBot's continuation after our calls, else null. Strict:
+ *  the run must end with tool results, every one for a `send_file` call of the assistant message before. */
+export function sendFileContinuation(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : null;
+  if (!messages?.length) return null;
+  let i = messages.length - 1;
+  const trailing = [];
+  while (i >= 0 && messages[i]?.role === "tool") trailing.unshift(messages[i--]);
+  if (!trailing.length || i < 0 || messages[i]?.role !== "assistant") return null;
+  const calls = new Map((messages[i].toolCalls ?? []).filter((c) => c && typeof c === "object").map((c) => [c.id, callName(c)]));
+  if (!calls.size || [...calls.values()].some((n) => n !== SEND_FILE)) return null;
+  const results = [];
+  for (const m of trailing) {
+    if (calls.get(m.toolCallId) !== SEND_FILE) return null;
+    let parsed = null;
+    try { parsed = typeof m.content === "string" ? JSON.parse(m.content) : m.content; } catch { parsed = null; }
+    results.push(parsed && typeof parsed === "object" ? parsed : { ok: false, error: "unreadable result" });
+  }
+  return results;
+}
+
+/** Nothing when every file arrived (OpenBot draws each file's card); otherwise which didn't and why. */
+export function continuationText(results) {
+  const notes = results.filter((r) => r.ok !== true).map((r) =>
+    `- ${r.file?.name ?? r.name ?? "a file"}: ${String(r.error ?? r.message ?? "OpenBot refused it").slice(0, 200)}`);
+  return notes.length ? "Not attached:\n" + notes.join("\n") : "";
+}
+
+/** Files to hand back with `send_file`, read with the file route's rules, and the reply with a note
+ *  for any file refused here. */
+export function collectForSendFile(reply, outbox, { log = () => {} } = {}) {
+  if (!folderSafe(outbox)) {
+    log("agent files refused: reply folder or its parent is not a plain directory");
+    return { reply: (reply.trim() ? reply.trimEnd() + "\n\n" : "") + "Not attached: the reply folder is not safe.", files: [] };
+  }
+  let names;
+  try { names = deliverableNames(outbox); } catch { return { reply, files: [] }; }
+  const files = [], notes = [];
+  let total = 0;
+  for (const name of names) {
+    if (files.length >= MAX_FILES) { notes.push(`${name}: a reply can carry at most ${MAX_FILES} files`); continue; }
+    try {
+      const data = readSafely(outbox, name);
+      if (total + data.length > MAX_TOTAL_BYTES) throw new Error("the reply's files would pass 50 MB");
+      total += data.length;
+      files.push({ name, data });
+      log(`agent file to send_file name=${JSON.stringify(name)} bytes=${data.length}`);
+    } catch (e) {
+      notes.push(`${name}: ${e.message}`);
+      log(`agent file refused name=${JSON.stringify(name)} reason=${e.message}`);
+    }
+  }
+  if (notes.length) reply = (reply.trim() ? reply.trimEnd() + "\n\n" : "") + "Not attached:\n" + notes.map((n) => `- ${n}`).join("\n");
+  return { reply, files };
+}
+
+/** One AG-UI tool call per file, for OpenBot's `send_file`. */
+export function sendFileEvents(files, newId) {
+  const parent = newId(), events = [];
+  for (const f of files) {
+    const call = "call_" + newId().replace(/-/g, "").slice(0, 24);
+    events.push({ type: "TOOL_CALL_START", toolCallId: call, toolCallName: SEND_FILE, parentMessageId: parent });
+    events.push({ type: "TOOL_CALL_ARGS", toolCallId: call,
+      delta: JSON.stringify({ name: f.name, content: Buffer.from(f.data).toString("base64"), encoding: "base64" }) });
+    events.push({ type: "TOOL_CALL_END", toolCallId: call });
+  }
+  return events;
+}

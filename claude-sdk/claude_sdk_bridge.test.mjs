@@ -511,3 +511,97 @@ test("a symlinked or unusable .openbot-outbox in the workspace: the turn runs wi
   assert.ok(r2.events.some((e) => e.type === "RUN_FINISHED"));
   assert.deepEqual(b.sent, []);
 });
+
+// ------------------------------------------------------------------ OpenBot 1.2+: send_file (dual mode)
+import { offersSendFile, sendFileContinuation } from "./agent_files.mjs";
+
+const SEND_FILE_TOOL = { name: "send_file", description: "Send a file", parameters: { type: "object" } };
+
+async function sendFileSetup(t, files) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdks-"));
+  const sdkCalls = [], uploads = [];
+  const base = savingQuery(files);
+  const query = (input) => { sdkCalls.push(input.prompt); return base(input); };
+  const fetchImpl = async (url) => { uploads.push(url); return new Response("{}", { status: 500 }); };
+  const ledger = new Ledger(path.join(dir, "ledger.sqlite3"));
+  const handle = createBridge({ query, ledger, fetchImpl,
+    config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30 } });
+  const server = createServer((req, res) => handle(req, res));
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const post = async (body) => {
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/ag-ui`, { method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+    const events = (await r.text()).split("\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+    return { status: r.status, events, text: events.filter((e) => e.type === "TEXT_MESSAGE_CONTENT").map((e) => e.delta).join("") };
+  };
+  const turn = { threadId: "ts", runId: "rs", tools: [SEND_FILE_TOOL], forwardedProps: { openbotRun: "signed" },
+    messages: [{ id: "m", role: "user", content: "picture please" }] };
+  const continuation = (results, runId = "rc") => ({ threadId: "ts", runId, tools: [SEND_FILE_TOOL],
+    forwardedProps: { openbotRun: "signed-2" },
+    messages: [{ id: "m", role: "user", content: "picture please" },
+      { id: "a", role: "assistant", content: "Here it is.",
+        toolCalls: results.map((_, i) => ({ id: `call_${i}`, type: "function", function: { name: "send_file", arguments: "{}" } })) },
+      ...results.map((r, i) => ({ id: `t${i}`, role: "tool", toolCallId: `call_${i}`, content: JSON.stringify(r) }))] });
+  return { dir, sdkCalls, uploads, ledger, post, turn, continuation };
+}
+
+test("send_file offered: files go back as its tool calls before RUN_FINISHED, no upload, pictures included", async (t) => {
+  const s = await sendFileSetup(t, { "chart.png": "\x89PNG pic", "notes.pdf": "%PDF-1.7 x" });
+  const { events, text } = await s.post(s.turn);
+  const types = events.map((e) => e.type);
+  assert.deepEqual(s.uploads, [], "the 1.0.x file route is not used");
+  const names = events.filter((e) => e.type === "TOOL_CALL_ARGS").map((e) => JSON.parse(e.delta).name);
+  assert.deepEqual(names, ["chart.png", "notes.pdf"]);
+  const pdf = events.filter((e) => e.type === "TOOL_CALL_ARGS").map((e) => JSON.parse(e.delta)).find((a) => a.name === "notes.pdf");
+  assert.equal(Buffer.from(pdf.content, "base64").toString(), "%PDF-1.7 x");
+  assert.equal(pdf.encoding, "base64");
+  assert.ok(events.filter((e) => e.type === "TOOL_CALL_START").every((e) => e.toolCallName === "send_file"));
+  assert.ok(types.indexOf("TEXT_MESSAGE_END") < types.indexOf("TOOL_CALL_START"));
+  assert.ok(types.lastIndexOf("TOOL_CALL_END") < types.indexOf("RUN_FINISHED"));
+  assert.equal(types.at(-1), "RUN_FINISHED");
+  assert.equal(text, "Here it is.");
+  assert.deepEqual(freaddir(path.join(s.dir, ".openbot-outbox")), []);
+});
+
+test("the send_file continuation never reaches the agent: no SDK call, no ledger row", async (t) => {
+  const s = await sendFileSetup(t, { "chart.png": "\x89PNG pic" });
+  await s.post(s.turn);
+  assert.equal(s.sdkCalls.length, 1);
+  const ok = { ok: true, file: { attachmentId: "a".repeat(36), name: "chart.png", mimeType: "image/png" } };
+  const r = await s.post(s.continuation([ok]));
+  assert.equal(r.status, 200);
+  assert.equal(s.sdkCalls.length, 1, "the agent heard the person once");
+  assert.deepEqual(r.events.map((e) => e.type), ["RUN_STARTED", "RUN_FINISHED"]);
+  assert.equal(s.ledger.get(createHash("sha256").update(JSON.stringify(["ts", "rc"])).digest("hex")), null, "no ledger row");
+});
+
+test("a refused file is said in the continuation, still without the agent", async (t) => {
+  const s = await sendFileSetup(t, {});
+  const r = await s.post(s.continuation([{ ok: false, name: "tool.exe", error: "tool.exe can't be sent." }]));
+  assert.equal(s.sdkCalls.length, 0);
+  assert.match(r.text, /Not attached:\n- tool\.exe: tool\.exe can't be sent\./);
+});
+
+test("without send_file in the tools the old route is kept", async (t) => {
+  const { sent, post } = await filesSetup(t, { "report.pdf": "%PDF-1.7 x" });
+  const { events } = await post({ openbotRun: "signed" });
+  assert.equal(sent.length, 1);
+  assert.ok(!events.some((e) => e.type.startsWith("TOOL_CALL")));
+});
+
+test("continuation detection is strict", () => {
+  const body = (calls, results, extra = []) => ({ messages: [{ role: "user", content: "x" },
+    { role: "assistant", toolCalls: calls }, ...results, ...extra] });
+  const call = (id, name = "send_file") => ({ id, type: "function", function: { name } });
+  const res = (id) => ({ role: "tool", toolCallId: id, content: '{"ok":true}' });
+  assert.ok(sendFileContinuation(body([call("a"), call("b")], [res("a"), res("b")])));
+  assert.equal(sendFileContinuation(body([call("a")], [res("a")], [{ role: "user", content: "more" }])), null);
+  assert.equal(sendFileContinuation(body([call("a", "generate_image")], [res("a")])), null);
+  assert.equal(sendFileContinuation(body([call("a"), call("b", "askChoice")], [res("a")])), null);
+  assert.equal(sendFileContinuation(body([call("a")], [res("zzz")])), null);
+  assert.ok(sendFileContinuation(body([{ id: "a", name: "send_file" }], [res("a")])));
+  assert.equal(sendFileContinuation({ messages: [res("a")] }), null);
+  assert.equal(offersSendFile({ tools: [{ name: "askChoice" }] }), false);
+  assert.equal(offersSendFile({ tools: [SEND_FILE_TOOL] }), true);
+});
