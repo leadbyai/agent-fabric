@@ -101,15 +101,19 @@ def files_url_ok(value: str) -> bool:
                                        or address in ipaddress.ip_network("100.64.0.0/10"))
 
 
-def reply_files_prompt(outbox: Path) -> str:
-    """Tells the agent how to hand the person a file. Only this folder is read; paths in the reply are not."""
+def reply_files_prompt(outbox: Path, *, send_file: bool = False) -> str:
+    """Tells the agent how to hand the person a file. Only this folder is read; paths in the reply are not.
+    The limits depend on the server: OpenBot 1.2+ (send_file) takes 4 pictures and 4 other files, 8 MB
+    each and 24 MB per reply; 1.0.x takes 4 files of 25 MB each. On a send_file server this folder is
+    also where pictures and screenshots go (the media_root folder is not offered there)."""
+    limits = ("up to 4 pictures and 4 other files, 8 MB each and 24 MB in all" if send_file
+              else "up to 4 files of 25 MB each")
     return (
-        "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, anything they should download): "
-        f"save a copy directly in {outbox.as_posix()}/ before you finish. Every file there is attached "
-        "to your reply as a download, up to 4 files of 25 MB each. The person may be on a phone and "
+        "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, pictures and screenshots too, anything "
+        f"they should see or download): save a copy directly in {outbox.as_posix()}/ before you finish. "
+        f"Every file there is attached to your reply, {limits}. The person may be on a phone and "
         "cannot reach this server, so never answer with a server path or a MEDIA: line instead."
     )
-
 
 def check_bind_host(host: str) -> None:
     """Loopback, or a Tailscale (CGNAT 100.64.0.0/10) address. Never a wildcard or public address."""
@@ -606,7 +610,8 @@ class HermesHandler(bridge.Handler):
             if continuation is None:
                 text, attachments = bridge.parse_user_message(body)
         except bridge.PayloadTooLarge as exc:
-            self.json_response(413, {"error": str(exc), "code": "request_too_large"})
+            # Answered in the chat (a 200 saying to start a new chat), never sent to Hermes.
+            self.too_many_files_reply(exc)
             return
         except (ValueError, json.JSONDecodeError, TypeError, TimeoutError) as exc:
             self.json_response(400, {"error": str(exc)})
@@ -681,7 +686,7 @@ class HermesHandler(bridge.Handler):
                 self.log_message("Reply file folder failed: %s", type(exc).__name__)
                 reply_box = None
             else:
-                prompt += reply_files_prompt(reply_box)
+                prompt += reply_files_prompt(reply_box, send_file=use_send_file)
         credential = self.headers.get("Authorization", "")
 
         def finish(reply: str) -> str:
