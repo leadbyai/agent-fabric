@@ -329,11 +329,16 @@ class BridgeTests(unittest.TestCase):
                                     token=web)
         self.assertEqual(status, 200)
         self.assertIn("Reply from Main/w7:p4", body)
-        # Nothing outside Main, and not the legacy single-agent route.
+        # Nothing outside Main, not the legacy single-agent route, and not the model routes (a client
+        # key lists agents and sends prompts; model changes need "model" on its line).
         before = len(self.prompts)
         self.assertEqual(self.request("POST", "/sessions/Other/agents/w1:p2/ag-ui", self.message("x"),
                                       token=web)[0], 404)
-        self.assertEqual(self.request("POST", "/ag-ui", self.message("x"), token=web)[0], 404)
+        self.assertEqual(self.request("POST", "/ag-ui", self.message("x"), token=web)[0], 401)
+        if hasattr(self.bridge, "MODEL_ROUTE"):
+            for method in ("GET", "PUT"):
+                self.assertEqual(self.request(method, "/sessions/Main/agents/w7:p4/model",
+                                              {"model": "x"} if method == "PUT" else None, token=web)[0], 401)
         self.assertEqual(len(self.prompts), before)
         # Revoked by editing the file: refused at the next request, no restart.
         self.client_keys_path.write_text("# none\n")
@@ -349,7 +354,7 @@ class BridgeTests(unittest.TestCase):
         status, body = self.request("GET", "/agents", token=web)
         self.assertEqual([(s["name"], [a["pane_id"] for a in s["agents"]])
                           for s in json.loads(body)["sessions"]], [("Other", ["w1:p2"])])
-        self.assertEqual(self.request("GET", "/agent", token=web)[0], 404)   # bridge-wide-only route
+        self.assertEqual(self.request("GET", "/agent", token=web)[0], 401)   # not a client-key route
 
     def test_bind_host_policy(self):
         self.bridge.check_bind_host("127.0.0.1")
