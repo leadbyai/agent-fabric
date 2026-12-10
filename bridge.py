@@ -215,6 +215,21 @@ def credential_scope(header: str, token: str = "", token_sha256: str = "",
     return ALL_ROUTES if token and hmac.compare_digest(header, "Bearer " + token) else None
 
 
+REQUEST_ROUTE = re.compile(r"/requests/[a-f0-9]{64}\Z")
+
+
+def client_route_allowed(method: str, path: str) -> bool:
+    """The allowlist for client keys (docs/client-keys.md); every other route answers 401 to them.
+    Within these, the usual scope checks apply, and /requests and /attention show only the client's
+    own requests. (This line has no model routes.)"""
+    path = path.rstrip("/") or "/"
+    if method == "GET":
+        return path in ("/agents", "/attention") or bool(REQUEST_ROUTE.fullmatch(path))
+    if method == "POST":
+        return bool(AGENT_ROUTE.fullmatch(path))
+    return False
+
+
 def in_scope(scope, session: str, pane: str) -> bool:
     """May this credential reach (prompt, or read requests of) this agent route? Discovery never may."""
     # A per-agent scope may also hold (session, "*"): a client key for a whole session.
@@ -825,8 +840,13 @@ class Handler(BaseHTTPRequestHandler):
         if scope is None and CLIENT_KEYS is not None:
             client, scope, switch = CLIENT_KEYS.herdr_grant(header, ALL_ROUTES, globals().get("DISCOVERY"))
             if client:
+                path = urlsplit(self.path).path
+                if not client_route_allowed(self.command, path):
+                    # Deny by default: a client key reaches only the listed routes.
+                    self.log_message("client=%s refused %s %s", client, self.command, path)
+                    return None
                 self.client, self.client_model_switch = client, switch
-                self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+                self.log_message("client=%s %s %s", client, self.command, path)
         return scope
 
     def client_still_allowed(self, session: str, pane: str) -> bool:
