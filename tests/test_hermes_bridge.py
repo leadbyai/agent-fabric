@@ -364,6 +364,24 @@ class HermesBridgeTests(unittest.TestCase):
             for _ in range(limits.per_client):
                 limits.release_slot("openwebui")
 
+    def test_client_keys_reach_only_listed_routes(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui * {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        self.assertEqual(self.request("GET", "/agents", token=web)[0], 200)
+        self.assertEqual(self.request("GET", "/some-new-route", token=web)[0], 401)
+        self.assertEqual(self.request("GET", "/some-new-route")[0], 404)            # OpenBot's own key as before
+        self.assertEqual(self.request("POST", "/profiles/pilot/other", {}, token=web)[0], 401)
+        self.assertTrue(hermes_bridge.hermes_client_route_allowed("POST", "/profiles/pilot/ag-ui"))
+        self.assertTrue(hermes_bridge.hermes_client_route_allowed("GET", "/requests/" + "0" * 64))
+        self.assertFalse(hermes_bridge.hermes_client_route_allowed("PUT", "/profiles/pilot/ag-ui"))
+
     def test_per_profile_tokens_over_http(self):
         import hashlib
         tok_pilot, tok_other = "p" * 43, "o" * 43
