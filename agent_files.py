@@ -388,3 +388,20 @@ def send_file_events(files: list[Outgoing], new_id: Callable[[], str]) -> list[d
             "name": item.name, "content": base64.b64encode(item.data).decode("ascii"), "encoding": "base64"})})
         events.append({"type": "TOOL_CALL_END", "toolCallId": call})
     return events
+
+
+def blank_tool_call_arguments(body: dict) -> int:
+    """Free the send_file arguments (each file's base64) a body carries in its history, once detection
+    has read what it needs. A gateway never forwards them: only the person's text reaches the agent.
+    Returns how many characters were let go, for the log."""
+    freed = 0
+    for message in body.get("messages") or [] if isinstance(body, dict) else []:
+        if not isinstance(message, dict):
+            continue
+        for call in _tool_calls(message):
+            function = call.get("function") if isinstance(call.get("function"), dict) else call
+            arguments = function.get("arguments")
+            if isinstance(arguments, str) and len(arguments) > 1024:
+                freed += len(arguments)
+                function["arguments"] = ""
+    return freed
