@@ -5,26 +5,40 @@ gateway's own keys (bridge-wide, per-agent, per-profile, discovery) always take 
 
 File format, one key scope per line (``#`` starts a comment). Only SHA-256 hashes are stored:
 
-    <client> <scope> <sha256-hex>
+    <client> <scope> <sha256-hex> [model-switch]
 
     openwebui  lbai/*        3f1c...   # Herdr: every agent in session "lbai", new panes included
     openwebui  3WM/w1:p2     3f1c...   # Herdr: one agent pane
     openwebui  discovery     9ab0...   # Herdr: may list agents, never prompt one
-    openwebui  *             77de...   # every agent this gateway serves
+    openwebui  *             77de...   # every agent this gateway serves (never the legacy routes)
     openwebui  atlas         3f1c...   # Hermes: one profile
 
-A key may appear on several lines of the same client (its scopes add up); one key never belongs to
-two clients, and never equals one of the gateway's own keys. The file is re-read when it changes,
-so deleting a line revokes that key at the next request, without a restart. If the file becomes
-unreadable or invalid, every client key stops working (fail closed) until it is fixed.
+``model-switch`` (optional, on any line of that key) lets the key change an agent's model; without it
+a client key may read the model but never switch it. A key may appear on several lines of the same
+client (its scopes add up); one key never belongs to two clients, and never equals one of the
+gateway's own keys. The file is re-read when it changes, so deleting a line revokes that key at the
+next request, without a restart. Emptying the file revokes every key. If the file becomes missing,
+unreadable, unsafe or invalid, every client key stops working (fail closed) until it is fixed; the
+gateway itself keeps serving OpenBot, at start too (logged loudly).
+
+Safety (checked at every load, not only at install): the file is opened without following
+symlinks, must be a regular file owned by an allowed owner (root for the Herdr gateway; root or the
+gateway's own user for the user-level Hermes gateway), not group/other-writable, at most 1 MiB, and
+read from the same descriptor that was checked. Its folder must be owned by an allowed owner and not
+group/other-writable.
+
+Run ``python3 client_keys.py issue <client> <scope> [<scope> ...] [--model-switch]`` to make a key:
+it prints the key once (for the app's operator) and the line(s) to add to the file.
 """
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import hmac
 import os
 import re
+import secrets
 import stat
 import sys
 import threading
@@ -36,18 +50,30 @@ HASH_RE = re.compile(r"[0-9a-fA-F]{64}\Z")
 SESSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 PANE_RE = re.compile(r"w[0-9A-Za-z]+:p[0-9A-Za-z]+\Z")
 PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
+PATH_RE = re.compile(r"/[A-Za-z0-9_./-]+\Z")
 ALL = "*"
 DISCOVERY = "discovery"
+MODEL_SWITCH = "model-switch"
+EMPTY_KEY_DIGEST = hashlib.sha256(b"").hexdigest()
+MAX_FILE_BYTES = 1024 * 1024
+# Client-key requests in flight (queued or running) at once: per client, and all clients together.
+# The gateway's own keys never count, so OpenBot always keeps the rest of the queue and run slots.
+CLIENT_MAX_INFLIGHT = 2
+CLIENTS_MAX_INFLIGHT = 4
 
 
 def bearer_digest(header: str) -> str | None:
     if not header.startswith("Bearer ") or len(header) > 4096:
         return None
-    return hashlib.sha256(header[len("Bearer "):].encode("utf-8")).hexdigest()
+    key = header[len("Bearer "):]
+    if not key.strip():
+        return None  # an empty key never matches, whatever the file says
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def parse(text: str, kind: str) -> dict[str, tuple[str, frozenset[str]]]:
-    """``{digest: (client, scopes)}``. kind is "herdr" or "hermes"; raises ValueError naming the line."""
+    """``{digest: (client, scopes)}``; scopes may include "model-switch". kind is "herdr" or "hermes";
+    raises ValueError naming the line."""
     if kind not in ("herdr", "hermes"):
         raise ValueError("kind must be herdr or hermes")
     keys: dict[str, tuple[str, set[str]]] = {}
@@ -56,12 +82,16 @@ def parse(text: str, kind: str) -> dict[str, tuple[str, frozenset[str]]]:
         if not line:
             continue
         parts = line.split()
-        if len(parts) != 3 or not CLIENT_RE.fullmatch(parts[0]) or not HASH_RE.fullmatch(parts[2]):
-            raise ValueError(f"client key file line {number}: expected '<client> <scope> <64-hex sha256>'")
+        if (len(parts) not in (3, 4) or not CLIENT_RE.fullmatch(parts[0]) or not HASH_RE.fullmatch(parts[2])
+                or (len(parts) == 4 and parts[3] != MODEL_SWITCH)):
+            raise ValueError(f"client key file line {number}: expected '<client> <scope> <64-hex sha256>"
+                             f" [{MODEL_SWITCH}]'")
         client, scope, digest = parts[0], parts[1], parts[2].lower()
+        if digest == EMPTY_KEY_DIGEST:
+            raise ValueError(f"client key file line {number}: that is the hash of an empty key")
         if scope != ALL:
             if kind == "hermes":
-                if not PROFILE_RE.fullmatch(scope):
+                if not PROFILE_RE.fullmatch(scope) or scope == MODEL_SWITCH:
                     raise ValueError(f"client key file line {number}: scope must be * or a profile name")
             elif scope != DISCOVERY:
                 route = scope.split("/")
@@ -72,52 +102,104 @@ def parse(text: str, kind: str) -> dict[str, tuple[str, frozenset[str]]]:
         owner = keys.get(digest)
         if owner and owner[0] != client:
             raise ValueError(f"client key file line {number}: the same key is listed for two clients")
-        keys.setdefault(digest, (client, set()))[1].add(scope)
+        entry = keys.setdefault(digest, (client, set()))[1]
+        entry.add(scope)
+        if len(parts) == 4:
+            entry.add(MODEL_SWITCH)
     return {d: (c, frozenset(s)) for d, (c, s) in keys.items()}
+
+
+def default_owners(kind: str) -> frozenset[int]:
+    """Root for the Herdr gateway (its agents run as the gateway's user, so that user must not own
+    the file); root or the gateway's own user for the user-level Hermes gateway."""
+    return frozenset({0}) if kind == "herdr" else frozenset({0, os.geteuid()})
 
 
 class ClientKeys:
     """Thread-safe, hot-reloading view of one client key file."""
 
     def __init__(self, path: str | os.PathLike, kind: str, gateway_digests: set[str] | None = None,
-                 log=None) -> None:
+                 log=None, owners=None, strict_start: bool = True) -> None:
         self.path = Path(path)
         self.kind = kind
+        self.owners = frozenset(owners) if owners is not None else default_owners(kind)
         self.gateway_digests = {d.lower() for d in (gateway_digests or set()) if d}
         self.log = log or (lambda msg: sys.stderr.write(f"[client-keys] {msg}\n"))
         self._lock = threading.Lock()
         self._stamp: tuple | None = None
         self._keys: dict[str, tuple[str, frozenset[str]]] = {}
-        self._reload(initial=True)
+        self._reload(initial=True, strict=strict_start)
 
     # -- loading
 
     def _file_stamp(self) -> tuple | None:
+        """lstat of the file and its folder, ctime included: any edit, chmod, chown, rename or
+        symlink swap changes it, even one that keeps size and mtime."""
         try:
-            st = self.path.stat()
-        except FileNotFoundError:
+            st = os.lstat(self.path)
+            dt = os.stat(self.path.parent)
+        except OSError:
             return None
-        return (st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode, st.st_uid)
+        return (st.st_ino, st.st_dev, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_mode, st.st_uid,
+                dt.st_ino, dt.st_mtime_ns, dt.st_ctime_ns, dt.st_mode, dt.st_uid)
 
-    def _reload(self, initial: bool = False) -> None:
+    def _read(self) -> str:
+        """The file's text, opened without following symlinks and checked on the open descriptors."""
+        if not self.path.is_absolute():
+            raise PermissionError("client key file path must be absolute")
+        dfd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            dst = os.fstat(dfd)
+            if dst.st_uid not in self.owners:
+                raise PermissionError("client key folder has the wrong owner")
+            if dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise PermissionError("client key folder must not be writable by group or others")
+            fd = os.open(self.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                         dir_fd=dfd)
+        finally:
+            os.close(dfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError("client key file must be a regular file")
+            if st.st_uid not in self.owners:
+                raise PermissionError("client key file has the wrong owner")
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise PermissionError("client key file must not be writable by group or others")
+            if st.st_size > MAX_FILE_BYTES:
+                raise ValueError("client key file is larger than 1 MiB")
+            chunks, total = [], 0
+            while total <= MAX_FILE_BYTES:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            if total > MAX_FILE_BYTES:
+                raise ValueError("client key file is larger than 1 MiB")
+        finally:
+            os.close(fd)
+        return b"".join(chunks).decode("utf-8")
+
+    def _reload(self, initial: bool = False, strict: bool = True) -> None:
         stamp = self._file_stamp()
         if stamp == self._stamp and not initial:
             return
         self._stamp = stamp
         try:
-            if stamp is None:
-                raise FileNotFoundError(str(self.path))
-            if stamp[3] & (stat.S_IWGRP | stat.S_IWOTH):
-                raise PermissionError("client key file must not be writable by group or others")
-            keys = parse(self.path.read_text(encoding="utf-8"), self.kind)
+            keys = parse(self._read(), self.kind)
             clash = self.gateway_digests.intersection(keys)
             if clash:
                 raise ValueError("a client key equals one of the gateway's own keys")
-        except (OSError, ValueError) as exc:
-            if initial:
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            if initial and strict:
                 raise
             self._keys = {}
-            self.log(f"client keys disabled until the file is fixed: {exc}")
+            if initial:
+                self.log(f"CLIENT KEYS DISABLED at start ({self.path}): {exc}. OpenBot is unaffected; "
+                         "client keys come back as soon as the file is fixed.")
+            else:
+                self.log(f"client keys disabled until the file is fixed ({self.path}): {exc}")
             return
         self._keys = keys
         clients = sorted({c for c, _ in keys.values()})
@@ -144,18 +226,24 @@ class ClientKeys:
         discovery, or a frozenset of (session, pane) where pane may be "*" for a whole session.
         discovery=None on a gateway line without a discovery credential: a discovery-only key then
         grants nothing there."""
+        client, scope, _ = self.herdr_grant(header, all_routes, discovery)
+        return client, scope
+
+    def herdr_grant(self, header: str, all_routes, discovery):
+        """(client, scope, may_switch_model) or (None, None, False)."""
         found = self.lookup(header)
         if found is None:
-            return None, None
+            return None, None, False
         client, scopes = found
+        switch = MODEL_SWITCH in scopes
         if ALL in scopes:
-            return client, all_routes
-        routes = frozenset(tuple(s.split("/", 1)) for s in scopes if s not in (ALL, DISCOVERY))
+            return client, all_routes, switch
+        routes = frozenset(tuple(s.split("/", 1)) for s in scopes if s not in (ALL, DISCOVERY, MODEL_SWITCH))
         if routes:
-            return client, routes
+            return client, routes, switch
         if DISCOVERY in scopes and discovery is not None:
-            return client, discovery
-        return None, None
+            return client, discovery, False
+        return None, None, False
 
     def hermes_access(self, header: str, profiles: tuple[str, ...]):
         """(client, the served profiles this key may use), or (None, ())."""
@@ -167,10 +255,73 @@ class ClientKeys:
         return (client, allowed) if allowed else (None, ())
 
 
+class ClientRequests:
+    """Which client started which request, and how many each has in flight.
+
+    A client key sees only the request ids it started itself (OpenBot's ids, and so OpenBot users'
+    replies, are never listed or returned to it), and its requests take at most CLIENT_MAX_INFLIGHT
+    of the gateway's slots (CLIENTS_MAX_INFLIGHT for every client together). Ownership is kept in
+    memory: after a restart a client's old ids read as unknown, which is the safe side."""
+
+    def __init__(self, per_client: int = CLIENT_MAX_INFLIGHT, all_clients: int = CLIENTS_MAX_INFLIGHT,
+                 remember: int = 4096) -> None:
+        self.per_client = per_client
+        self.all_clients = all_clients
+        self.remember = remember
+        self._lock = threading.Lock()
+        self._owner: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._inflight: collections.Counter[str] = collections.Counter()
+
+    def take_slot(self, client: str) -> bool:
+        with self._lock:
+            if (self._inflight[client] >= self.per_client
+                    or sum(self._inflight.values()) >= self.all_clients):
+                return False
+            self._inflight[client] += 1
+            return True
+
+    def release_slot(self, client: str) -> None:
+        with self._lock:
+            self._inflight[client] -= 1
+            if self._inflight[client] <= 0:
+                del self._inflight[client]
+
+    def record(self, request_id: str, client: str) -> None:
+        with self._lock:
+            self._owner[request_id] = client
+            self._owner.move_to_end(request_id)
+            while len(self._owner) > self.remember:
+                self._owner.popitem(last=False)
+
+    def owner(self, request_id: str) -> str | None:
+        with self._lock:
+            return self._owner.get(request_id)
+
+    def visible(self, request_id: str, client: str | None) -> bool:
+        """The gateway's own keys (client None) see every id in their scope; a client its own only."""
+        return client is None or self.owner(request_id) == client
+
+
+def client_thread_id(client: str, thread_id: str) -> str:
+    """A client's thread ids live in their own namespace, so one can never name (and resume) an
+    OpenBot thread or another client's."""
+    return f"client-{client}/{thread_id}"
+
+
+def check_path(path: str) -> str:
+    if not PATH_RE.fullmatch(path) or "/../" in path + "/" or "/./" in path + "/":
+        raise ValueError(f"{ENV_VAR} must be an absolute path of letters, digits and _ . / -")
+    return path
+
+
 def from_env(kind: str, gateway_digests: set[str] | None = None, log=None) -> ClientKeys | None:
-    """Call when a gateway starts (not at import: the Hermes gateway imports the Herdr one)."""
+    """Call when a gateway starts (not at import: the Hermes gateway imports the Herdr one). A bad or
+    missing file at start disables client keys (loudly) instead of stopping the gateway; a bad path
+    setting is a configuration error and raises ValueError."""
     path = os.environ.get(ENV_VAR, "").strip()
-    return ClientKeys(path, kind, gateway_digests, log) if path else None
+    if not path:
+        return None
+    return ClientKeys(check_path(path), kind, gateway_digests, log, strict_start=False)
 
 
 def digests_of(*, tokens=(), hashes=()) -> set[str]:
@@ -183,3 +334,38 @@ def digests_of(*, tokens=(), hashes=()) -> set[str]:
 def route_in_scope(scope, session: str, pane: str) -> bool:
     """Membership for a frozenset scope that may hold (session, "*") for a whole session."""
     return isinstance(scope, frozenset) and ((session, pane) in scope or (session, ALL) in scope)
+
+
+def issue(argv: list[str], out=sys.stdout) -> int:
+    """issue <client> <scope> [<scope> ...] [--model-switch]: a new key and its file line(s)."""
+    switch = MODEL_SWITCH in argv or "--model-switch" in argv
+    args = [a for a in argv if a not in ("--model-switch", MODEL_SWITCH)]
+    if len(args) < 2 or not CLIENT_RE.fullmatch(args[0]):
+        out.write("usage: client_keys.py issue <client> <scope> [<scope> ...] [--model-switch]\n")
+        return 2
+    client, scopes = args[0], args[1:]
+    key = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    lines = "".join(f"{client} {scope} {digest}{' ' + MODEL_SWITCH if switch else ''}\n" for scope in scopes)
+    kinds = [k for k in ("herdr", "hermes") if _parses(lines, k)]
+    if not kinds:
+        out.write("error: a scope is not valid for either gateway\n")
+        return 2
+    out.write(f"key (give it to the app's operator privately; it is not stored anywhere): {key}\n")
+    out.write(f"add to the client key file ({' or '.join(kinds)} gateway):\n{lines}")
+    return 0
+
+
+def _parses(text: str, kind: str) -> bool:
+    try:
+        parse(text, kind)
+        return True
+    except ValueError:
+        return False
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "issue":
+        sys.exit(issue(sys.argv[2:]))
+    sys.stderr.write("usage: client_keys.py issue <client> <scope> [<scope> ...] [--model-switch]\n")
+    sys.exit(2)
