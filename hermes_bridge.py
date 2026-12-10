@@ -726,7 +726,9 @@ class HermesHandler(bridge.Handler):
                     images = cleanup.enter_context(staged_images(self.connector.image_cache(), native)) if native else ()
                     outbox = None
                     turn_prompt = prompt
-                    if media_root:
+                    # On a send_file server the reply folder takes pictures too: one folder, one way back, so
+                    # a picture is never inlined as a data URI nor sent twice.
+                    if media_root and not use_send_file:
                         outbox = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=media_root)))
                         turn_prompt += (
                             "\n\nOpenBot screenshot delivery: To include a screenshot with the reply, "
@@ -750,7 +752,9 @@ class HermesHandler(bridge.Handler):
         finally:
             if reply_box is not None:
                 shutil.rmtree(reply_box, ignore_errors=True)
-        self.ledger.finish(key, reply)
+        # A replay of this run (a retry after a dropped connection) gets the text only, so the ledger's copy
+        # says which files went with it.
+        self.ledger.finish(key, reply + agent_files.replay_note([item.name for item in outgoing]))
         # The files, as OpenBot's send_file calls, before the run ends (OpenBot runs the tool).
         for event in agent_files.send_file_events(outgoing, lambda: str(uuid.uuid4())):
             emit(event)
