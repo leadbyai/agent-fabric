@@ -1,0 +1,323 @@
+{
+ "source": "OpenBot 1.2.14 (openbot-next test copy), captured 2026-12-10 by a recording test Bot; long strings and base64 elided",
+ "contentLength": 7167095,
+ "body": {
+  "threadId": "5df51ec3-dc5c-8edc-8f00-e51b534f605a",
+  "runId": "14536a3d-058b-4fc6-91cc-ddb3a07a66a9",
+  "protocolVersion": "1.0",
+  "state": {},
+  "messages": [
+   {
+    "id": "standing-role:agent_71f2c186-113b-43e5-8ed7-31efd5c245ac",
+    "role": "system",
+    "content": "(elided in this fixture)"
+   },
+   {
+    "id": "granted-tools:agent_71f2c186-113b-43e5-8ed7-31efd5c245ac",
+    "role": "system",
+    "content": "(elided in this fixture)"
+   },
+   {
+    "id": "344160e6-80f2-4aa1-aaf9-137055301b73",
+    "role": "user",
+    "content": "SENDBIG 5 please"
+   },
+   {
+    "id": "d4325740-5b92-4800-9617-d2a14116d82e",
+    "role": "assistant",
+    "content": "",
+    "toolCalls": [
+     {
+      "id": "call_669994bdfdde",
+      "type": "function",
+      "function": {
+       "name": "send_file",
+       "arguments": "{\"name\": \"bench-big-5mb.pdf\", \"content\": \"(base64 elided)\", \"encoding\": \"base64\"}"
+      }
+     }
+    ]
+   },
+   {
+    "id": "fb389020-b2b6-4683-83db-44a11135d978",
+    "role": "tool",
+    "content": "{\"ok\":true,\"file\":{\"attachmentId\":\"aa927cd8-4e48-406c-b445-829bf3693378\",\"name\":\"bench-big-5mb.pdf\",\"mimeType\":\"application/pdf\",\"sizeBytes\":5242964,\"url\":\"/api/attachments/aa927cd8-4e48-406c-b445-829bf3693378\"}}",
+    "toolCallId": "call_669994bdfdde"
+   },
+   {
+    "id": "15105889-88f8-4841-868a-ea0a33f36ff9",
+    "role": "assistant",
+    "content": "SENDFILE done: {\"ok\":true,\"file\":{\"attachmentId\":\"aa927cd8-4e48-406c-b445-829bf3693378\",\"name\":\"bench-big-5mb.pdf\",\"mimeType\":\"application/pdf\",\"sizeBytes\":5242964,\"url\":\"/api/attachments/aa927cd8-4e48-406c-b445-829bf3693378\"}}"
+   },
+   {
+    "id": "ee75cdb7-33f0-4aa6-ba61-fd3fe4642268",
+    "role": "user",
+    "content": "and now just say hi"
+   }
+  ],
+  "tools": [
+   {
+    "name": "schedule_follow_up"
+   },
+   {
+    "name": "list_follow_ups"
+   },
+   {
+    "name": "cancel_follow_up"
+   },
+   {
+    "name": "recall_personal_memory"
+   },
+   {
+    "name": "remember_personal_fact"
+   },
+   {
+    "name": "save_observed_memory"
+   },
+   {
+    "name": "forget_personal_memory"
+   },
+   {
+    "name": "show_app_access"
+   },
+   {
+    "name": "offer_check_in"
+   },
+   {
+    "name": "update_plan"
+   },
+   {
+    "name": "openbot_current_time"
+   },
+   {
+    "name": "generate_image"
+   },
+   {
+    "name": "send_file"
+   },
+   {
+    "name": "openbot-settings__add_custom_mcp"
+   },
+   {
+    "name": "routines__complete_goal"
+   },
+   {
+    "name": "routines__create_goal"
+   },
+   {
+    "name": "routines__create_routine"
+   },
+   {
+    "name": "routines__create_trigger"
+   },
+   {
+    "name": "routines__delete_routine"
+   },
+   {
+    "name": "routines__delete_trigger"
+   },
+   {
+    "name": "firecrawl__firecrawl_scrape"
+   },
+   {
+    "name": "firecrawl__firecrawl_search"
+   },
+   {
+    "name": "openbot-settings__how_do_i"
+   },
+   {
+    "name": "routines__list_goals"
+   },
+   {
+    "name": "routines__list_routines"
+   },
+   {
+    "name": "routines__list_triggers"
+   },
+   {
+    "name": "routines__pause_goal"
+   },
+   {
+    "name": "routines__pause_trigger"
+   },
+   {
+    "name": "routines__resume_goal"
+   },
+   {
+    "name": "routines__resume_trigger"
+   },
+   {
+    "name": "routines__run_goal"
+   },
+   {
+    "name": "openbot-settings__update_bot_apps"
+   },
+   {
+    "name": "routines__update_goal"
+   },
+   {
+    "name": "routines__update_routine"
+   },
+   {
+    "name": "parallel__web_fetch"
+   },
+   {
+    "name": "exa__web_fetch_exa"
+   },
+   {
+    "name": "parallel__web_search"
+   },
+   {
+    "name": "exa__web_search_exa"
+   },
+   {
+    "name": "read_result_part"
+   },
+   {
+    "name": "host_list_folders"
+   },
+   {
+    "name": "search_tools"
+   },
+   {
+    "name": "call_found_tool"
+   },
+   {
+    "name": "ask_person"
+   },
+   {
+    "name": "run_subagent"
+   },
+   {
+    "name": "link_to_thread"
+   },
+   {
+    "name": "follow_up"
+   },
+   {
+    "name": "stop"
+   },
+   {
+    "name": "openbot-settings__get_my_bots"
+   },
+   {
+    "name": "openbot-settings__get_organization_settings"
+   },
+   {
+    "name": "openbot-settings__get_my_settings"
+   },
+   {
+    "name": "openbot-settings__where_do_i_change"
+   },
+   {
+    "name": "openbot-settings__manage_teams"
+   },
+   {
+    "name": "parallel__send_feedback"
+   },
+   {
+    "name": "openbot-settings__manage_people"
+   },
+   {
+    "name": "openbot-settings__update_organization_settings"
+   },
+   {
+    "name": "openbot-settings__update_my_settings"
+   },
+   {
+    "name": "firecrawl__firecrawl_parse"
+   },
+   {
+    "name": "computer_navigate"
+   },
+   {
+    "name": "computer_read"
+   },
+   {
+    "name": "computer_snapshot"
+   },
+   {
+    "name": "computer_screenshot"
+   },
+   {
+    "name": "computer_click"
+   },
+   {
+    "name": "computer_type"
+   },
+   {
+    "name": "computer_key"
+   },
+   {
+    "name": "computer_scroll"
+   },
+   {
+    "name": "computer_list_files"
+   },
+   {
+    "name": "computer_read_file"
+   },
+   {
+    "name": "computer_write_file"
+   },
+   {
+    "name": "computer_run_command"
+   },
+   {
+    "name": "computer_request_help"
+   },
+   {
+    "name": "computer_request_secret"
+   },
+   {
+    "name": "computer_send_file"
+   },
+   {
+    "name": "computer_request_sign_in"
+   },
+   {
+    "name": "report_refusal"
+   },
+   {
+    "name": "showAreaChart"
+   },
+   {
+    "name": "showBarChart"
+   },
+   {
+    "name": "showLineChart"
+   },
+   {
+    "name": "showPieChart"
+   },
+   {
+    "name": "showProgress"
+   },
+   {
+    "name": "showRecord"
+   },
+   {
+    "name": "showMetrics"
+   },
+   {
+    "name": "showChecklist"
+   },
+   {
+    "name": "showNotice"
+   },
+   {
+    "name": "showTable"
+   },
+   {
+    "name": "showQuote"
+   },
+   {
+    "name": "showActivityReport"
+   },
+   {
+    "name": "recall_earlier_results"
+   }
+  ],
+  "context": "(elided)",
+  "forwardedProps": "(elided)"
+ }
+}
