@@ -35,6 +35,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import bridge
+try:
+    import client_keys  # named keys for apps other than OpenBot (docs/client-keys.md)
+except ImportError:  # an install without it: the feature stays off
+    client_keys = None
 from request_ledger import RequestLedger
 
 VERSION = "0.8.0-hermes.5"
@@ -147,8 +151,21 @@ def parse_profile_hashes(text: str) -> dict[str, str]:
     return hashes
 
 
-def bearer_scope(header: str, config: dict) -> tuple[str, ...]:
-    """Profiles the presented bearer may use (empty tuple = unauthorized).
+def bearer_scope(header: str, config: dict, on_client=None) -> tuple[str, ...]:
+    """Profiles the presented bearer may use (empty tuple = unauthorized). The gateway's own keys
+    first; then, when configured, a named client key (client_keys.py), reported to on_client."""
+    own = own_bearer_scope(header, config)
+    keys = config.get("client_keys")
+    if own or keys is None:
+        return own
+    client, allowed = keys.hermes_access(header, tuple(config.get("profiles") or ()))
+    if client and on_client:
+        on_client(client)
+    return allowed
+
+
+def own_bearer_scope(header: str, config: dict) -> tuple[str, ...]:
+    """Profiles the gateway's own credentials allow (empty tuple = unauthorized).
     With per-profile hashes a token reaches only its own profile; a single bridge-wide token or
     hash (the older configuration) reaches every exposed profile."""
     import hmac
@@ -437,7 +454,9 @@ class HermesHandler(bridge.Handler):
     ledger: HermesLedger | None = None
 
     def scope(self) -> tuple[str, ...]:
-        return bearer_scope(self.headers.get("Authorization", ""), self.config)
+        return bearer_scope(self.headers.get("Authorization", ""), self.config,
+                            on_client=lambda client: self.log_message(
+                                "client=%s %s %s", client, self.command, urlsplit(self.path).path))
 
     def profile_id_scope(self, scope: tuple[str, ...]) -> set[str]:
         return {str(self.connector.profile_home(name)) for name in scope}
@@ -586,6 +605,16 @@ def main() -> None:
         sys.exit("OPENBOT_BRIDGE_TIMEOUT_SECONDS must be between 30 and 3600")
     if not 0 <= config["approval_wait"] <= 600:
         sys.exit("HERMES_APPROVAL_WAIT_SECONDS must be between 0 and 600")
+    config["client_keys"] = None
+    if os.environ.get("OPENBOT_BRIDGE_CLIENT_KEYS_FILE", "").strip():
+        if client_keys is None:
+            sys.exit("OPENBOT_BRIDGE_CLIENT_KEYS_FILE is set but client_keys.py is not installed")
+        try:
+            config["client_keys"] = client_keys.from_env("hermes", client_keys.digests_of(
+                tokens=[config["token"]],
+                hashes=[config["token_sha256"], *config["profile_hashes"].values()]))
+        except (OSError, ValueError) as exc:
+            sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
     os.umask(0o077)
     HermesHandler.config = config
     HermesHandler.ledger = HermesLedger(config["ledger"])
