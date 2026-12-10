@@ -312,15 +312,26 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     if (req.method !== "POST" || url.pathname !== "/ag-ui") return json(404, { error: "not_found" });
     const parts = [];
     let size = 0;
+    let head = Buffer.alloc(0);   // the first 64 KB only, kept as the body arrives
     for await (const chunk of req) {
       size += chunk.length;
+      if (head.length < 65536) head = Buffer.concat([head, chunk.subarray(0, 65536 - head.length)]);
       if (size > maxBody) {
         // Answered in the chat, never a 413: on OpenBot 1.2+ every file a Bot sent stays in the history
         // (upstream ask 16), so a chat with many files eventually passes any limit. The run's ids come
         // from the body's head (OpenBot sends threadId and runId first); nothing reaches the agent.
-        const head = Buffer.concat([...parts, chunk]).subarray(0, 65536).toString("utf8");
-        const id = (k) => (new RegExp(`"${k}"\\s*:\\s*"([^"\\\\]{1,200})"`).exec(head) ?? [])[1] ?? randomUUID();
-        const thread = id("threadId"), run = id("runId"), mid = randomUUID();
+        // The run's ids: the companion's headers first (verified from the signed run), else a top-level key in
+        // the head (before the messages array); the rest of the body is never held.
+        const text = head.toString("utf8");
+        const messagesAt = text.indexOf('"messages"');
+        const id = (k, header) => {
+          const fromHeader = String(req.headers[header] ?? "").trim();
+          if (fromHeader) return fromHeader.slice(0, 200);
+          for (const m of text.matchAll(new RegExp(`"${k}"\\s*:\\s*"([^"\\\\]{1,200})"`, "g")))
+            if (messagesAt < 0 || m.index < messagesAt) return m[1];
+          return randomUUID();
+        };
+        const thread = id("threadId", "x-openbot-thread-id"), run = id("runId", "x-openbot-run-id"), mid = randomUUID();
         console.log(`request over the body limit: bytes>${size} limit=${maxBody}; answered 'too many files'`);
         res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "close" });
         for (const ev of [{ type: "RUN_STARTED", threadId: thread, runId: run },
