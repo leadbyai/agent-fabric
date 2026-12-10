@@ -14,7 +14,7 @@ declare -A EXTRA_SHA256=(
   [activity_line.py]="f05480e88bf2b84cb90c7d974d2e74381df0e743aa066765d6e346972b701866"
   [herdr_browser.py]="c2fd95f826bbfc608d7e270a7f60e1244a3bf6c9f05aab09984b5743f5367573"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
-  [client_keys.py]="e1a809549fe0f17ed44b7000aa97509251b094774e69943acfc84ae7fe4a8ba4"
+  [client_keys.py]="4828ff5eb2fc1938d71c8da148618b5481ddf1b44a3fb7ee099291ccb3dbd9ac"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
@@ -113,10 +113,16 @@ id -u "$RUN_USER" >/dev/null 2>&1 || die "User $RUN_USER does not exist"
 if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   # Named keys for apps other than OpenBot (client_keys.py). Read in place, so edits apply without a
   # restart: root-owned, not group/other-writable, and readable by the gateway's user.
-  [[ "$CLIENT_KEYS_FILE" == /* && -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
-    || die "--client-keys-file must be an existing absolute file (not a symlink)"
+  [[ "$CLIENT_KEYS_FILE" =~ ^/[A-Za-z0-9_./-]+$ && ! "$CLIENT_KEYS_FILE/" =~ /\.\.?/ ]] \
+    || die "--client-keys-file must be an absolute path of letters, digits and _ . / -"
+  [[ -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
+    || die "--client-keys-file must be an existing file (not a symlink)"
   [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == 0 ]] || die "--client-keys-file must be owned by root"
   (( (8#$(stat -c %a "$CLIENT_KEYS_FILE") & 8#022) == 0 )) || die "--client-keys-file must not be group/other-writable"
+  # Its folder too: the gateway re-checks both at every load and refuses anything else.
+  CLIENT_KEYS_DIR="$(dirname "$CLIENT_KEYS_FILE")"
+  [[ "$(stat -c %u "$CLIENT_KEYS_DIR")" == 0 ]] || die "The folder of --client-keys-file must be owned by root"
+  (( (8#$(stat -c %a "$CLIENT_KEYS_DIR") & 8#022) == 0 )) || die "The folder of --client-keys-file must not be group/other-writable"
   runuser -u "$RUN_USER" -- test -r "$CLIENT_KEYS_FILE" || die "--client-keys-file must be readable by $RUN_USER"
 fi
 [[ -n "$UPLOAD_ROOTS" && "$UPLOAD_ROOTS" =~ ^[A-Za-z0-9_./,:-]+$ ]] || die "Invalid --roots"
