@@ -934,6 +934,37 @@ class FollowUpTests(SendFileTests):
         self.post({"openbotRun": "signed-run"})
         old_prompt = [t for texts in self.gateway.sessions.values() for t in texts][-1]
         self.assertIn("4 files of 25 MB each", old_prompt)
+        self.assertNotIn("pictures and screenshots", old_prompt, "1.0.x: pictures go another way")
+
+    def big_body_over_64k(self, with_headers=False):
+        import bridge as bridge_module
+        original = bridge_module.MAX_BODY
+        bridge_module.MAX_BODY = 100_000
+        self.addCleanup(setattr, bridge_module, "MAX_BODY", original)
+        # messages first and the ids at the end, over 64 KB, as a key order OpenBot might use.
+        raw = json.dumps({"messages": [{"id": "m1", "role": "user", "content": "x" * 300_000},
+                                       {"id": "m2", "role": "user", "content": '{"threadId": "nested-not-this"}'}],
+                          "tools": [self.SEND_FILE_TOOL], "threadId": "t-tail", "runId": "r-tail"}).encode()
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+        headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
+        if with_headers:
+            headers.update({"X-OpenBot-Thread-Id": "t-header", "X-OpenBot-Run-Id": "r-header"})
+        conn.request("POST", "/profiles/pilot/ag-ui", raw, headers)
+        response = conn.getresponse()   # a client that sends the whole body, then reads the answer
+        return response.status, response.read().decode()
+
+    def test_a_body_over_64k_with_ids_at_the_end_is_answered_and_readable(self):
+        status, data = self.big_body_over_64k()
+        self.assertEqual(status, 200)
+        events = HermesBridgeTests.events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-tail", "runId": "r-tail"})
+        self.assertIn("too many files", "".join(e.get("delta", "") for e in events))
+        self.assertEqual(self.gateway.calls, [])
+
+    def test_the_companions_run_headers_come_first(self):
+        status, data = self.big_body_over_64k(with_headers=True)
+        events = HermesBridgeTests.events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-header", "runId": "r-header"})
 
 if __name__ == "__main__":
     unittest.main()
