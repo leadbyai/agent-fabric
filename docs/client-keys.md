@@ -17,31 +17,63 @@ and no Bot or OpenBot setting changes.
 One scope per line, `#` comments, **only SHA-256 hashes** of the keys:
 
 ```
-# <client>  <scope>       <sha256 of the key>
+# <client>  <scope>       <sha256 of the key>   [model-switch]
 openwebui   lbai/*        <hash>   # Herdr: every agent in session "lbai", now and later
 openwebui   3WM/w1:p2     <hash>   # Herdr: one agent pane
 openwebui   discovery     <hash>   # Herdr: list agents only (gateway lines with a discovery credential)
 openwebui   *             <hash>   # every agent/profile this gateway serves
 openwebui   atlas         <hash>   # Hermes: one profile
+ops         3WM/w1:p2     <hash>   model-switch   # may also switch that agent's model
 ```
 
 - A key may appear on several lines of the **same** client; its scopes add up.
 - One key never belongs to two clients, and never equals one of the gateway's own keys (refused).
 - Scopes only ever narrow what the gateway already serves (`HERDR_SESSIONS`, `HERMES_PROFILES`).
 - The gateway's own keys are checked first.
+- `*` covers every agent route (`/sessions/<s>/agents/<p>/ag-ui`, `/agents`, `/attention`, each agent's
+  `/model` read) or every served Hermes profile. It never covers the legacy single-agent routes
+  (`/ag-ui`, `/agent`); those stay with the gateway's own bridge-wide key.
+- **Model switching is opt-in per key** (`model-switch` on any line of that key). Without it a client
+  key can read an agent's model but `PUT .../model` answers 403 `model_switch_not_allowed`: a switch
+  would change the agent for OpenBot's users too.
+
+## What a client key can and cannot see
+
+- It sees only the request ids **it started itself** on `/requests/<id>` and `/attention`; OpenBot's
+  request ids (and so OpenBot users' replies) read as unknown. Ownership is kept in memory, so after a
+  gateway restart a client's older ids read as unknown too.
+- Its thread ids live in their own namespace (`client-<name>/<thread>`): it can never name an OpenBot
+  thread, so it never resumes OpenBot's Hermes session or replays an OpenBot run.
+- Client keys share **2 in-flight requests per client and 4 for all clients together** (queued or
+  running). Past that they get 503 `client_capacity`; OpenBot's requests never count against this, so
+  a client can't fill the gateway's queue or run slots.
+- A key revoked while its request waits in the queue sends nothing (it is re-checked just before the
+  prompt goes in).
+- No OpenBot browser and no `send_file` hand-back for client requests: pictures come back inline.
+- **Design point:** a Herdr pane is one conversation. An app reaching a pane shares that conversation
+  with OpenBot's users of the same pane, and the agent may repeat what it saw. `lbai/*` reaches LBAI
+  Main and every agent started in that session later. Give apps their own test agents/panes.
 
 ## Issue a key
 
 ```bash
-key=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')
-printf 'openwebui lbai/* %s\n' "$(printf %s "$key" | sha256sum | cut -d" " -f1)" | sudo tee -a FILE >/dev/null
-# hand "$key" to the app's operator over a private channel; it is not stored on the gateway
+python3 client_keys.py issue openwebui 3WM/w1:p2          # add --model-switch to allow switching
+# prints the key once (hand it to the app's operator over a private channel; it is stored nowhere)
+# and the line(s) to append to the file, e.g. with: sudo tee -a FILE
 ```
+
+The helper makes the key and its line together, so a failed key generation can never leave the hash
+of an empty key in the file (that hash is refused anyway, and an empty `Bearer ` never matches).
 
 ## Where the file lives
 
-**Herdr gateway (system service):** root-owned, not group/other-writable, readable by the gateway
-user, e.g.
+The path may use only letters, digits and `_ . / -` (it goes into a systemd line). At every load the
+gateway opens the file **without following symlinks**, checks the open file (regular file, allowed
+owner, not group/other-writable, at most 1 MiB) and reads it from that same descriptor; it also checks
+the folder (allowed owner, not group/other-writable). Anything else disables client keys until fixed.
+
+**Herdr gateway (system service):** file **and folder** root-owned, not group/other-writable, readable
+by the gateway user (its agents run as that user, so it must never own them), e.g.
 
 ```bash
 sudo install -d -m 0750 -o root -g "$RUN_USER" /etc/agent-fabric/client-keys
@@ -49,16 +81,34 @@ sudo install -m 0640 -o root -g "$RUN_USER" /dev/null /etc/agent-fabric/client-k
 sudo bash install.sh ...existing flags... --client-keys-file /etc/agent-fabric/client-keys/herdr.sha256
 ```
 
-**Hermes gateway (user service):** the Hermes user's own file, mode 0600, e.g.
+**Hermes gateway (user service):** the Hermes user's own file (or root's), mode 0600, in a folder not
+writable by group/others, e.g.
 `~/.config/agent-fabric-hermes/client-keys.sha256`, passed as
 `bash install-hermes.sh ...existing flags... --client-keys-file ~/.config/agent-fabric-hermes/client-keys.sha256`.
+
+Known limit (Hermes): a file owned by the Hermes user can be edited by any Hermes agent running as
+that user, which could add a `*` key. Where possible make it root-owned and readable by that user
+(`root:<user> 0640` in a root-owned folder); the gateway accepts root as owner on Hermes too.
 
 The file is read in place (not through `LoadCredential`, which copies at start), so edits apply
 without a restart.
 
 ## Revoke
 
-Delete the line (or the whole file). The next request with that key gets 401. If the file becomes
-invalid, unreadable or group/other-writable, **all** client keys stop working until it is fixed
-(fail closed, logged); OpenBot's keys are unaffected. At start, an invalid file stops the gateway
-with a clear error instead.
+Delete the key's line. To revoke **every** client key, **empty the file** (`sudo truncate -s 0 FILE`).
+The next request with a revoked key gets 401; nothing restarts.
+
+If the file becomes missing, invalid, unreadable, a symlink, wrongly owned or group/other-writable,
+**all** client keys stop working until it is fixed (fail closed, logged); OpenBot's keys are
+unaffected. The same holds at start: the gateway starts and serves OpenBot, logs
+`CLIENT KEYS DISABLED at start (<path>): <reason>`, and picks the keys up once the file is fixed. Only a
+malformed path setting stops the gateway at start.
+
+## This line (Hermes on 7b8deb6)
+
+- This line's Herdr installer (`install.sh`) does **not** take `--client-keys-file`. For a Herdr
+  gateway on this line, set `OPENBOT_BRIDGE_CLIENT_KEYS_FILE=<path>` in the gateway's environment by
+  hand (same file and folder rules as above), install `client_keys.py` next to `bridge.py`, and
+  restart the gateway. `install-hermes.sh --client-keys-file` works as described.
+- This line's Herdr bridge has no model switching and no OpenBot browser, so the `model-switch` flag
+  and the browser note have no effect here; the flag is still accepted in the file.
