@@ -454,9 +454,12 @@ class HermesHandler(bridge.Handler):
     ledger: HermesLedger | None = None
 
     def scope(self) -> tuple[str, ...]:
-        return bearer_scope(self.headers.get("Authorization", ""), self.config,
-                            on_client=lambda client: self.log_message(
-                                "client=%s %s %s", client, self.command, urlsplit(self.path).path))
+        self.client = None
+
+        def on_client(client: str) -> None:
+            self.client = client
+            self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+        return bearer_scope(self.headers.get("Authorization", ""), self.config, on_client=on_client)
 
     def profile_id_scope(self, scope: tuple[str, ...]) -> set[str]:
         return {str(self.connector.profile_home(name)) for name in scope}
@@ -483,6 +486,8 @@ class HermesHandler(bridge.Handler):
             record = self.ledger.get(key) if re.fullmatch(r"[a-f0-9]{64}", key) else None
             if record is not None and record["session"] not in self.profile_id_scope(scope):
                 record = None  # another profile's request: indistinguishable from unknown
+            if record is not None and not (self.client is None or bridge.CLIENT_REQUESTS.visible(key, self.client)):
+                record = None  # a client key reads only the requests it started itself
             if record is None:
                 self.json_response(404, {"error": "not_found"})
             else:
@@ -492,6 +497,22 @@ class HermesHandler(bridge.Handler):
         self.json_response(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
+        try:
+            self.post()
+        finally:
+            if self.client_slot:
+                bridge.CLIENT_REQUESTS.release_slot(self.client)
+                self.client_slot = False
+
+    def client_still_allowed(self, name: str) -> bool:
+        """Re-check a client key just before its prompt is sent (it may have been revoked)."""
+        if self.client is None:
+            return True
+        client, allowed = self.config["client_keys"].hermes_access(
+            self.headers.get("Authorization", ""), tuple(self.config.get("profiles") or ()))
+        return client == self.client and name in allowed
+
+    def post(self) -> None:
         scope = self.scope()
         if not scope:
             self.json_response(401, {"error": "unauthorized"})
@@ -500,6 +521,13 @@ class HermesHandler(bridge.Handler):
         if not match or match.group(1) not in scope:
             self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
             return
+        if self.client is not None:
+            # Client keys share a few slots between them, so they can never crowd out OpenBot.
+            if not bridge.CLIENT_REQUESTS.take_slot(self.client):
+                self.json_response(503, {"error": "This client key is at its in-flight request limit",
+                                         "code": "client_capacity"})
+                return
+            self.client_slot = True
         name = match.group(1)
         try:
             body = json.loads(self.read_request_body())
@@ -522,7 +550,11 @@ class HermesHandler(bridge.Handler):
         endpoint = found.endpoint
         thread_id = str(body.get("threadId") or uuid.uuid4())
         run_id = str(body.get("runId") or uuid.uuid4())
-        key = RequestLedger.key(endpoint.profile_id, "hermes", thread_id, run_id)
+        # A client's threads get their own namespace: it can never resume OpenBot's Hermes session.
+        session_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        key = RequestLedger.key(endpoint.profile_id, "hermes", session_thread, run_id)
+        if self.client is not None:
+            bridge.CLIENT_REQUESTS.record(key, self.client)
         fingerprint = RequestLedger.fingerprint(text, [])
         previous = self.ledger.get(key)
         if previous:
@@ -535,6 +567,9 @@ class HermesHandler(bridge.Handler):
             else:
                 self.send_event({"type": "RUN_ERROR", "message":
                                  f"Request {key} is already {previous['state']}. No duplicate prompt sent."})
+            return
+        if not self.client_still_allowed(name):
+            self.json_response(401, {"error": "unauthorized"})
             return
         self.ledger.reserve(key, endpoint.profile_id, "hermes", fingerprint, run_id)
         self.start_stream(thread_id, run_id)
@@ -550,13 +585,13 @@ class HermesHandler(bridge.Handler):
 
         async def work() -> str:
             async with self.connector.connect(endpoint) as client:
-                session_id, created = await open_session(client, self.ledger, endpoint.profile_id, thread_id,
+                session_id, created = await open_session(client, self.ledger, endpoint.profile_id, session_thread,
                                                          allow_native=self.config.get("allow_native", False),
                                                          follow_profile=self.config.get("follow_profile", True))
                 emit({"type": "CUSTOM", "name": "agent-fabric.progress",
                       "value": {"state": "submitted", "session": "created" if created else "resumed"}})
                 turn = Turn(client, emit, session_id=session_id,
-                            input_id=stable_id("input", endpoint.profile_id, thread_id, run_id),
+                            input_id=stable_id("input", endpoint.profile_id, session_thread, run_id),
                             text=text, timeout=self.config["timeout"],
                             approval_wait=self.config["approval_wait"])
                 return await turn.run()

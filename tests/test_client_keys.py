@@ -66,8 +66,9 @@ class FileTests(unittest.TestCase):
         st = self.path.stat()
         os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000 + int(time.time_ns() % 1000)))
 
-    def keys(self, kind="herdr", gateway=None):
-        return client_keys.ClientKeys(self.path, kind, gateway, log=self.logs.append)
+    def keys(self, kind="herdr", gateway=None, **kw):
+        kw.setdefault("owners", {os.geteuid()})  # the test files are ours, not root's
+        return client_keys.ClientKeys(self.path, kind, gateway, log=self.logs.append, **kw)
 
     def test_herdr_access(self):
         self.write(f"openwebui lbai/* {h(WEB)}\nopenwebui 3WM/w1:p2 {h(WEB)}\nmonitor discovery {h(OTHER)}\n")
@@ -128,7 +129,119 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.keys(gateway=client_keys.digests_of(hashes=[h(WEB).upper()]))
         with self.assertRaises(FileNotFoundError):
-            client_keys.ClientKeys(Path(self.tmp.name) / "missing", "herdr")
+            client_keys.ClientKeys(Path(self.tmp.name) / "missing", "herdr", owners={os.geteuid()})
+
+    # -- follow-ups after review (M3, M4, L1, L2, L3)
+
+    def test_symlink_is_refused_even_after_start(self):
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        k = self.keys()
+        evil = Path(self.tmp.name) / "evil"
+        evil.write_text(f"openwebui * {h(OTHER)}\n")
+        os.chmod(evil, 0o600)
+        self.path.unlink()
+        self.path.symlink_to(evil)
+        self.assertEqual(k.herdr_access("Bearer " + OTHER, "ALL", None), (None, None))
+        self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None), (None, None))
+        self.assertTrue(any("disabled" in m for m in self.logs))
+
+    def test_owner_and_folder_checks(self):
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        with self.assertRaises(PermissionError):
+            self.keys(owners={os.geteuid() + 1})           # file and folder must have an allowed owner
+        self.assertEqual(client_keys.default_owners("herdr"), frozenset({0}))
+        self.assertEqual(client_keys.default_owners("hermes"), frozenset({0, os.geteuid()}))
+        k = self.keys()
+        os.chmod(self.tmp.name, 0o770)                      # folder becomes group-writable
+        self.addCleanup(os.chmod, self.tmp.name, 0o700)
+        self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None), (None, None))
+        os.chmod(self.tmp.name, 0o700)
+        self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
+
+    def test_not_a_regular_file_or_too_big(self):
+        self.write("x" * (client_keys.MAX_FILE_BYTES + 1))
+        with self.assertRaises(ValueError):
+            self.keys()
+        self.path.unlink()
+        os.mkfifo(self.path, 0o600)
+        with self.assertRaises(PermissionError):
+            self.keys()
+
+    def test_same_size_edit_keeping_mtime_is_noticed(self):
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        k = self.keys()
+        st = self.path.stat()
+        self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
+        with open(self.path, "r+") as f:                    # same size, then the old mtime put back
+            f.write(f"openwebui lbai/* {h(OTHER)}\n")
+        os.utime(self.path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        self.assertEqual(self.path.stat().st_size, st.st_size)
+        self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None), (None, None))
+        self.assertEqual(k.herdr_access("Bearer " + OTHER, "ALL", None)[0], "openwebui")
+
+    def test_empty_key_is_never_accepted(self):
+        empty = hashlib.sha256(b"").hexdigest()
+        with self.assertRaises(ValueError):
+            client_keys.parse(f"openwebui lbai/* {empty}\n", "herdr")
+        self.assertIsNone(client_keys.bearer_digest("Bearer "))
+        self.assertIsNone(client_keys.bearer_digest("Bearer    "))
+
+    def test_missing_or_bad_file_at_start_disables_client_keys_only(self):
+        old = os.environ.get(client_keys.ENV_VAR)
+        self.addCleanup(lambda: os.environ.__setitem__(client_keys.ENV_VAR, old) if old is not None
+                        else os.environ.pop(client_keys.ENV_VAR, None))
+        os.environ[client_keys.ENV_VAR] = str(self.path)    # not created yet
+        k = client_keys.from_env("hermes", log=self.logs.append)
+        self.assertIsNotNone(k)
+        self.assertTrue(any("CLIENT KEYS DISABLED" in m for m in self.logs))
+        self.assertEqual(k.hermes_access("Bearer " + WEB, ("atlas",)), (None, ()))
+        self.write(f"openwebui atlas {h(WEB)}\n")          # fixed later: back without a restart
+        self.assertEqual(k.hermes_access("Bearer " + WEB, ("atlas",)), ("openwebui", ("atlas",)))
+        for bad in ("relative/path", "/etc/a b", "/etc/x;y", "/etc/../tmp/x"):
+            os.environ[client_keys.ENV_VAR] = bad
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                client_keys.from_env("herdr")
+
+    def test_model_switch_is_opt_in_per_key(self):
+        self.write(f"openwebui lbai/* {h(WEB)}\nops 3WM/w1:p2 {h(OTHER)} model-switch\n")
+        k = self.keys()
+        self.assertEqual(k.herdr_grant("Bearer " + WEB, "ALL", None), ("openwebui", frozenset({("lbai", "*")}), False))
+        self.assertEqual(k.herdr_grant("Bearer " + OTHER, "ALL", None), ("ops", frozenset({("3WM", "w1:p2")}), True))
+        for bad in (f"ops lbai/* {h(WEB)} model", f"ops model-switch {h(WEB)}"):
+            with self.subTest(text=bad), self.assertRaises(ValueError):
+                client_keys.parse(bad, "hermes" if "lbai" not in bad else "herdr")
+
+    def test_issue_helper(self):
+        import io
+        out = io.StringIO()
+        self.assertEqual(client_keys.issue(["openwebui", "lbai/*", "3WM/w1:p2"], out), 0)
+        lines = out.getvalue().splitlines()
+        key = lines[0].rsplit(" ", 1)[1]
+        body = "\n".join(lines[2:]) + "\n"
+        parsed = client_keys.parse(body, "herdr")
+        self.assertEqual(parsed[h(key)], ("openwebui", frozenset({"lbai/*", "3WM/w1:p2"})))
+        self.assertEqual(client_keys.issue(["openwebui", "not a scope!"], io.StringIO()), 2)
+
+
+class ClientRequestsTests(unittest.TestCase):
+    def test_caps_and_ownership(self):
+        r = client_keys.ClientRequests(per_client=2, all_clients=3, remember=2)
+        self.assertTrue(r.take_slot("a"))
+        self.assertTrue(r.take_slot("a"))
+        self.assertFalse(r.take_slot("a"))                 # per client
+        self.assertTrue(r.take_slot("b"))
+        self.assertFalse(r.take_slot("c"))                 # all clients together
+        r.release_slot("a")
+        self.assertTrue(r.take_slot("c"))
+        r.record("k1", "a")
+        self.assertTrue(r.visible("k1", "a"))
+        self.assertFalse(r.visible("k1", "b"))
+        self.assertTrue(r.visible("k1", None))             # the gateway's own keys: unchanged
+        self.assertFalse(r.visible("openbot-key", "a"))    # never started by a client
+        r.record("k2", "a")
+        r.record("k3", "a")
+        self.assertIsNone(r.owner("k1"))                   # bounded memory
+        self.assertEqual(client_keys.client_thread_id("openwebui", "t1"), "client-openwebui/t1")
 
     def test_from_env_is_off_unless_set(self):
         old = os.environ.pop(client_keys.ENV_VAR, None)

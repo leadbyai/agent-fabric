@@ -120,10 +120,15 @@ install -d -m 0700 "$APP_DIR" "$CONF_DIR" "$STATE_DIR" "$UNIT_DIR"
 [[ -f "$SOURCE_DIR/client_keys.py" ]] || die "--source-dir must contain client_keys.py"
 if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   # Read in place (edits apply without a restart): this user's own file, private to it.
-  [[ "$CLIENT_KEYS_FILE" == /* && -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
-    || die "--client-keys-file must be an existing absolute file (not a symlink)"
-  [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == "$(id -u)" ]] || die "--client-keys-file must be owned by $(id -un)"
+  [[ "$CLIENT_KEYS_FILE" =~ ^/[A-Za-z0-9_./-]+$ && ! "$CLIENT_KEYS_FILE/" =~ /\.\.?/ ]] \
+    || die "--client-keys-file must be an absolute path of letters, digits and _ . / -"
+  [[ -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
+    || die "--client-keys-file must be an existing file (not a symlink)"
+  [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" =~ ^(0|$(id -u))$ ]] || die "--client-keys-file must be owned by $(id -un) or root"
   (( (8#$(stat -c %a "$CLIENT_KEYS_FILE") & 8#077) == 0 )) || die "--client-keys-file must be mode 0600"
+  CLIENT_KEYS_DIR="$(dirname "$CLIENT_KEYS_FILE")"
+  [[ "$(stat -c %u "$CLIENT_KEYS_DIR")" =~ ^(0|$(id -u))$ ]] || die "The folder of --client-keys-file must be owned by $(id -un) or root"
+  (( (8#$(stat -c %a "$CLIENT_KEYS_DIR") & 8#022) == 0 )) || die "The folder of --client-keys-file must not be group/other-writable"
 fi
 for file in hermes_bridge.py bridge.py request_ledger.py client_keys.py; do
   install -m 0600 "$SOURCE_DIR/$file" "$APP_DIR/$file"

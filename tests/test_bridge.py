@@ -451,7 +451,8 @@ sys.exit(1)
         path.write_text(text)
         os.chmod(path, 0o600)
         self.client_keys_path = path
-        self.bridge.CLIENT_KEYS = self.bridge.client_keys.ClientKeys(path, "herdr", log=lambda m: None)
+        self.bridge.CLIENT_KEYS = self.bridge.client_keys.ClientKeys(path, "herdr", log=lambda m: None,
+                                                                     owners={os.geteuid()})
 
     def test_client_key_whole_session_reaches_new_panes_only_there(self):
         import hashlib
@@ -494,6 +495,96 @@ sys.exit(1)
         self.assertEqual([(s["name"], [a["pane_id"] for a in s["agents"]])
                           for s in json.loads(body)["sessions"]], [("Other", ["w1:p2"])])
         self.assertEqual(self.request("GET", "/agent", token=web)[0], 404)   # bridge-wide-only route
+
+    def test_client_key_never_sees_openbot_requests(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "clients.sqlite3"))
+        openbot_key = self.bridge.RequestLedger.key("Main", "w3:p1", "t1", "r1")
+        self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("OpenBot user"))
+        self.assertEqual(self.request("GET", f"/requests/{openbot_key}")[0], 200)          # OpenBot: as before
+        self.assertEqual(self.request("GET", f"/requests/{openbot_key}", token=web)[0], 404)
+        # A client posting OpenBot's own thread and run ids gets its own ledger row, not OpenBot's reply.
+        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("OpenBot user"),
+                                    token=web)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.prompts), 2)
+        client_key = self.bridge.RequestLedger.key("Main", "w3:p1", "client-openwebui/t1", "r1")
+        self.assertEqual(self.request("GET", f"/requests/{client_key}", token=web)[0], 200)
+        # /attention lists no OpenBot request ids to a client key.
+        with self.bridge.LEDGER._open() as db:
+            db.execute("UPDATE requests SET state='uncertain'")
+        ids = lambda token: [r["id"] for r in json.loads(self.request("GET", "/attention", token=token)[1])
+                             ["unresolved_requests"]]
+        self.assertEqual(sorted(ids(None)), sorted([openbot_key, client_key]))
+        self.assertEqual(ids(web), [client_key])
+
+    def test_client_keys_cannot_fill_the_queue(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        limits = self.bridge.CLIENT_REQUESTS
+        for _ in range(limits.per_client):
+            self.assertTrue(limits.take_slot("openwebui"))
+        try:
+            status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("x"), token=web)
+            self.assertEqual((status, json.loads(body)["code"]), (503, "client_capacity"))
+            self.assertEqual(self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("y"))[0], 200)
+        finally:
+            for _ in range(limits.per_client):
+                limits.release_slot("openwebui")
+        self.assertEqual(self.request("POST", "/sessions/Main/agents/wA:p1/ag-ui", self.message("z"), token=web)[0], 200)
+        self.assertTrue(limits.take_slot("openwebui"))      # the finished request gave its slot back
+        limits.release_slot("openwebui")
+
+    def test_client_model_switch_is_opt_in(self):
+        import hashlib
+        web, ops = "C" * 43, "D" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n"
+                             f"ops Main/* {hashlib.sha256(ops.encode()).hexdigest()} model-switch\n")
+        self.bridge.MODEL_SWITCH = True
+        status, body = self.request("PUT", "/sessions/Main/agents/w3:p1/model", {"model": "x"}, token=web)
+        self.assertEqual((status, json.loads(body)["error"]), (403, "model_switch_not_allowed"))
+        status, body = self.request("PUT", "/sessions/Main/agents/w3:p1/model", {"model": "x"}, token=ops)
+        self.assertNotEqual(json.loads(body).get("error"), "model_switch_not_allowed")
+        status, body = self.request("PUT", "/sessions/Main/agents/w3:p1/model", {"model": "x"})
+        self.assertNotEqual(json.loads(body).get("error"), "model_switch_not_allowed")
+
+    def test_client_key_revoked_while_queued_sends_nothing(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        keys = self.bridge.CLIENT_KEYS
+        real = keys.herdr_grant
+        calls = []
+
+        def grant(header, all_routes, discovery):
+            calls.append(1)
+            return real(header, all_routes, discovery) if len(calls) == 1 else (None, None, False)
+        keys.herdr_grant = grant
+        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("x"), token=web)
+        self.assertIn("revoked while the request waited", body)
+        self.assertEqual(self.prompts, [])
+
+    def test_client_key_gets_no_browser_or_file_hand_back(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        opened = []
+        message = self.message("x")
+        message["forwardedProps"] = {"openbotRun": {"id": "r", "token": "t"}}
+        delivered = []
+        with patch.object(self.bridge.herdr_browser, "open_turn", lambda *a, **k: opened.append(a) or None), \
+                patch.object(self.bridge.agent_files, "deliver_files",
+                             lambda response, *a, **k: delivered.append(k.get("credential")) or response):
+            self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", message, token=web)
+        self.assertEqual(opened, [])
+        self.assertEqual(delivered, [])                     # the client's key is never sent to OpenBot
+        self.assertEqual(len(self.prompts), 1)
+        handler = self.bridge.Handler.__new__(self.bridge.Handler)
+        handler.client = "openwebui"
+        self.assertFalse(handler.offers_send_file({"tools": [{"name": "send_file"}]}))
 
     def test_bind_host_policy(self):
         self.bridge.check_bind_host("127.0.0.1")
