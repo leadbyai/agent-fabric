@@ -1424,14 +1424,31 @@ class Handler(BaseHTTPRequestHandler):
                                    "value": {"state": state}})
 
     def send_reply(self, msg_id: str, thread_id: str, run_id: str,
-                   response: str) -> None:
+                   response: str, files: list | None = None) -> None:
         self.send_event({"type": "TEXT_MESSAGE_START", "messageId": msg_id,
                          "role": "assistant"})
         self.send_event({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id,
                          "delta": response})
         self.send_event({"type": "TEXT_MESSAGE_END", "messageId": msg_id})
+        # OpenBot 1.2+: the reply's files as its send_file calls, before the run ends.
+        for event in agent_files.send_file_events(files or [], lambda: str(uuid.uuid4())):
+            self.send_event(event)
         self.send_event({"type": "RUN_FINISHED", "threadId": thread_id,
                          "runId": run_id})
+
+    def answer_send_file_continuation(self, body: dict, results: list[dict]) -> None:
+        """OpenBot's run after our send_file calls carries only their results. Answered here: no ledger
+        row, no prompt, nothing typed into the pane. Text only when a file was refused."""
+        thread_id = str(body.get("threadId") or uuid.uuid4())
+        run_id = str(body.get("runId") or uuid.uuid4())
+        self.log_message("send_file continuation answered here: files=%d refused=%d", len(results),
+                         sum(1 for result in results if result.get("ok") is not True))
+        self.start_stream(thread_id, run_id)
+        text = agent_files.continuation_text(results)
+        if text:
+            self.send_reply(str(uuid.uuid4()), thread_id, run_id, text)
+        else:
+            self.send_event({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 
     @staticmethod
     def read_activity(session: str, pane_id: str) -> tuple[str, int] | None:
@@ -1731,6 +1748,11 @@ class Handler(BaseHTTPRequestHandler):
             # Key names, field types and lengths only; no user content or tokens.
             self.log_message("AGUI request shape: %s",
                              json.dumps(redacted_request_shape(body), separators=(",", ":")))
+            # OpenBot's bookkeeping after our send_file calls: answered here, never typed into the pane.
+            continuation = agent_files.send_file_continuation(body)
+            if continuation is not None:
+                self.answer_send_file_continuation(body, continuation)
+                return
             user_text, attachments = parse_user_message(body)
             if "\x00" in user_text:
                 self.json_response(400, {
@@ -2028,7 +2050,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
-            if outbox is not None:
+            outgoing: list = []
+            if outbox is not None and agent_files.offers_send_file(body):
+                # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
+                response, outgoing = agent_files.collect_for_send_file(
+                    response, outbox,
+                    log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
+            elif outbox is not None:
                 response = persist_reply_images(response, outbox)
                 forwarded = body.get("forwardedProps")
                 response = agent_files.deliver_files(
@@ -2047,7 +2075,7 @@ class Handler(BaseHTTPRequestHandler):
             if LEDGER:
                 LEDGER.finish(request_key, response, source)
                 ledger_reserved = False
-            self.send_reply(msg_id, thread_id, run_id, response)
+            self.send_reply(msg_id, thread_id, run_id, response, outgoing)
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             # A protocol run failure is not proof the Herdr prompt was not sent.
             if ledger_reserved and LEDGER:
