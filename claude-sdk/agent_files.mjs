@@ -53,10 +53,13 @@ export function looksLikeCredential(name) {
     || [".token", ".ppk"].some((s) => base.endsWith(s)) || /^client_secret.*\.json$/.test(base);
 }
 
-export function replyFilesPrompt(outbox) {
-  return "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, anything they should download): "
-    + `save a copy directly in ${outbox}/ before you finish. Every file there is attached to your reply as a `
-    + "download, up to 4 files of 25 MB each. The person may be on a phone and cannot reach this server, so "
+export function replyFilesPrompt(outbox, { sendFile = false } = {}) {
+  // The limits depend on the server: OpenBot 1.2+ (send_file) takes 4 pictures and 4 other files, 8 MB each
+  // and 24 MB per reply; 1.0.x takes 4 files of 25 MB each.
+  const limits = sendFile ? "up to 4 pictures and 4 other files, 8 MB each and 24 MB in all" : "up to 4 files of 25 MB each";
+  return "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, pictures and screenshots too, anything they "
+    + `should see or download): save a copy directly in ${outbox}/ before you finish. Every file there is attached `
+    + `to your reply, ${limits}. The person may be on a phone and cannot reach this server, so `
     + "never answer with a server path instead.";
 }
 

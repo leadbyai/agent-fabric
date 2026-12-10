@@ -199,6 +199,7 @@ export function sdkOptions(config, cwd, env = process.env) {
 }
 
 export function createBridge({ query, config, ledger, fetchImpl = globalThis.fetch }) {
+  const maxBody = config.maxBodyBytes ?? MAX_BODY;
   const denied = new Set(config.denySessions ?? []);
   const active = new Set();                      // threads with a run in flight (single flight per conversation)
   const maxConcurrent = config.maxConcurrent ?? 1;
@@ -222,7 +223,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
         chmodSync(box, 0o700); chmodSync(root, 0o700);
         if (!folderSafe(box)) throw new Error("unsafe folder");
         outbox = box;
-        text += replyFilesPrompt(outbox);
+        text += replyFilesPrompt(outbox, { sendFile: Boolean(files.sendFile) });
       } catch (e) {
         console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
       }
@@ -311,7 +312,28 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     if (req.method !== "POST" || url.pathname !== "/ag-ui") return json(404, { error: "not_found" });
     const parts = [];
     let size = 0;
-    for await (const chunk of req) { size += chunk.length; if (size > MAX_BODY) return json(413, { error: "request_too_large" }); parts.push(chunk); }
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > maxBody) {
+        // Answered in the chat, never a 413: on OpenBot 1.2+ every file a Bot sent stays in the history
+        // (upstream ask 16), so a chat with many files eventually passes any limit. The run's ids come
+        // from the body's head (OpenBot sends threadId and runId first); nothing reaches the agent.
+        const head = Buffer.concat([...parts, chunk]).subarray(0, 65536).toString("utf8");
+        const id = (k) => (new RegExp(`"${k}"\\s*:\\s*"([^"\\\\]{1,200})"`).exec(head) ?? [])[1] ?? randomUUID();
+        const thread = id("threadId"), run = id("runId"), mid = randomUUID();
+        console.log(`request over the body limit: bytes>${size} limit=${maxBody}; answered 'too many files'`);
+        res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "close" });
+        for (const ev of [{ type: "RUN_STARTED", threadId: thread, runId: run },
+          { type: "TEXT_MESSAGE_START", messageId: mid, role: "assistant" },
+          { type: "TEXT_MESSAGE_CONTENT", messageId: mid, delta: "This chat has too many files in it for me to continue here. Please start a new chat with me, and I'll pick up from there." },
+          { type: "TEXT_MESSAGE_END", messageId: mid }, { type: "RUN_FINISHED", threadId: thread, runId: run }]) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+        res.end();
+        req.destroy();
+        return;
+      }
+      parts.push(chunk);
+    }
+    console.log(`request body bytes=${size}`);
     const raw = Buffer.concat(parts).toString("utf8");
     let body, text;
     try { body = JSON.parse(raw); } catch (e) { return json(400, { error: String(e.message) }); }
