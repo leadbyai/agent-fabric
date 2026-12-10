@@ -114,7 +114,9 @@ GLOBAL_SLOTS = threading.BoundedSemaphore(8)
 WAITING_SLOTS = threading.BoundedSemaphore(64)
 # OpenBot may inline up to 32 MiB of recent attachments; base64 plus history
 # makes a full AG-UI request larger than those original bytes.
-MAX_BODY = 64 * 1024 * 1024
+# OpenBot 1.2+ replays each send_file call's arguments (the file's base64) in every later turn of a
+# conversation, so a turn's body grows with the files sent before it (24 MB per reply at most).
+MAX_BODY = 192 * 1024 * 1024
 # The Herdr CLI prompt is an OS argument. Longer text is saved as a private
 # file for the agent to read, rather than being rejected or truncated.
 MAX_PROMPT_BYTES = 64 * 1024
@@ -1712,6 +1714,28 @@ class Handler(BaseHTTPRequestHandler):
         if scope == DISCOVERY or (match and not in_scope(scope, *match.groups())) or (legacy and scope != ALL_ROUTES):
             self.json_response(404, {"error": "agent_not_found"})
             return
+        # OpenBot's bookkeeping after our send_file calls is answered right here, before the pane is even
+        # looked up: the files are already stored, so a closed pane or a Herdr blip must not fail it.
+        # The body is read once; the run below reads the same bytes (or the same read error).
+        try:
+            raw_body: bytes | Exception = self.read_request_body()
+        except Exception as error:  # noqa: BLE001 - re-raised where the run reads its body
+            raw_body = error
+
+        def cached_body() -> bytes:
+            if isinstance(raw_body, Exception):
+                raise raw_body
+            return raw_body
+        self.read_request_body = cached_body
+        if not isinstance(raw_body, Exception):
+            try:
+                early = json.loads(raw_body)
+            except ValueError:
+                early = None
+            continuation = agent_files.send_file_continuation(early) if isinstance(early, dict) else None
+            if continuation is not None:
+                self.answer_send_file_continuation(early, continuation)
+                return
         if match:
             session, requested_pane = match.groups()
             try:
@@ -1748,11 +1772,6 @@ class Handler(BaseHTTPRequestHandler):
             # Key names, field types and lengths only; no user content or tokens.
             self.log_message("AGUI request shape: %s",
                              json.dumps(redacted_request_shape(body), separators=(",", ":")))
-            # OpenBot's bookkeeping after our send_file calls: answered here, never typed into the pane.
-            continuation = agent_files.send_file_continuation(body)
-            if continuation is not None:
-                self.answer_send_file_continuation(body, continuation)
-                return
             user_text, attachments = parse_user_message(body)
             if "\x00" in user_text:
                 self.json_response(400, {
@@ -2053,9 +2072,15 @@ class Handler(BaseHTTPRequestHandler):
             outgoing: list = []
             if outbox is not None and agent_files.offers_send_file(body):
                 # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
-                response, outgoing = agent_files.collect_for_send_file(
-                    response, outbox,
-                    log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
+                # A folder the agent removed or replaced is said in the reply, never raised: the reply
+                # itself must still reach the person and the ledger.
+                try:
+                    response, outgoing = agent_files.collect_for_send_file(
+                        response, outbox,
+                        log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.log_message("Reply files failed: %s", type(exc).__name__)
+                    response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
             elif outbox is not None:
                 response = persist_reply_images(response, outbox)
                 forwarded = body.get("forwardedProps")
@@ -2073,7 +2098,8 @@ class Handler(BaseHTTPRequestHandler):
             if source != "marker":
                 self.log_message("reply_source=%s request=%s pilot=%s", source, request_key[:12], marker_id)
             if LEDGER:
-                LEDGER.finish(request_key, response, source)
+                # A replay gets the text only, so the ledger's copy says which files went with it.
+                LEDGER.finish(request_key, response + agent_files.replay_note([item.name for item in outgoing]), source)
                 ledger_reserved = False
             self.send_reply(msg_id, thread_id, run_id, response, outgoing)
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
@@ -2099,6 +2125,17 @@ class Handler(BaseHTTPRequestHandler):
             if ledger_reserved and LEDGER:
                 LEDGER.uncertain(request_key)
             pass
+        except OSError as exc:
+            # Any other I/O error (a reply folder the agent removed, say) ends the stream with RUN_ERROR and
+            # leaves the ledger row uncertain, never a traceback that leaves it "submitted" for good.
+            if ledger_reserved and LEDGER:
+                LEDGER.uncertain(request_key)
+            self.log_message("run failed request=%s reason=%s", request_key[:12] if request_key else "-",
+                             type(exc).__name__)
+            try:
+                self.send_event({"type": "RUN_ERROR", "message": f"The reply could not be finished ({type(exc).__name__})."})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             herdr_browser.close_turn(browser_turn)
             if queue_ticket is not None and pane_queue is not None:
