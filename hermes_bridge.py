@@ -570,6 +570,16 @@ async def open_session(client, ledger: HermesLedger, profile_id: str, thread_id:
     return session_id, True
 
 
+def hermes_client_route_allowed(method: str, path: str) -> bool:
+    """The allowlist for client keys: profile listing, own request status, and per-profile ag-ui."""
+    path = path.rstrip("/") or "/"
+    if method == "GET":
+        return path == "/agents" or bool(bridge.REQUEST_ROUTE.fullmatch(path))
+    if method == "POST":
+        return bool(ROUTE_RE.fullmatch(path))
+    return False
+
+
 class HermesHandler(bridge.Handler):
     server_version = f"AgentFabricHermes/{VERSION}"
     config: dict = {}
@@ -582,7 +592,13 @@ class HermesHandler(bridge.Handler):
         def on_client(client: str) -> None:
             self.client = client
             self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
-        return bearer_scope(self.headers.get("Authorization", ""), self.config, on_client=on_client)
+        scope = bearer_scope(self.headers.get("Authorization", ""), self.config, on_client=on_client)
+        if self.client is not None and not hermes_client_route_allowed(self.command, urlsplit(self.path).path):
+            # Deny by default: a client key reaches only the listed routes.
+            self.log_message("client=%s refused %s %s", self.client, self.command, urlsplit(self.path).path)
+            self.client = None
+            return ()
+        return scope
 
     def client_still_allowed(self, name: str) -> bool:
         """Re-check a client key just before its prompt is sent (it may have been revoked)."""

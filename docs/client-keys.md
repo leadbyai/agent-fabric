@@ -44,6 +44,18 @@ ops         3WM/w1:p2     <hash>   model-switch   # may also switch that agent's
   key can read an agent's model but `PUT .../model` answers 403 `model_switch_not_allowed`: a switch
   would change the agent for OpenBot's users too.
 
+## Routes a client key may use (allowlist)
+
+Client keys are deny-by-default: every route not listed answers 401 and is logged as
+`client=<name> refused <method> <path>`. New routes added to the gateway later stay closed to them.
+
+- Herdr (this line): `GET /agents`, `GET /attention`, `GET /requests/<id>`,
+  `POST /sessions/<s>/agents/<pane>/ag-ui`. (This line has no model routes.)
+- Hermes: `GET /agents`, `GET /requests/<id>`, `POST /profiles/<profile>/ag-ui`.
+
+`GET /health` and signed artifact links need no key at all and are unchanged. Scopes still apply
+inside these routes.
+
 ## What a client key can and cannot see
 
 - It sees only the request ids **it started itself** on `/requests/<id>` and `/attention`; OpenBot's
