@@ -1,0 +1,296 @@
+{
+ "source": "OpenBot 1.2.14 (openbot-next test copy), captured 2026-12-10 by a recording test Bot; long strings and base64 elided",
+ "contentLength": 277896,
+ "body": {
+  "threadId": "5df51ec3-dc5c-8601-8895-e040796f0e6b",
+  "runId": "7eb57df8-0567-4bdd-8fe1-50a8c785b177",
+  "protocolVersion": "1.0",
+  "state": {},
+  "messages": [
+   {
+    "id": "standing-role:agent_71f2c186-113b-43e5-8ed7-31efd5c245ac",
+    "role": "system",
+    "content": "(elided in this fixture)"
+   },
+   {
+    "id": "granted-tools:agent_71f2c186-113b-43e5-8ed7-31efd5c245ac",
+    "role": "system",
+    "content": "(elided in this fixture)"
+   },
+   {
+    "id": "6d6b1aaf-6083-4399-8aef-fa3756eeb1de",
+    "role": "user",
+    "content": "SENDFILE2 please"
+   },
+   {
+    "id": "f330214f-9f9d-45b2-9b42-bd6bf23d8a5a",
+    "role": "assistant",
+    "toolCalls": [
+     {
+      "id": "call_87410605cf0d",
+      "type": "function",
+      "function": {
+       "name": "send_file",
+       "arguments": "{\"name\": \"bench-picture.png\", \"content\": \"(base64 elided)\", \"encoding\": \"base64\"}"
+      }
+     },
+     {
+      "id": "call_a5e5d296fb3e",
+      "type": "function",
+      "function": {
+       "name": "send_file",
+       "arguments": "{\"name\": \"bench-report.pdf\", \"content\": \"(base64 elided)\", \"encoding\": \"base64\"}"
+      }
+     }
+    ]
+   },
+   {
+    "id": "dc396bde-c26d-4e6c-af77-82bd69c0bc00",
+    "role": "tool",
+    "content": "{\"ok\":true,\"file\":{\"attachmentId\":\"b2e7d844-54f3-4fba-b8f4-fabe3b162f66\",\"name\":\"bench-picture.png\",\"mimeType\":\"image/png\",\"sizeBytes\":95335,\"url\":\"/api/attachments/b2e7d844-54f3-4fba-b8f4-fabe3b162f66\"}}",
+    "toolCallId": "call_87410605cf0d"
+   },
+   {
+    "id": "2aeb806c-fdc6-4d85-8095-55acbc7dd20e",
+    "role": "tool",
+    "content": "{\"ok\":true,\"file\":{\"attachmentId\":\"1257681f-2321-4b5a-a8d6-8e0064fe2989\",\"name\":\"bench-report.pdf\",\"mimeType\":\"application/pdf\",\"sizeBytes\":605,\"url\":\"/api/attachments/1257681f-2321-4b5a-a8d6-8e0064fe2989\"}}",
+    "toolCallId": "call_a5e5d296fb3e"
+   }
+  ],
+  "tools": [
+   {
+    "name": "schedule_follow_up"
+   },
+   {
+    "name": "list_follow_ups"
+   },
+   {
+    "name": "cancel_follow_up"
+   },
+   {
+    "name": "recall_personal_memory"
+   },
+   {
+    "name": "remember_personal_fact"
+   },
+   {
+    "name": "save_observed_memory"
+   },
+   {
+    "name": "forget_personal_memory"
+   },
+   {
+    "name": "show_app_access"
+   },
+   {
+    "name": "offer_check_in"
+   },
+   {
+    "name": "update_plan"
+   },
+   {
+    "name": "openbot_current_time"
+   },
+   {
+    "name": "generate_image"
+   },
+   {
+    "name": "send_file"
+   },
+   {
+    "name": "openbot-settings__add_custom_mcp"
+   },
+   {
+    "name": "routines__complete_goal"
+   },
+   {
+    "name": "routines__create_goal"
+   },
+   {
+    "name": "routines__create_routine"
+   },
+   {
+    "name": "routines__create_trigger"
+   },
+   {
+    "name": "routines__delete_routine"
+   },
+   {
+    "name": "routines__delete_trigger"
+   },
+   {
+    "name": "firecrawl__firecrawl_scrape"
+   },
+   {
+    "name": "firecrawl__firecrawl_search"
+   },
+   {
+    "name": "openbot-settings__how_do_i"
+   },
+   {
+    "name": "routines__list_goals"
+   },
+   {
+    "name": "routines__list_routines"
+   },
+   {
+    "name": "routines__list_triggers"
+   },
+   {
+    "name": "routines__pause_goal"
+   },
+   {
+    "name": "routines__pause_trigger"
+   },
+   {
+    "name": "routines__resume_goal"
+   },
+   {
+    "name": "routines__resume_trigger"
+   },
+   {
+    "name": "routines__run_goal"
+   },
+   {
+    "name": "openbot-settings__update_bot_apps"
+   },
+   {
+    "name": "routines__update_goal"
+   },
+   {
+    "name": "routines__update_routine"
+   },
+   {
+    "name": "parallel__web_fetch"
+   },
+   {
+    "name": "exa__web_fetch_exa"
+   },
+   {
+    "name": "parallel__web_search"
+   },
+   {
+    "name": "exa__web_search_exa"
+   },
+   {
+    "name": "read_result_part"
+   },
+   {
+    "name": "host_list_folders"
+   },
+   {
+    "name": "search_tools"
+   },
+   {
+    "name": "call_found_tool"
+   },
+   {
+    "name": "ask_person"
+   },
+   {
+    "name": "run_subagent"
+   },
+   {
+    "name": "link_to_thread"
+   },
+   {
+    "name": "follow_up"
+   },
+   {
+    "name": "stop"
+   },
+   {
+    "name": "computer_navigate"
+   },
+   {
+    "name": "computer_read"
+   },
+   {
+    "name": "computer_snapshot"
+   },
+   {
+    "name": "computer_screenshot"
+   },
+   {
+    "name": "computer_click"
+   },
+   {
+    "name": "computer_type"
+   },
+   {
+    "name": "computer_key"
+   },
+   {
+    "name": "computer_scroll"
+   },
+   {
+    "name": "computer_list_files"
+   },
+   {
+    "name": "computer_read_file"
+   },
+   {
+    "name": "computer_write_file"
+   },
+   {
+    "name": "computer_run_command"
+   },
+   {
+    "name": "computer_request_help"
+   },
+   {
+    "name": "computer_request_secret"
+   },
+   {
+    "name": "computer_send_file"
+   },
+   {
+    "name": "computer_request_sign_in"
+   },
+   {
+    "name": "report_refusal"
+   },
+   {
+    "name": "showAreaChart"
+   },
+   {
+    "name": "showBarChart"
+   },
+   {
+    "name": "showLineChart"
+   },
+   {
+    "name": "showPieChart"
+   },
+   {
+    "name": "showProgress"
+   },
+   {
+    "name": "showRecord"
+   },
+   {
+    "name": "showMetrics"
+   },
+   {
+    "name": "showChecklist"
+   },
+   {
+    "name": "showNotice"
+   },
+   {
+    "name": "showTable"
+   },
+   {
+    "name": "showQuote"
+   },
+   {
+    "name": "showActivityReport"
+   },
+   {
+    "name": "recall_earlier_results"
+   }
+  ],
+  "context": "(elided)",
+  "forwardedProps": "(elided)"
+ }
+}

@@ -32,7 +32,8 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, read
 import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
+import { collectForSendFile, continuationText, deliverFiles, filesUrlOk, folderSafe, offersSendFile, replayNote,
+  replyFilesPrompt, sendFileContinuation, sendFileEvents } from "./agent_files.mjs";
 import { inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
 
 export const VERSION = "0.2.5-sdk-agent";
@@ -47,7 +48,8 @@ export class BridgeError extends Error {
   constructor(reason, message = reason) { super(message); this.name = "BridgeError"; this.reason = reason; }
 }
 // The Herdr gateway's limit: 32 MiB of a person's files is about 43 MiB once base64-encoded, and OpenBot
-// replays earlier pictures in the history of every later turn.
+// replays earlier pictures in the history of every later turn. OpenBot 1.2+ also replays each send_file
+// call's arguments (the file's base64) in every later turn (24 MB per reply at most).
 const MAX_BODY = 192 * 1024 * 1024;
 const TOO_LARGE = "Your message is too large for me to receive (more than 192 MB with this chat's earlier "
   + "pictures and files). Please send fewer or smaller files, or start a new chat with me.";
@@ -302,8 +304,15 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     if (outbox) {
       // Files the agent left for the person: their link lines close the same message.
       const base = reply.trim();
-      const done = await deliverFiles(base, outbox, { url: config.filesUrl, credential: files.credential,
-        assertion: files.assertion, fetchImpl, log: (line) => console.log(`${line} thread=${stableId(thread).slice(0, 12)}`) });
+      const log = (line) => console.log(`${line} thread=${stableId(thread).slice(0, 12)}`);
+      let done;
+      if (files.sendFile) {
+        // OpenBot 1.2+: the files go back as its send_file calls (emitted before RUN_FINISHED).
+        const collected = collectForSendFile(base, outbox, { log });
+        files.outgoing.push(...collected.files);
+        done = collected.reply;
+      } else done = await deliverFiles(base, outbox, { url: config.filesUrl, credential: files.credential,
+        assertion: files.assertion, fetchImpl, log });
       if (done !== base) {
         const extra = base && done.startsWith(base) ? done.slice(base.length) : done;
         if (!started) { emit({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" }); started = true; }
@@ -351,8 +360,27 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     }
     if (over) return tooLarge(Buffer.concat(chunks).subarray(0, 65536));
     let body, parsed;
+    try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch (e) { return json(400, { error: String(e.message) }); }
+    // OpenBot's run after our send_file calls carries only their results: answered here, never sent to
+    // the agent (no ledger row, no session, no prompt).
+    const continuation = sendFileContinuation(body);
+    if (continuation) {
+      const thread = String(body.threadId || randomUUID()), run = String(body.runId || randomUUID());
+      console.log(`send_file continuation answered here: files=${continuation.length} refused=${continuation.filter((r) => r.ok !== true).length}`);
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "close" });
+      const say = (ev) => res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      say({ type: "RUN_STARTED", threadId: thread, runId: run });
+      const note = continuationText(continuation);
+      if (note) {
+        const id = randomUUID();
+        say({ type: "TEXT_MESSAGE_START", messageId: id, role: "assistant" });
+        say({ type: "TEXT_MESSAGE_CONTENT", messageId: id, delta: note });
+        say({ type: "TEXT_MESSAGE_END", messageId: id });
+      }
+      say({ type: "RUN_FINISHED", threadId: thread, runId: run });
+      return res.end();
+    }
     try {
-      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       // Files only from a run OpenBot signed for this Bot (the same assertion the reply-file route needs).
       const assertion = body?.forwardedProps?.openbotRun;
       parsed = parseInbound(body, { signed: typeof assertion === "string" && assertion.length > 0 });
@@ -392,8 +420,10 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     const timer = setTimeout(() => abort.abort(), config.timeoutSeconds * 1000);
     try {
       const assertion = body.forwardedProps?.openbotRun;
-      const files = config.filesUrl && typeof assertion === "string" && assertion
-        ? { run, assertion, credential: req.headers.authorization } : null;
+      // OpenBot 1.2+ offers send_file: files go back as its tool calls. Otherwise the 1.0.x file route.
+      const sendFile = offersSendFile(body);
+      const files = sendFile || (config.filesUrl && typeof assertion === "string" && assertion)
+        ? { run, assertion, credential: req.headers.authorization, sendFile, outgoing: [] } : null;
       const inbound = { id: key.slice(0, 24), files: parsed.files, refused: parsed.refused };
       let reply;
       if (text) reply = await runTurn(thread, text, emit, abort, files, inbound);
@@ -405,7 +435,10 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
         for (const ev of [{ type: "TEXT_MESSAGE_START", messageId: id, role: "assistant" },
           { type: "TEXT_MESSAGE_CONTENT", messageId: id, delta: reply }, { type: "TEXT_MESSAGE_END", messageId: id }]) emit(ev);
       }
-      ledger.finish(key, reply);
+      // A replay of this run gets the text only, so the ledger's copy says which files went with it.
+      ledger.finish(key, reply + replayNote((files?.outgoing ?? []).map((f) => f.name)));
+      // The reply's files, as OpenBot's send_file calls, before the run ends (OpenBot runs the tool).
+      for (const ev of sendFileEvents(files?.outgoing ?? [], randomUUID)) emit(ev);
       emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
     } catch (e) {
       ledger.uncertain(key);  // never resent automatically
