@@ -844,6 +844,22 @@ def collect_for_send_file(reply: str, outbox: Path) -> tuple[str, list[tuple[str
     return reply, files
 
 
+def blank_tool_call_arguments(body: dict) -> int:
+    """Free the send_file arguments (each picture's base64) a body carries in its history, once detection
+    has read what it needs. The gateway never forwards them: only the person's text reaches the pane."""
+    freed = 0
+    for message in body.get("messages") or [] if isinstance(body, dict) else []:
+        if not isinstance(message, dict):
+            continue
+        for call in _tool_calls(message):
+            function = call.get("function") if isinstance(call.get("function"), dict) else call
+            arguments = function.get("arguments")
+            if isinstance(arguments, str) and len(arguments) > 1024:
+                freed += len(arguments)
+                function["arguments"] = ""
+    return freed
+
+
 def send_file_events(files: list[tuple[str, bytes]]) -> list[dict]:
     """One AG-UI tool call per file, for OpenBot's `send_file` (contents base64)."""
     events: list[dict] = []
@@ -1455,6 +1471,24 @@ class Handler(BaseHTTPRequestHandler):
             self.send_submitted_progress("recovering")
             time.sleep(min(STATE_POLL_SECONDS, max(0.0, correlation_deadline - time.monotonic())))
 
+    def too_many_files_reply(self, error: "PayloadTooLarge") -> None:
+        """A body over the limit is answered in the chat, not with a 413. On OpenBot 1.2+ every file a Bot
+        sent stays in the conversation's history (base64, upstream ask 16), so a chat that has carried many
+        files eventually sends more than a gateway takes, on every turn. The person is told to start a
+        new chat; nothing reaches the agent. The connection closes, as the rest of the body is unread."""
+        head = getattr(error, "head", b"") or b""
+        ids = {}
+        for key in ("threadId", "runId"):
+            match = re.search(rb'"' + key.encode() + rb'"\s*:\s*"([^"\\]{1,200})"', head)
+            ids[key] = match.group(1).decode("utf-8", "replace") if match else str(uuid.uuid4())
+        self.log_message("request over the body limit: Content-Length=%s limit=%d; answered 'too many files'",
+                         self.headers.get("Content-Length"), MAX_BODY)
+        self.close_connection = True
+        self.start_stream(ids["threadId"], ids["runId"])
+        self.send_reply(str(uuid.uuid4()), ids["threadId"], ids["runId"],
+                        "This chat has too many files in it for me to continue here. "
+                        "Please start a new chat with me, and I'll pick up from there.")
+
     def read_request_body(self) -> bytes:
         """Read bounded JSON bodies using Content-Length or HTTP chunked framing."""
         encoding = self.headers.get("Transfer-Encoding", "").strip().lower()
@@ -1476,7 +1510,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ValueError("Invalid chunk size") from None
                 if size < 0 or total + size > MAX_BODY:
-                    raise PayloadTooLarge("Request exceeds the 64 MiB AG-UI limit")
+                    error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
+                    error.head = b"".join(chunks)[:65536]
+                    raise error
                 if size == 0:
                     # Consume permitted trailers so the framing stays well-formed.
                     trailer_bytes = 0
@@ -1498,7 +1534,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ValueError("Invalid Content-Length") from None
         if size > MAX_BODY:
-            raise PayloadTooLarge("Request exceeds the 64 MiB AG-UI limit")
+            error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
+            # The head of the body names the run (OpenBot sends threadId and runId first); the rest is never read.
+            error.head = self.rfile.read(min(size, 65536))
+            raise error
         if size <= 0:
             raise ValueError("Invalid request size")
         data = self.rfile.read(size)
@@ -1527,26 +1566,30 @@ class Handler(BaseHTTPRequestHandler):
             return
         # OpenBot's bookkeeping after our send_file calls is answered right here, before the pane is even
         # looked up: the pictures are already stored, so a closed pane or a Herdr blip must not fail it.
-        # The body is read once; the run below reads the same bytes (or the same read error).
+        # The body is read and parsed once, here; the raw bytes are let go and the run below uses this
+        # parse (or raises the same error where it used to read the body).
+        prepared: dict | None = None
+        body_error: Exception | None = None
         try:
-            raw_body: bytes | Exception = self.read_request_body()
-        except Exception as error:  # noqa: BLE001 - re-raised where the run reads its body
-            raw_body = error
-
-        def cached_body() -> bytes:
-            if isinstance(raw_body, Exception):
-                raise raw_body
-            return raw_body
-        self.read_request_body = cached_body
-        if not isinstance(raw_body, Exception):
-            try:
-                early = json.loads(raw_body)
-            except ValueError:
-                early = None
-            continuation = send_file_continuation(early) if isinstance(early, dict) else None
+            parsed = json.loads(self.read_request_body())
+            if isinstance(parsed, dict):
+                prepared = parsed
+            else:
+                body_error = ValueError("Request body must be a JSON object")
+        except PayloadTooLarge as exc:
+            # A chat whose history (every picture a Bot sent, upstream ask 16) has outgrown the limit.
+            self.too_many_files_reply(exc)
+            return
+        except Exception as error:  # noqa: BLE001 - raised below, where the run reads its body
+            body_error = error
+        if prepared is not None:
+            continuation = send_file_continuation(prepared)
             if continuation is not None:
-                self.answer_send_file_continuation(early, continuation)
+                self.answer_send_file_continuation(prepared, continuation)
                 return
+            freed = blank_tool_call_arguments(prepared)
+            if freed:
+                self.log_message("history tool-call arguments let go: %d characters", freed)
         if match:
             session, requested_pane = match.groups()
             try:
@@ -1577,7 +1620,9 @@ class Handler(BaseHTTPRequestHandler):
             self.json_response(503, {"error": "Herdr did not identify the target pane"})
             return
         try:
-            body = json.loads(self.read_request_body())
+            if body_error is not None:
+                raise body_error
+            body = prepared
             # Key names, field types and lengths only; no user content or tokens.
             self.log_message("AGUI request shape: %s",
                              json.dumps(redacted_request_shape(body), separators=(",", ":")))
@@ -1772,7 +1817,8 @@ class Handler(BaseHTTPRequestHandler):
                 "the image files in that directory. No OPENBOT_IMAGE declaration or "
                 "special reply formatting is needed. This is optional; never claim a "
                 "screenshot was attached unless you saved the image. "
-                f"{browser_hint}Keep the response concise."
+                + ("Each picture can be up to 8 MB. " if offers_send_file(body) else "")
+                + f"{browser_hint}Keep the response concise."
             )
             if LEDGER:
                 try:
@@ -1827,7 +1873,10 @@ class Handler(BaseHTTPRequestHandler):
             self.log_message("run failed request=%s reason=%s", request_key[:12] if request_key else "-",
                              type(exc).__name__)
             try:
-                self.send_event({"type": "RUN_ERROR", "message": f"The reply could not be finished ({type(exc).__name__})."})
+                if stream_started:
+                    self.send_event({"type": "RUN_ERROR", "message": f"The reply could not be finished ({type(exc).__name__})."})
+                else:
+                    self.json_response(503, {"error": f"The reply could not be finished ({type(exc).__name__})."})
             except (BrokenPipeError, ConnectionResetError):
                 pass
         finally:
