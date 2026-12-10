@@ -446,6 +446,55 @@ sys.exit(1)
             listed = json.loads(module.command("agent", "list", session="Main"))
             self.assertEqual(listed["result"]["session"], "Main")
 
+    def use_client_keys(self, text):
+        path = Path(self.tmp.name) / "client-keys.sha256"
+        path.write_text(text)
+        os.chmod(path, 0o600)
+        self.client_keys_path = path
+        self.bridge.CLIENT_KEYS = self.bridge.client_keys.ClientKeys(path, "herdr", log=lambda m: None)
+
+    def test_client_key_whole_session_reaches_new_panes_only_there(self):
+        import hashlib
+        web = "C" * 43
+        self.use_route_tokens()  # OpenBot on per-agent keys, as on a hash-only gateway
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        # OpenBot's own key is unchanged.
+        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("Hi"),
+                                    token=self.tok_pricing)
+        self.assertEqual(status, 200)
+        # The app key lists only Main, including a pane that appeared after the key was made.
+        self.roster["Main"].append({"pane_id": "w7:p4", "name": "helper", "terminal_title_stripped": "Helper",
+                                    "agent_status": "idle", "cwd": str(Path(self.tmp.name) / "demo")})
+        status, body = self.request("GET", "/agents", token=web)
+        self.assertEqual(status, 200)
+        self.assertEqual([(s["name"], sorted(a["pane_id"] for a in s["agents"]))
+                          for s in json.loads(body)["sessions"]], [("Main", ["w3:p1", "w7:p4", "wA:p1"])])
+        status, body = self.request("POST", "/sessions/Main/agents/w7:p4/ag-ui", self.message("Hello helper"),
+                                    token=web)
+        self.assertEqual(status, 200)
+        self.assertIn("Reply from Main/w7:p4", body)
+        # Nothing outside Main, and not the legacy single-agent route.
+        before = len(self.prompts)
+        self.assertEqual(self.request("POST", "/sessions/Other/agents/w1:p2/ag-ui", self.message("x"),
+                                      token=web)[0], 404)
+        self.assertEqual(self.request("POST", "/ag-ui", self.message("x"), token=web)[0], 404)
+        self.assertEqual(len(self.prompts), before)
+        # Revoked by editing the file: refused at the next request, no restart.
+        self.client_keys_path.write_text("# none\n")
+        os.utime(self.client_keys_path, ns=(time.time_ns(), time.time_ns() + 2_000_000_000))
+        self.assertEqual(self.request("GET", "/agents", token=web)[0], 401)
+        self.assertEqual(self.request("GET", "/agents", token=self.tok_pricing)[0], 200)
+
+    def test_client_key_beside_bridge_wide_token(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Other/w1:p2 {hashlib.sha256(web.encode()).hexdigest()}\n")
+        self.assertEqual(self.request("GET", "/agents")[0], 200)              # bridge-wide key as before
+        status, body = self.request("GET", "/agents", token=web)
+        self.assertEqual([(s["name"], [a["pane_id"] for a in s["agents"]])
+                          for s in json.loads(body)["sessions"]], [("Other", ["w1:p2"])])
+        self.assertEqual(self.request("GET", "/agent", token=web)[0], 404)   # bridge-wide-only route
+
     def test_bind_host_policy(self):
         self.bridge.check_bind_host("127.0.0.1")
         self.bridge.check_bind_host("100.100.1.2")
