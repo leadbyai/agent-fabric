@@ -20,6 +20,7 @@ reported only as runtime state.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import ipaddress
 import json
@@ -234,11 +235,11 @@ def staged_images(cache: Path, attachments):
         yield images
 
 
-# People's files: OpenBot sends file parts only to a gateway whose /health states this block, and
-# bridge.parse_user_message enforces the same limits. Each file is saved 0600 under the profile's home
-# (.openbot-inbox/<id>/) and its absolute path goes in the prompt; programs are refused.
+# LeadByAI 11-30: people's files reach Hermes Bots. OpenBot sends
+# file parts only to a gateway whose /health has this block; bridge.parse_user_message enforces it.
 FILE_LIMITS = {"max_count": bridge.MAX_FILES, "max_bytes": bridge.MAX_FILE_SIZE,
                "max_total": bridge.MAX_TOTAL_FILES}
+IMAGE_MIMES = ("image/png", "image/jpeg", "image/webp")
 
 
 def is_program_bytes(data: bytes) -> bool:
@@ -253,10 +254,17 @@ def is_program_bytes(data: bytes) -> bool:
     return be == 0xCAFEBABE and len(data) >= 8 and data[7] < 0x20
 
 
-def save_files(attachments, marker_id: str, home: Path) -> list[str]:
-    """Write the files under the profile home; return absolute paths with type and size for the prompt."""
-    root = bridge.agent_workdir(str(home))
-    return [f"{root}/{line}" for line in bridge.stage_attachments(attachments, marker_id, str(root))]
+def split_attachments(attachments):
+    """(images Hermes admits natively, every other file to save for the agent)."""
+    images, files = [], []
+    for item in attachments:
+        _, mime, data = item
+        kind = bridge.image_file_type(data)
+        if mime in IMAGE_MIMES and kind is not None and kind[1] == mime:
+            images.append(item)
+        else:
+            files.append(item)
+    return images, files
 
 
 def files_prompt(lines: list[str]) -> str:
@@ -286,15 +294,32 @@ class HermesConnector:
 
     def discover(self, name: str):
         from hermes_cli.gateway_runtime import discover_gateway_endpoint  # never spawns
-        return discover_gateway_endpoint(self.profile_home(name), timeout=3)
+        home = self.profile_home(name)
+        found = discover_gateway_endpoint(home, timeout=3)
+        endpoint = found.endpoint
+        if endpoint is not None and not endpoint.control_home and home != self.root:
+            # A profile running its own gateway answers on its own home's control
+            # socket. Hermes leaves control_home unset then, so connect_gateway would ask this
+            # process's HERMES_HOME (the default gateway) for the ticket, which refuses it
+            # (DiscoveryError invalid_control_response). Multiplexed profiles already carry the root.
+            found = dataclasses.replace(found, endpoint=dataclasses.replace(endpoint, control_home=str(home)))
+        return found
 
     def connect(self, endpoint):
         from hermes_cli.gateway_client import connect_gateway
         return connect_gateway(endpoint)
 
-    def image_cache(self):
+    def image_cache(self, name: str | None = None):
+        """The image cache of the profile that will admit the turn (Hermes resolves it per profile home)."""
         from gateway.platforms.base import get_image_cache_dir
-        return get_image_cache_dir()
+        if name is None:
+            return get_image_cache_dir()
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        token = set_hermes_home_override(self.profile_home(name))
+        try:
+            return get_image_cache_dir()
+        finally:
+            reset_hermes_home_override(token)
 
 
 async def list_profiles(connector, allowed: tuple[str, ...]) -> dict:
@@ -501,6 +526,37 @@ def foreign_session(snapshot: dict, sent: dict) -> str | None:
     return None
 
 
+RESET_COMMANDS = ("/new", "/reset")
+FRESH_SESSION_REPLY = ("Started a fresh conversation. Earlier messages stay on screen in this chat, "
+                       "but the agent starts over without them.")
+
+
+async def fresh_session(client, ledger: HermesLedger, profile_id: str, thread_id: str, run_id: str,
+                        *, follow_profile: bool = True) -> str:
+    """/new or /reset typed in OpenBot: map this thread to a brand-new Hermes session.
+    The old session is kept in Hermes history; only this thread's mapping moves."""
+    mapping = ledger.thread_session(profile_id, thread_id)
+    if mapping and mapping[1] == "bound":
+        raise PermissionError("This thread is bound to a native Hermes session")
+    extra = await create_params(client, profile_id, thread_id, follow_profile=follow_profile)
+    snapshot = await client.rpc("session.create",
+                                request_id=stable_id("create", profile_id, thread_id, "fresh", run_id),
+                                source=SESSION_SOURCE,
+                                title=session_title(profile_id, f"{thread_id}:fresh:{run_id}"), **extra)
+    session_id = snapshot.get("stored_session_id") or snapshot.get("session_id")
+    if not isinstance(session_id, str) or not session_id:
+        raise RuntimeError("Hermes did not return a session id")
+    if (why := foreign_session(snapshot, extra)) is not None:
+        raise RuntimeError(f"Hermes returned a session this bridge did not create ({why})")
+    if mapping and session_id == mapping[0]:
+        raise RuntimeError("Hermes returned the current session instead of a new one")
+    owner = ledger.session_owner(profile_id, session_id)
+    if owner is not None and owner != thread_id:
+        raise RuntimeError("Hermes returned a session that already belongs to another OpenBot thread")
+    ledger.map_thread(profile_id, thread_id, session_id)
+    return session_id
+
+
 async def open_session(client, ledger: HermesLedger, profile_id: str, thread_id: str,
                        *, allow_native: bool = False, follow_profile: bool = True,
                        bound_session: str = "") -> tuple[str, bool]:
@@ -614,12 +670,7 @@ class HermesHandler(bridge.Handler):
         if any(is_program_bytes(data) for _, _, data in attachments):
             self.json_response(400, {"error": "Programs can't be sent to an agent"})
             return
-        # Real images go to Hermes natively only where screenshot delivery (media_root) is configured, as
-        # before; every other file, and every image without media_root, is saved under the profile home.
-        native, files = [], []
-        for part in attachments:
-            kind = bridge.image_file_type(part[2])
-            (native if media_root and kind is not None and kind[1] == part[1] else files).append(part)
+        image_parts, file_parts = split_attachments(attachments)
         thread_id = str(body.get("threadId") or uuid.uuid4())
         if self.config.get("bound_thread") and thread_id != self.config["bound_thread"]:
             self.json_response(404, {"error": "not_found"})
@@ -646,17 +697,6 @@ class HermesHandler(bridge.Handler):
                 self.send_event({"type": "RUN_ERROR", "message":
                                  f"Request {key} is already {previous['state']}. No duplicate prompt sent."})
             return
-        prompt = text
-        if files:
-            try:
-                saved = save_files(files, stable_id("files", endpoint.profile_id, thread_id, run_id, length=24),
-                                   self.connector.profile_home(name))
-            except (OSError, ValueError) as exc:
-                self.ledger.uncertain(key)
-                self.log_message("Saving attached files failed: %s", type(exc).__name__)
-                self.json_response(500, {"error": "The attached files could not be saved; nothing was sent"})
-                return
-            prompt += files_prompt(saved)
         forwarded = body.get("forwardedProps")
         assertion = forwarded.get("openbotRun") if isinstance(forwarded, dict) else None
         reply_box = None
@@ -670,8 +710,6 @@ class HermesHandler(bridge.Handler):
             except OSError as exc:
                 self.log_message("Reply file folder failed: %s", type(exc).__name__)
                 reply_box = None
-            else:
-                prompt += reply_files_prompt(reply_box)
         credential = self.headers.get("Authorization", "")
 
         def finish(reply: str) -> str:
@@ -697,6 +735,18 @@ class HermesHandler(bridge.Handler):
 
         async def work() -> str:
             async with self.connector.connect(endpoint) as client:
+                if text.strip().lower() in RESET_COMMANDS and not attachments:
+                    if self.config.get("bound_session"):
+                        reply = "This chat is pinned to one Hermes session, so /new isn't available here."
+                    else:
+                        await fresh_session(client, self.ledger, endpoint.profile_id, thread_id, run_id,
+                                            follow_profile=self.config.get("follow_profile", True))
+                        reply = FRESH_SESSION_REPLY
+                    message_id = str(uuid.uuid4())
+                    emit({"type": "TEXT_MESSAGE_START", "messageId": message_id, "role": "assistant"})
+                    emit({"type": "TEXT_MESSAGE_CONTENT", "messageId": message_id, "delta": reply})
+                    emit({"type": "TEXT_MESSAGE_END", "messageId": message_id})
+                    return reply
                 session_id, created = await open_session(client, self.ledger, endpoint.profile_id, thread_id,
                                                          allow_native=self.config.get("allow_native", False),
                                                          follow_profile=self.config.get("follow_profile", True),
@@ -704,19 +754,26 @@ class HermesHandler(bridge.Handler):
                 emit({"type": "CUSTOM", "name": "agent-fabric.progress",
                       "value": {"state": "submitted", "session": "created" if created else "resumed"}})
                 with ExitStack() as cleanup:
-                    images = cleanup.enter_context(staged_images(self.connector.image_cache(), native)) if native else ()
+                    images = cleanup.enter_context(staged_images(self.connector.image_cache(name), image_parts)) if image_parts else ()
                     outbox = None
-                    turn_prompt = prompt
+                    prompt = text
+                    if file_parts:
+                        saved = bridge.stage_attachments(
+                            file_parts, stable_id("files", endpoint.profile_id, thread_id, run_id, length=24),
+                            str(self.connector.profile_home(name)), absolute=True)
+                        prompt += files_prompt(saved)
+                    if reply_box is not None:
+                        prompt += reply_files_prompt(reply_box)
                     if media_root:
                         outbox = Path(cleanup.enter_context(tempfile.TemporaryDirectory(dir=media_root)))
-                        turn_prompt += (
+                        prompt += (
                             "\n\nOpenBot screenshot delivery: To include a screenshot with the reply, "
                             f"save a PNG, JPEG, or WebP file directly in {outbox.as_posix()}/. "
                             "OpenBot attaches files from this folder automatically."
                         )
                     turn = Turn(client, emit, session_id=session_id,
                                 input_id=stable_id("input", endpoint.profile_id, thread_id, run_id),
-                                text=turn_prompt, timeout=self.config["timeout"],
+                                text=prompt, timeout=self.config["timeout"],
                                 approval_wait=self.config["approval_wait"])
                     return await turn.run(images, outbox=outbox, finish=finish)
 
