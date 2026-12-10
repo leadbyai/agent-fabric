@@ -530,6 +530,174 @@ sys.exit(1)
         self.assertIn("never one that belongs to an agent's own setup", prompt)
         self.assertNotIn("Never put credentials", prompt)
 
+    # ---------------------------------------------------------------- OpenBot 1.2+: send_file (dual mode)
+    SEND_FILE_TOOL = {"name": "send_file", "description": "Send a file", "parameters": {"type": "object"}}
+
+    def herdr_log(self):
+        """Every Herdr command from here on, to prove what reached (or never reached) the pane."""
+        log = []
+        original = self.bridge.command
+
+        def logged(*args, **kwargs):
+            log.append(args[:2])
+            return original(*args, **kwargs)
+        self.bridge.command = logged
+        self.addCleanup(setattr, self.bridge, "command", original)
+        return log
+
+    @staticmethod
+    def sse_events(body):
+        return [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
+
+    def test_send_file_offered_files_and_pictures_go_back_as_its_tool_calls(self):
+        sent = []
+        message = self.message("Make the narration")
+        message["forwardedProps"] = {"openbotRun": "signed-run"}
+        message["tools"] = [self.SEND_FILE_TOOL]
+        with patch.object(self.bridge.agent_files, "upload", lambda *a, **k: sent.append(a) or {}):
+            status, body = self.request("POST", "/ag-ui", message)
+        self.assertEqual(status, 200)
+        self.assertEqual(sent, [], "no upload to the 1.0.x file route")
+        events = self.sse_events(body)
+        types = [e["type"] for e in events]
+        args = [json.loads(e["delta"]) for e in events if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual([a["name"] for a in args], ["narration.mp3"], ".env is never sent")
+        self.assertEqual(len(base64.b64decode(args[0]["content"])), 4099)
+        self.assertTrue(all(e["toolCallName"] == "send_file" for e in events if e["type"] == "TOOL_CALL_START"))
+        self.assertLess(types.index("TEXT_MESSAGE_END"), types.index("TOOL_CALL_START"))
+        self.assertLess(types.index("TOOL_CALL_END"), types.index("RUN_FINISHED"))
+        self.assertNotIn("/api/attachments/", body)
+
+        status, body = self.request("POST", "/ag-ui", {**self.message("Create a screenshot"),
+                                                       "tools": [self.SEND_FILE_TOOL]})
+        events = self.sse_events(body)
+        names = [json.loads(e["delta"])["name"] for e in events if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual(names, ["screen.png"], "a picture goes back as a file, not an inline data URI")
+        self.assertNotIn("data:image/png;base64,", "".join(
+            e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"))
+
+    def test_without_send_file_in_tools_the_old_paths_are_kept(self):
+        status, body = self.request("POST", "/ag-ui", self.message("Create a screenshot"))
+        self.assertIn("data:image/png;base64,", body)
+        self.assertNotIn("TOOL_CALL", body)
+
+    def continuation(self, results, run="run-cont"):
+        calls = [{"id": f"call_{i}", "type": "function", "function": {"name": "send_file", "arguments": "{}"}}
+                 for i in range(len(results))]
+        return {"threadId": "thread-1", "runId": run, "tools": [self.SEND_FILE_TOOL],
+                "forwardedProps": {"openbotRun": "signed-run-2"},
+                "messages": [{"id": "m1", "role": "user", "content": "Make the narration"},
+                             {"id": "a1", "role": "assistant", "content": "Narration is ready.", "toolCalls": calls}]
+                + [{"id": f"t{i}", "role": "tool", "toolCallId": f"call_{i}", "content": json.dumps(r)}
+                   for i, r in enumerate(results)]}
+
+    def test_the_send_file_continuation_never_reaches_the_pane(self):
+        log = self.herdr_log()
+        prompts_before = len(self.prompts)
+        ok = {"ok": True, "file": {"attachmentId": "a" * 36, "name": "narration.mp3", "mimeType": "audio/mpeg"}}
+        for path in ("/ag-ui", "/sessions/Main/agents/w3:p1/ag-ui"):
+            with self.subTest(path=path):
+                status, body = self.request("POST", path, self.continuation([ok]))
+                self.assertEqual(status, 200)
+                self.assertEqual([e["type"] for e in self.sse_events(body)], ["RUN_STARTED", "RUN_FINISHED"])
+        self.assertEqual(len(self.prompts), prompts_before, "nothing typed into any pane")
+        self.assertNotIn(("agent", "prompt"), log)
+        self.assertNotIn(("agent", "read"), log, "the pane is not even read")
+        self.assertFalse(any(call[0] in ("pane", "keys", "send") for call in log), log)
+
+    def test_a_refused_file_is_said_in_the_continuation_still_without_the_pane(self):
+        log = self.herdr_log()
+        status, body = self.request("POST", "/ag-ui", self.continuation(
+            [{"ok": True}, {"ok": False, "name": "tool.exe", "error": "tool.exe can't be sent."}]))
+        self.assertEqual(status, 200)
+        self.assertIn("tool.exe can't be sent.", body)
+        self.assertNotIn(("agent", "prompt"), log)
+
+    def test_a_person_message_after_the_results_is_an_ordinary_run(self):
+        body = self.continuation([{"ok": True}])
+        body["messages"].append({"id": "m2", "role": "user", "content": "and another thing"})
+        prompts_before = len(self.prompts)
+        status, _ = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.prompts), prompts_before + 1)
+
+    # ---- review fixes (S1-S6) --------------------------------------------------------------------
+    FIXTURES = Path(__file__).resolve().parent / "fixtures" / "openbot-1.2.14"
+
+    def fixture(self, name):
+        return json.loads((self.FIXTURES / f"{name}.json").read_text())["body"]
+
+    def test_real_1_2_14_continuations_never_reach_the_pane_and_the_next_turn_does(self):
+        log = self.herdr_log()
+        prompts_before = len(self.prompts)
+        for name in ("continuation-1to1", "continuation-group"):
+            status, body = self.request("POST", "/ag-ui", self.fixture(name))
+            self.assertEqual(status, 200, name)
+            self.assertEqual([e["type"] for e in self.sse_events(body)], ["RUN_STARTED", "RUN_FINISHED"], name)
+        self.assertEqual(len(self.prompts), prompts_before)
+        self.assertNotIn(("agent", "prompt"), log)
+        self.assertIsNone(self.bridge.agent_files.send_file_continuation(self.fixture("next-turn-after-send-file")))
+
+    def test_a_trailing_system_note_still_never_reaches_the_pane(self):
+        log = self.herdr_log()
+        body = self.continuation([{"ok": True}])
+        body["messages"].append({"id": "s9", "role": "system", "content": "a note OpenBot added"})
+        prompts_before = len(self.prompts)
+        status, _ = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.prompts), prompts_before)
+        self.assertNotIn(("agent", "prompt"), log)
+
+    def test_the_continuation_is_answered_before_the_pane_is_looked_up(self):
+        log = self.herdr_log()
+        status, body = self.request("POST", "/sessions/Main/agents/w9:p9/ag-ui", self.continuation([{"ok": True}]))
+        self.assertEqual(status, 200, "a pane that has gone doesn't fail a stored file's bookkeeping")
+        self.assertEqual(log, [], "no Herdr command at all")
+
+    def test_a_reply_folder_error_keeps_the_reply_with_a_note(self):
+        def boom(*args, **kwargs):
+            raise FileNotFoundError("reply folder removed")
+        with patch.object(self.bridge.agent_files, "collect_for_send_file", boom):
+            status, body = self.request("POST", "/ag-ui", {**self.message("Make the narration"),
+                                                           "tools": [self.SEND_FILE_TOOL]})
+        self.assertEqual(status, 200)
+        events = self.sse_events(body)
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("Narration is ready.", text)
+        self.assertIn("Not attached: the files could not be read.", text)
+
+    def test_a_missing_folder_is_said_by_collect_itself(self):
+        reply, files = self.bridge.agent_files.collect_for_send_file(
+            "Done.", Path(self.tmp.name) / "gone" / "box", log=lambda line: None)
+        self.assertEqual(files, [])
+        self.assertIn("Not attached: the files could not be read.", reply)
+
+    def test_screenshots_never_crowd_out_a_document_and_credentials_are_refused(self):
+        outbox = Path(self.tmp.name) / "demo" / ".openbot-outbox" / "LIMITS1"
+        outbox.mkdir(parents=True)
+        for i in range(6):
+            (outbox / f"openbot-browser-{i}.png").write_bytes(ONE_PIXEL_PNG)
+        (outbox / "report.pdf").write_bytes(b"%PDF-1.7 x")
+        for name, data in {"credentials": b"[default]", "config": b"x", "token.json": b"{}",
+                           "client_secret_1.json": b"{}", "k.ppk": b"x",
+                           "pgp.txt": b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nx",
+                           "late.txt": b"a" * (70 * 1024) + b"-----BEGIN RSA PRIVATE KEY-----"}.items():
+            (outbox / name).write_bytes(data)
+        reply, files = self.bridge.agent_files.collect_for_send_file("Done.", outbox, log=lambda line: None)
+        names = [f.name for f in files]
+        self.assertEqual(names[0], "report.pdf")
+        self.assertEqual(len([n for n in names if n.endswith(".png")]), 4)
+        self.assertNotIn("credentials", names)
+        self.assertEqual(set(names) - {"report.pdf"}, {f"openbot-browser-{i}.png" for i in range(4)})
+        self.assertIn("late.txt: contains a private key", reply)
+
+    def test_the_refused_file_is_named_from_the_call(self):
+        body = self.continuation([{"ok": False, "error": "too big"}])
+        body["messages"][1]["toolCalls"][0]["function"]["arguments"] = json.dumps({"name": "deck.pptx", "content": "eA=="})
+        status, data = self.request("POST", "/ag-ui", body)
+        self.assertIn("deck.pptx: too big", data)
+
     def test_screenshot_is_auto_attached_without_marker_over_agui(self):
         status, body = self.request("POST", "/ag-ui",
                                     self.message("Create a screenshot without marker"))
