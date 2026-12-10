@@ -532,6 +532,71 @@ class BridgeTests(unittest.TestCase):
         self.assertLess(time_module.monotonic() - start, 10, "the drain stopped at its deadline")
         self.assertEqual(log, [])
 
+    def test_sixty_stalled_uploaders_all_get_the_answer_and_no_reset(self):
+        import socket as socket_module
+        import threading as threading_module
+        log = self.herdr_log()
+        self.bridge.MAX_BODY = 1000
+        self.bridge.DRAIN_SECONDS = 1.0
+        results = []
+
+        def uploader(n):
+            try:
+                sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=30)
+                head = b'{"threadId":"t-%d","runId":"r-%d","messages":[{"role":"user","content":"' % (n, n) + b"x" * 2000
+                sock.sendall(b"POST /ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"Z" * 48
+                             + b"\r\nContent-Type: application/json\r\nContent-Length: 50000000\r\n\r\n" + head)
+                answer = b""                    # then it stalls: no more bytes, it only reads
+                while True:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    answer += data
+                sock.close()
+                results.append("answer" if b"too many files" in answer else "empty")
+            except ConnectionResetError:
+                results.append("reset")
+            except OSError as error:
+                results.append(type(error).__name__)
+
+        threads = [threading_module.Thread(target=uploader, args=(n,)) for n in range(60)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(results.count("reset"), 0, results)
+        self.assertEqual(results.count("answer"), 60, results)
+        self.assertEqual(log, [])
+
+    def test_an_under_limit_trickle_meets_the_overall_deadline(self):
+        import socket as socket_module
+        import time as time_module
+        self.bridge.BODY_READ_SECONDS = 1.5
+        start = time_module.monotonic()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=20)
+        sock.sendall(b"POST /ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"Z" * 48
+                     + b"\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{")
+        sock.settimeout(0.2)
+        answer = b""
+        while time_module.monotonic() - start < 15:
+            try:
+                sock.sendall(b" ")
+            except OSError:
+                pass
+            try:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                answer += data
+            except (socket_module.timeout, BlockingIOError):
+                pass
+            except OSError:
+                break
+        sock.close()
+        self.assertIn(b" 400 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertLess(time_module.monotonic() - start, 10)
+        self.assertEqual(self.prompts, [])
+
     def test_the_companions_run_headers_come_first(self):
         status, data = self.post_big_body({"X-OpenBot-Thread-Id": "t-header", "X-OpenBot-Run-Id": "r-header"})
         self.assertEqual(self.sse_events(data)[0], {"type": "RUN_STARTED", "threadId": "t-header", "runId": "r-header"})
