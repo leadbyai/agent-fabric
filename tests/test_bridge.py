@@ -478,7 +478,7 @@ sys.exit(1)
         before = len(self.prompts)
         self.assertEqual(self.request("POST", "/sessions/Other/agents/w1:p2/ag-ui", self.message("x"),
                                       token=web)[0], 404)
-        self.assertEqual(self.request("POST", "/ag-ui", self.message("x"), token=web)[0], 404)
+        self.assertEqual(self.request("POST", "/ag-ui", self.message("x"), token=web)[0], 401)   # not listed
         self.assertEqual(len(self.prompts), before)
         # Revoked by editing the file: refused at the next request, no restart.
         self.client_keys_path.write_text("# none\n")
@@ -494,7 +494,7 @@ sys.exit(1)
         status, body = self.request("GET", "/agents", token=web)
         self.assertEqual([(s["name"], [a["pane_id"] for a in s["agents"]])
                           for s in json.loads(body)["sessions"]], [("Other", ["w1:p2"])])
-        self.assertEqual(self.request("GET", "/agent", token=web)[0], 404)   # bridge-wide-only route
+        self.assertEqual(self.request("GET", "/agent", token=web)[0], 401)   # not on the client allowlist
 
     def test_client_key_never_sees_openbot_requests(self):
         import hashlib
@@ -585,6 +585,34 @@ sys.exit(1)
         handler = self.bridge.Handler.__new__(self.bridge.Handler)
         handler.client = "openwebui"
         self.assertFalse(handler.offers_send_file({"tools": [{"name": "send_file"}]}))
+
+    def test_client_keys_reach_only_listed_routes(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui * {hashlib.sha256(web.encode()).hexdigest()}\n")
+        logs = []
+        with patch.object(self.bridge.Handler, "log_message", lambda h, fmt, *a: logs.append(fmt % a)):
+            # Unlisted routes, existing and new: 401 to a client key, as before to OpenBot's own key.
+            self.assertEqual(self.request("GET", "/agent", token=web)[0], 401)
+            self.assertEqual(self.request("GET", "/agent")[0], 200)
+            self.assertEqual(self.request("GET", "/some-new-route", token=web)[0], 401)
+            self.assertEqual(self.request("GET", "/some-new-route")[0], 404)
+            self.assertEqual(self.request("POST", "/ag-ui", self.message("x"), token=web)[0], 401)
+            self.assertEqual(self.request("DELETE", "/agents", token=web)[0], 501)   # no such method at all
+            # Listed routes work.
+            self.assertEqual(self.request("GET", "/agents", token=web)[0], 200)
+            self.assertEqual(self.request("GET", "/attention", token=web)[0], 200)
+            self.assertEqual(self.request("GET", "/sessions/Main/agents/w3:p1/model", token=web)[0], 200)
+        self.assertIn("client=openwebui refused GET /some-new-route", logs)
+        self.assertIn("client=openwebui refused POST /ag-ui", logs)
+        allowed = self.bridge.client_route_allowed
+        self.assertTrue(allowed("GET", "/requests/" + "a" * 64))
+        self.assertFalse(allowed("GET", "/requests/abc"))
+        self.assertTrue(allowed("POST", "/sessions/Main/agents/w3:p1/ag-ui"))
+        self.assertFalse(allowed("POST", "/sessions/Main/agents/w3:p1/model"))
+        self.assertTrue(allowed("PUT", "/sessions/Main/agents/w3:p1/model"))
+        self.assertFalse(allowed("PUT", "/agents"))
+        self.assertFalse(allowed("GET", "/health/../agent"))
 
     def test_bind_host_policy(self):
         self.bridge.check_bind_host("127.0.0.1")
