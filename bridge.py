@@ -666,6 +666,158 @@ def image_file_type(data: bytes) -> tuple[str, str] | None:
     return None
 
 
+# ---------------------------------------------------------------------------------------------------
+# OpenBot 1.2+: files go back through OpenBot's own `send_file` tool (this line has no file route).
+# A server that offers it lists `send_file` in the run's `tools`. Every file in the turn's outbox,
+# pictures included, then goes back as an AG-UI tool call before RUN_FINISHED, instead of the inline
+# data-URI screenshot. OpenBot runs the tool and starts a CONTINUATION RUN carrying only the results;
+# the gateway answers it itself and never types it into the pane (`send_file_continuation`). Without
+# `send_file` in the tools (OpenBot 1.0.x) the inline screenshot path is unchanged.
+# ---------------------------------------------------------------------------------------------------
+SEND_FILE = "send_file"
+SEND_FILE_MAX_FILES = 4
+SEND_FILE_MAX_BYTES = 25 * 1024 * 1024
+SEND_FILE_MAX_TOTAL = 50 * 1024 * 1024
+_SEND_FILE_RESERVED = {"browser.json"}
+_PRIVATE_KEY_RE = re.compile(rb"-----BEGIN ((RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----")
+
+
+def offers_send_file(body: dict) -> bool:
+    """True when this run's server offers its `send_file` tool (OpenBot 1.2+)."""
+    tools = body.get("tools") if isinstance(body, dict) else None
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("name") == SEND_FILE for tool in tools)
+
+
+def _tool_call_name(call: dict) -> str | None:
+    function = call.get("function") if isinstance(call, dict) else None
+    if isinstance(function, dict) and isinstance(function.get("name"), str):
+        return function["name"]
+    name = call.get("name") if isinstance(call, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def send_file_continuation(body: dict) -> list[dict] | None:
+    """The `send_file` results when this run is OpenBot's continuation after our calls, else None.
+    Strict: the run must end with tool results, every one for a `send_file` call of the assistant
+    message before them. A person's message last, or another tool, is an ordinary run."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(messages, list) or not messages:
+        return None
+    trailing: list[dict] = []
+    index = len(messages) - 1
+    while index >= 0 and isinstance(messages[index], dict) and messages[index].get("role") == "tool":
+        trailing.insert(0, messages[index])
+        index -= 1
+    if not trailing or index < 0 or not isinstance(messages[index], dict):
+        return None
+    caller = messages[index]
+    if caller.get("role") != "assistant":
+        return None
+    calls = {call.get("id"): _tool_call_name(call) for call in caller.get("toolCalls") or []
+             if isinstance(call, dict)}
+    if not calls or any(name != SEND_FILE for name in calls.values()):
+        return None
+    results = []
+    for message in trailing:
+        if calls.get(message.get("toolCallId")) != SEND_FILE:
+            return None
+        content = message.get("content")
+        try:
+            parsed = json.loads(content) if isinstance(content, str) else content
+        except ValueError:
+            parsed = None
+        results.append(parsed if isinstance(parsed, dict) else {"ok": False, "error": "unreadable result"})
+    return results
+
+
+def send_file_continuation_text(results: list[dict]) -> str:
+    notes = []
+    for result in results:
+        if result.get("ok") is True:
+            continue
+        file = result.get("file") if isinstance(result.get("file"), dict) else {}
+        name = file.get("name") or result.get("name") or "a file"
+        notes.append(f"- {name}: {str(result.get('error') or result.get('message') or 'OpenBot refused it')[:200]}")
+    return "Not attached:\n" + "\n".join(notes) if notes else ""
+
+
+def _looks_like_credential(name: str) -> bool:
+    base = name.lower().rsplit("/", 1)[-1]
+    return (base.startswith(".env") or base in ("auth.json", "credentials.json", ".netrc", ".pgpass")
+            or base.endswith((".pem", ".key", ".p12", ".pfx"))
+            or re.fullmatch(r"id_(rsa|dsa|ecdsa|ed25519)(\.pub)?", base) is not None
+            or "keybox" in base or "bridge.token" in base)
+
+
+def collect_for_send_file(reply: str, outbox: Path) -> tuple[str, list[tuple[str, bytes]]]:
+    """Files to hand back with `send_file`: regular files only (no links, no hard links), no
+    credential-like names or private keys, at most 4 of 25 MB each and 50 MB in all. Legacy
+    OPENBOT_IMAGE lines are removed. The reply gets a note for any file refused here."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    outbox_fd = os.open(outbox, flags)
+    files: list[tuple[str, bytes]] = []
+    notes: list[str] = []
+    try:
+        if outbox.is_symlink() or outbox.parent.is_symlink():
+            raise RuntimeError("Reply file directory is unsafe")
+        with os.scandir(outbox_fd) as entries:
+            names = sorted(entry.name for entry in entries
+                           if not entry.name.startswith(".") and not entry.name.endswith(".tmp")
+                           and entry.name not in _SEND_FILE_RESERVED)
+        total = 0
+        for name in names:
+            if len(files) >= SEND_FILE_MAX_FILES:
+                notes.append(f"{name}: a reply can carry at most {SEND_FILE_MAX_FILES} files")
+                continue
+            try:
+                if "/" in name or "\n" in name or "\r" in name or len(name) > 255:
+                    raise ValueError("unsafe file name")
+                if _looks_like_credential(name):
+                    raise ValueError("looks like a credential")
+                fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=outbox_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("not a regular file")
+                    if info.st_nlink > 1:
+                        raise ValueError("hard links are not sent")
+                    if not 0 < info.st_size <= SEND_FILE_MAX_BYTES:
+                        raise ValueError("empty or larger than 25 MB")
+                    data = handle.read(SEND_FILE_MAX_BYTES + 1)
+                if not 0 < len(data) <= SEND_FILE_MAX_BYTES:
+                    raise ValueError("empty or larger than 25 MB")
+                if _PRIVATE_KEY_RE.search(data[: 64 * 1024]):
+                    raise ValueError("contains a private key")
+                if total + len(data) > SEND_FILE_MAX_TOTAL:
+                    raise ValueError("the reply's files would pass 50 MB")
+            except (OSError, ValueError) as error:
+                notes.append(f"{name}: {error}")
+                continue
+            total += len(data)
+            files.append((name, data))
+    finally:
+        os.close(outbox_fd)
+    reply = OUTBOUND_IMAGE_RE.sub("", reply).strip()
+    if notes:
+        reply = (reply + "\n\n" if reply else "") + "Not attached:\n" + "\n".join(f"- {note}" for note in notes)
+    return reply, files
+
+
+def send_file_events(files: list[tuple[str, bytes]]) -> list[dict]:
+    """One AG-UI tool call per file, for OpenBot's `send_file` (contents base64, any type)."""
+    events: list[dict] = []
+    parent = str(uuid.uuid4())
+    for name, data in files:
+        call = "call_" + uuid.uuid4().hex[:24]
+        events.append({"type": "TOOL_CALL_START", "toolCallId": call, "toolCallName": SEND_FILE,
+                       "parentMessageId": parent})
+        events.append({"type": "TOOL_CALL_ARGS", "toolCallId": call, "delta": json.dumps(
+            {"name": name, "content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})})
+        events.append({"type": "TOOL_CALL_END", "toolCallId": call})
+    return events
+
+
 def persist_reply_images(reply: str, outbox: Path) -> str:
     """Automatically attach images placed in this request's private outbox.
 
@@ -1110,14 +1262,31 @@ class Handler(BaseHTTPRequestHandler):
                                    "value": {"state": state}})
 
     def send_reply(self, msg_id: str, thread_id: str, run_id: str,
-                   response: str) -> None:
+                   response: str, files: list | None = None) -> None:
         self.send_event({"type": "TEXT_MESSAGE_START", "messageId": msg_id,
                          "role": "assistant"})
         self.send_event({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id,
                          "delta": response})
         self.send_event({"type": "TEXT_MESSAGE_END", "messageId": msg_id})
+        # OpenBot 1.2+: the reply's files as its send_file calls, before the run ends.
+        for event in send_file_events(files or []):
+            self.send_event(event)
         self.send_event({"type": "RUN_FINISHED", "threadId": thread_id,
                          "runId": run_id})
+
+    def answer_send_file_continuation(self, body: dict, results: list[dict]) -> None:
+        """OpenBot's run after our send_file calls carries only their results. Answered here: no ledger
+        row, no prompt, nothing typed into the pane. Text only when a file was refused."""
+        thread_id = str(body.get("threadId") or uuid.uuid4())
+        run_id = str(body.get("runId") or uuid.uuid4())
+        self.log_message("send_file continuation answered here: files=%d refused=%d", len(results),
+                         sum(1 for result in results if result.get("ok") is not True))
+        self.start_stream(thread_id, run_id)
+        text = send_file_continuation_text(results)
+        if text:
+            self.send_reply(str(uuid.uuid4()), thread_id, run_id, text)
+        else:
+            self.send_event({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 
     @staticmethod
     def read_activity(session: str, pane_id: str) -> tuple[str, int] | None:
@@ -1351,6 +1520,11 @@ class Handler(BaseHTTPRequestHandler):
             # Key names, field types and lengths only; no user content or tokens.
             self.log_message("AGUI request shape: %s",
                              json.dumps(redacted_request_shape(body), separators=(",", ":")))
+            # OpenBot's bookkeeping after our send_file calls: answered here, never typed into the pane.
+            continuation = send_file_continuation(body)
+            if continuation is not None:
+                self.answer_send_file_continuation(body, continuation)
+                return
             user_text, attachments = parse_user_message(body)
             if "\x00" in user_text:
                 self.json_response(400, {
@@ -1562,11 +1736,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
-            response = persist_reply_images(response, outbox)
+            outgoing: list = []
+            if offers_send_file(body):
+                # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
+                response, outgoing = collect_for_send_file(response, outbox)
+            else:
+                response = persist_reply_images(response, outbox)
             if LEDGER:
                 LEDGER.finish(request_key, response)
                 ledger_reserved = False
-            self.send_reply(msg_id, thread_id, run_id, response)
+            self.send_reply(msg_id, thread_id, run_id, response, outgoing)
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             # A protocol run failure is not proof the Herdr prompt was not sent.
             if ledger_reserved and LEDGER:
