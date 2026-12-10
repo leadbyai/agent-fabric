@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -107,6 +108,10 @@ OUTBOUND_IMAGE_RE = re.compile(r"(?m)^[ \t]*OPENBOT_IMAGE:[^\r\n]*$")
 OUTBOUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ARTIFACT_RE = re.compile(r"/artifacts/([A-Za-z0-9_-]{32,64})\.(png|jpg|webp)\Z")
 
+
+# The drain after an over-limit body: at most this long, and at most this many bytes, then the connection closes.
+DRAIN_SECONDS = 30.0
+DRAIN_MAX_BYTES = 1024 * 1024 * 1024
 
 def top_level_id(head: bytes, tail: bytes, key: str) -> str | None:
     """`"key": "value"` at the top level of a JSON body seen only in part: the first one in the head before
@@ -1034,12 +1039,17 @@ class Handler(BaseHTTPRequestHandler):
         declared = self.headers.get("Content-Length")
         drained = len(head)
         if declared and declared.isdigit():
-            left = int(declared) - len(head)
-            deadline = time.monotonic() + 30
+            # Bounded in time AND bytes: read1 returns what has arrived (never waits for a full MB), the socket
+            # timeout follows the time left, so a slow trickle can't hold this thread past the deadline.
+            left = min(int(declared) - len(head), DRAIN_MAX_BYTES)
+            deadline = time.monotonic() + DRAIN_SECONDS
             try:
-                self.connection.settimeout(5)
-                while left > 0 and time.monotonic() < deadline:
-                    chunk = self.rfile.read(min(left, 1 << 20))
+                while left > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self.connection.settimeout(min(5.0, remaining))
+                    chunk = self.rfile.read1(min(left, 1 << 20))
                     if not chunk:
                         break
                     left -= len(chunk)
@@ -1047,6 +1057,10 @@ class Handler(BaseHTTPRequestHandler):
                     tail = (tail + chunk)[-65536:]
             except OSError:
                 pass
+        # The x-openbot-* headers come from any holder of this gateway's bearer, not only the companion. They
+        # only LABEL this answer on this same connection (cut to 200 characters, JSON-escaped by send_event).
+        # They must never drive routing, the ledger or anything else, unless trust is limited to
+        # companion-only route tokens.
         ids = {}
         for key, header in (("threadId", "X-OpenBot-Thread-Id"), ("runId", "X-OpenBot-Run-Id")):
             value = (self.headers.get(header) or "").strip()
@@ -1058,6 +1072,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_reply(str(uuid.uuid4()), ids["threadId"], ids["runId"],
                         "This chat has too many files in it for me to continue here. "
                         "Please start a new chat with me, and I'll pick up from there.")
+        # A lingering close, as web servers do: finish writing, half-close, and read on briefly, so a client
+        # still sending (a trickle past the drain deadline) gets this answer and a FIN, not a reset that
+        # would throw the answer away.
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            linger_until = time.monotonic() + 2.0
+            while (remaining := linger_until - time.monotonic()) > 0:
+                self.connection.settimeout(min(0.5, remaining))
+                if not self.rfile.read1(65536):
+                    break
+        except OSError:
+            pass
 
     def read_request_body(self) -> bytes:
         """Read bounded JSON bodies using Content-Length or HTTP chunked framing."""
@@ -1106,7 +1133,12 @@ class Handler(BaseHTTPRequestHandler):
         if size > MAX_BODY:
             error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
             # The head of the body names the run (OpenBot sends threadId and runId first); the rest is never read.
-            error.head = self.rfile.read(min(size, 65536))
+            try:
+                # Whatever has arrived, up to 64 KB (read1 never waits for all of it); the drain reads the rest.
+                self.connection.settimeout(5)
+                error.head = self.rfile.read1(min(size, 65536))
+            except OSError:
+                error.head = b""
             raise error
         if size <= 0:
             raise ValueError("Invalid request size")
