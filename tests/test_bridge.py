@@ -698,6 +698,41 @@ sys.exit(1)
         status, data = self.request("POST", "/ag-ui", body)
         self.assertIn("deck.pptx: too big", data)
 
+    # ---- re-review follow-ups ------------------------------------------------------------------
+    def test_an_over_limit_body_is_answered_in_the_chat_before_the_pane(self):
+        log = self.herdr_log()
+        self.bridge.MAX_BODY = 4096
+        body = {"threadId": "t-big", "runId": "r-big", "messages": [{"id": "m1", "role": "user", "content": "x" * 10_000}]}
+        status, data = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        events = self.sse_events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-big", "runId": "r-big"})
+        self.assertIn("too many files", "".join(e.get("delta", "") for e in events))
+        self.assertEqual(log, [], "nothing reaches Herdr")
+
+    def test_history_tool_call_arguments_are_let_go(self):
+        body = json.loads((self.FIXTURES / "next-turn-after-send-file.json").read_text())["body"]
+        body["messages"][3]["toolCalls"][0]["function"]["arguments"] = json.dumps({"name": "big.pdf", "content": "A" * 5000})
+        freed = self.bridge.agent_files.blank_tool_call_arguments(body)
+        self.assertGreater(freed, 5000)
+        self.assertEqual(body["messages"][3]["toolCalls"][0]["function"]["arguments"], "")
+        status, data = self.request("POST", "/ag-ui", {**self.message("hello after files"), "tools": [self.SEND_FILE_TOOL]})
+        self.assertEqual(status, 200)
+
+    def test_the_prompt_states_the_limits_of_the_mode(self):
+        self.request("POST", "/ag-ui", {**self.message("Make the narration"), "tools": [self.SEND_FILE_TOOL]})
+        self.assertIn("8 MB each and 24 MB in all", self.prompts[-1][2])
+        self.request("POST", "/ag-ui", self.message("Make the narration"))
+        self.assertIn("25 MB each", self.prompts[-1][2])
+
+    def test_an_io_error_before_the_stream_starts_is_a_json_503(self):
+        def boom(*args, **kwargs):
+            raise PermissionError("could not start the stream")
+        with patch.object(self.bridge.Handler, "start_stream", boom):
+            status, data = self.request("POST", "/ag-ui", self.message("Create a screenshot"))
+        self.assertEqual(status, 503, data)
+        self.assertIn("could not be finished", json.loads(data)["error"])
+
     def test_screenshot_is_auto_attached_without_marker_over_agui(self):
         status, body = self.request("POST", "/ag-ui",
                                     self.message("Create a screenshot without marker"))
@@ -774,8 +809,10 @@ sys.exit(1)
         try:
             self.bridge.MAX_BODY = 100
             status, body = self.request("POST", "/ag-ui", self.message("A" * 500))
-            self.assertEqual(status, 413)
-            self.assertEqual(json.loads(body)["code"], "request_too_large")
+            # Since the send_file follow-up: answered in the chat (start a new chat), never a 413 the
+            # person can't act on, and never a prompt.
+            self.assertEqual(status, 200)
+            self.assertIn("too many files", body)
             self.assertEqual(self.prompts, [])
         finally:
             self.bridge.MAX_BODY = original_limit
