@@ -74,12 +74,13 @@ def looks_like_credential(name: str) -> bool:
     )
 
 
-def deliverable_names(outbox_fd: int) -> list[str]:
-    """Outbox entries this module handles: not images, not gateway files, not hidden."""
+def deliverable_names(outbox_fd: int, *, images: bool = False) -> list[str]:
+    """Outbox entries this module handles: not gateway files, not hidden, and not images unless asked
+    (the file route leaves images to the gateway's own picture path; `send_file` takes them too)."""
     with os.scandir(outbox_fd) as entries:
         names = sorted(entry.name for entry in entries)
     return [name for name in names
-            if Path(name).suffix.lower() not in IMAGE_EXTENSIONS
+            if (images or Path(name).suffix.lower() not in IMAGE_EXTENSIONS)
             and name not in RESERVED and not name.startswith(".") and not name.endswith(".tmp")]
 
 
@@ -188,3 +189,140 @@ def deliver_files(reply: str, outbox: Path, *, url: str | None, credential: str 
     if links:
         parts.append("\n".join(links))
     return "\n\n".join(parts)
+
+
+# ---------------------------------------------------------------------------------------------------
+# OpenBot 1.2+: files go back through OpenBot's own `send_file` tool, not the file route above.
+#
+# A server that offers `send_file` lists it in the run's `tools`. The gateway then hands each file in
+# the reply folder back as an AG-UI tool call (TOOL_CALL_START/ARGS/END, `{name, content, encoding}`)
+# before RUN_FINISHED. OpenBot runs the tool itself (it checks the bytes as it checks an upload and
+# stores the file in the conversation, groups included) and then starts a CONTINUATION RUN whose last
+# messages are the tool's results. That run is OpenBot's bookkeeping, not something the person said:
+# the gateway answers it itself and never passes it to the agent or a terminal pane
+# (`send_file_continuation`). A server that does not offer `send_file` (1.0.x) keeps the file route.
+# Only `send_file` ever goes out as a real tool call; the agent's own steps stay CUSTOM events.
+# ---------------------------------------------------------------------------------------------------
+
+SEND_FILE = "send_file"
+
+
+def offers_send_file(body: dict) -> bool:
+    """True when this run's server offers its `send_file` tool (OpenBot 1.2+)."""
+    tools = body.get("tools") if isinstance(body, dict) else None
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("name") == SEND_FILE for tool in tools)
+
+
+def _call_name(call: dict) -> str | None:
+    function = call.get("function") if isinstance(call, dict) else None
+    if isinstance(function, dict) and isinstance(function.get("name"), str):
+        return function["name"]
+    name = call.get("name") if isinstance(call, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def send_file_continuation(body: dict) -> list[dict] | None:
+    """The `send_file` results when this run is OpenBot's continuation after our calls, else None.
+
+    A continuation ends with one or more `tool` messages, every one of them the result of a
+    `send_file` call made by the assistant message before them. Anything else (a person's message
+    last, a result for some other tool) is an ordinary run and is handled as one."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(messages, list) or not messages:
+        return None
+    trailing: list[dict] = []
+    index = len(messages) - 1
+    while index >= 0 and isinstance(messages[index], dict) and messages[index].get("role") == "tool":
+        trailing.insert(0, messages[index])
+        index -= 1
+    if not trailing or index < 0 or not isinstance(messages[index], dict):
+        return None
+    caller = messages[index]
+    if caller.get("role") != "assistant":
+        return None
+    calls = {call.get("id"): _call_name(call) for call in caller.get("toolCalls") or []
+             if isinstance(call, dict)}
+    if not calls or any(name != SEND_FILE for name in calls.values()):
+        return None
+    results = []
+    for message in trailing:
+        if calls.get(message.get("toolCallId")) != SEND_FILE:
+            return None
+        content = message.get("content")
+        try:
+            parsed = json.loads(content) if isinstance(content, str) else content
+        except ValueError:
+            parsed = None
+        results.append(parsed if isinstance(parsed, dict) else {"ok": False, "error": "unreadable result"})
+    return results
+
+
+def continuation_text(results: list[dict]) -> str:
+    """What the gateway says in the continuation: nothing when every file arrived (OpenBot already
+    draws each file's card), otherwise which files didn't and why."""
+    notes = []
+    for result in results:
+        if result.get("ok") is True:
+            continue
+        file = result.get("file") if isinstance(result.get("file"), dict) else {}
+        name = file.get("name") or result.get("name") or "a file"
+        reason = result.get("error") or result.get("message") or "OpenBot refused it"
+        notes.append(f"- {name}: {str(reason)[:200]}")
+    return "Not attached:\n" + "\n".join(notes) if notes else ""
+
+
+@dataclass
+class Outgoing:
+    name: str
+    data: bytes
+
+
+def collect_for_send_file(reply: str, outbox: Path, *, log: Callable[[str], None]) -> tuple[str, list[Outgoing]]:
+    """The files to hand back with `send_file`, read with the same rules as the file route (pictures
+    included: nothing else reads them on a send_file server), and the reply with a note for any
+    file refused here."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    outbox_fd = os.open(outbox, flags)
+    files: list[Outgoing] = []
+    notes: list[str] = []
+    try:
+        if outbox.is_symlink() or outbox.parent.is_symlink():
+            raise RuntimeError("Reply file directory is unsafe")
+        total = 0
+        for name in deliverable_names(outbox_fd, images=True):
+            if len(files) >= MAX_FILES:
+                notes.append(f"{name}: a reply can carry at most {MAX_FILES} files")
+                continue
+            try:
+                data = read_safely(outbox_fd, name)
+                if total + len(data) > MAX_TOTAL_BYTES:
+                    raise ValueError("the reply's files would pass 50 MB")
+            except (OSError, ValueError) as error:
+                notes.append(f"{name}: {error}")
+                log(f"agent file refused name={json.dumps(name)} reason={error}")
+                continue
+            total += len(data)
+            files.append(Outgoing(name, data))
+            log(f"agent file to send_file name={json.dumps(name)} bytes={len(data)} "
+                f"sha256={hashlib.sha256(data).hexdigest()}")
+    finally:
+        os.close(outbox_fd)
+    if notes:
+        reply = (reply.rstrip() + "\n\n" if reply.strip() else "") + "Not attached:\n" + "\n".join(
+            f"- {note}" for note in notes)
+    return reply, files
+
+
+def send_file_events(files: list[Outgoing], new_id: Callable[[], str]) -> list[dict]:
+    """One AG-UI tool call per file, for OpenBot's `send_file` (contents base64, any type)."""
+    events: list[dict] = []
+    parent = new_id()
+    for item in files:
+        call = "call_" + new_id().replace("-", "")[:24]
+        events.append({"type": "TOOL_CALL_START", "toolCallId": call, "toolCallName": SEND_FILE,
+                       "parentMessageId": parent})
+        events.append({"type": "TOOL_CALL_ARGS", "toolCallId": call, "delta": json.dumps({
+            "name": item.name, "content": base64.b64encode(item.data).decode("ascii"), "encoding": "base64"})})
+        events.append({"type": "TOOL_CALL_END", "toolCallId": call})
+    return events

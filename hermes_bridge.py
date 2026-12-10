@@ -598,14 +598,21 @@ class HermesHandler(bridge.Handler):
             self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
             return
         name = match.group(1)
+        continuation = None
         try:
             body = json.loads(self.read_request_body())
-            text, attachments = bridge.parse_user_message(body)
+            # OpenBot's own bookkeeping after our send_file calls: answered here, never sent to Hermes.
+            continuation = agent_files.send_file_continuation(body)
+            if continuation is None:
+                text, attachments = bridge.parse_user_message(body)
         except bridge.PayloadTooLarge as exc:
             self.json_response(413, {"error": str(exc), "code": "request_too_large"})
             return
         except (ValueError, json.JSONDecodeError, TypeError, TimeoutError) as exc:
             self.json_response(400, {"error": str(exc)})
+            return
+        if continuation is not None:
+            self.answer_send_file_continuation(body, continuation)
             return
         media_root = self.config.get("media_root")
         if len(attachments) > bridge.MAX_FILES:
@@ -660,7 +667,10 @@ class HermesHandler(bridge.Handler):
         forwarded = body.get("forwardedProps")
         assertion = forwarded.get("openbotRun") if isinstance(forwarded, dict) else None
         reply_box = None
-        if self.config.get("files_url") and isinstance(assertion, str) and assertion:
+        # OpenBot 1.2+ offers send_file: files go back as tool calls. Otherwise the 1.0.x file route.
+        use_send_file = agent_files.offers_send_file(body)
+        outgoing: list[agent_files.Outgoing] = []
+        if use_send_file or (self.config.get("files_url") and isinstance(assertion, str) and assertion):
             reply_box = (self.connector.profile_home(name) / ".openbot-outbox"
                          / stable_id("reply", endpoint.profile_id, thread_id, run_id, length=24))
             try:
@@ -676,6 +686,15 @@ class HermesHandler(bridge.Handler):
 
         def finish(reply: str) -> str:
             if reply_box is None:
+                return reply
+            if use_send_file:
+                try:
+                    reply, files = agent_files.collect_for_send_file(
+                        reply, reply_box, log=lambda line: self.log_message("%s request=%s", line, key[:12]))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.log_message("Reply files failed: %s", type(exc).__name__)
+                    return reply.rstrip() + "\n\nNot attached: the files could not be read."
+                outgoing.extend(files)
                 return reply
             try:
                 return agent_files.deliver_files(
@@ -732,7 +751,24 @@ class HermesHandler(bridge.Handler):
             if reply_box is not None:
                 shutil.rmtree(reply_box, ignore_errors=True)
         self.ledger.finish(key, reply)
+        # The files, as OpenBot's send_file calls, before the run ends (OpenBot runs the tool).
+        for event in agent_files.send_file_events(outgoing, lambda: str(uuid.uuid4())):
+            emit(event)
         emit({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
+
+    def answer_send_file_continuation(self, body: dict, results: list[dict]) -> None:
+        """OpenBot's run after our send_file calls carries only their results. It is answered here:
+        no ledger row, no session, nothing submitted to Hermes. Text only when a file was refused."""
+        thread_id = str(body.get("threadId") or uuid.uuid4())
+        run_id = str(body.get("runId") or uuid.uuid4())
+        self.log_message("send_file continuation answered here: files=%d refused=%d", len(results),
+                         sum(1 for result in results if result.get("ok") is not True))
+        self.start_stream(thread_id, run_id)
+        text = agent_files.continuation_text(results)
+        if text:
+            self.send_reply(str(uuid.uuid4()), thread_id, run_id, text)
+        else:
+            self.send_event({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 
 
 def main() -> None:

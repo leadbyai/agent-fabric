@@ -705,5 +705,132 @@ class ReplyFilesTests(unittest.TestCase):
         self.assertFalse(ok("https://openbot.example.test/api/agent-fabric/attachments?x=1"))
 
 
+class SendFileTests(ReplyFilesTests):
+    """OpenBot 1.2+: files go back through OpenBot's own send_file tool, and OpenBot's continuation run
+    after those calls is answered here, never passed to Hermes."""
+
+    SEND_FILE_TOOL = {"name": "send_file", "description": "Send a file", "parameters": {"type": "object"}}
+
+    def post_body(self, body):
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+        conn.request("POST", "/profiles/pilot/ag-ui", json.dumps(body),
+                     {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        return response.status, response.read().decode()
+
+    def run_offering_send_file(self, run="r-files", forwarded=None):
+        return self.post_body({
+            "threadId": "t-files", "runId": run, "forwardedProps": forwarded or {"openbotRun": "signed-run"},
+            "tools": [self.SEND_FILE_TOOL],
+            "messages": [{"id": "m1", "role": "user", "content": "send me the picture"}]})
+
+    def test_files_go_back_as_send_file_calls_before_the_run_ends(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"x" * 64
+        self.script_saving({"chart.png": png, "notes.pdf": b"%PDF-1.7 test"})
+        status, data = self.run_offering_send_file()
+        self.assertEqual(status, 200)
+        events = HermesBridgeTests.events(data)
+        types = [e["type"] for e in events]
+        self.assertEqual(self.sent, [], "the 1.0.x file route is not used on a send_file server")
+        starts = [e for e in events if e["type"] == "TOOL_CALL_START"]
+        self.assertEqual([e["toolCallName"] for e in starts], ["send_file", "send_file"])
+        args = {}
+        for e in events:
+            if e["type"] == "TOOL_CALL_ARGS":
+                parsed = json.loads(e["delta"])
+                args[parsed["name"]] = parsed
+        self.assertEqual(set(args), {"chart.png", "notes.pdf"}, "pictures included: nothing else reads them")
+        self.assertEqual(base64.b64decode(args["chart.png"]["content"]), png)
+        self.assertEqual(args["notes.pdf"]["encoding"], "base64")
+        self.assertLess(types.index("TOOL_CALL_START"), types.index("RUN_FINISHED"))
+        self.assertLess(types.index("TEXT_MESSAGE_END"), types.index("TOOL_CALL_START"))
+        self.assertEqual(types[-1], "RUN_FINISHED")
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertEqual(text, "Here it is.", "no link lines: OpenBot draws each file's card")
+        self.assertFalse(any((self.home / "pilot" / ".openbot-outbox").iterdir()), "folder removed after the run")
+
+    def test_send_file_works_without_the_old_file_route_configured(self):
+        self.server.RequestHandlerClass.config = {**self.server.RequestHandlerClass.config, "files_url": ""}
+        self.script_saving({"notes.pdf": b"%PDF-1.7 test"})
+        status, data = self.run_offering_send_file()
+        self.assertEqual(status, 200)
+        self.assertIn("TOOL_CALL_START", data)
+
+    def test_refused_files_are_named_in_the_reply_and_never_sent(self):
+        self.script_saving({".env": b"A=1", "key.txt": b"-----BEGIN PRIVATE KEY-----\nx", "ok.txt": b"fine"})
+        status, data = self.run_offering_send_file()
+        events = HermesBridgeTests.events(data)
+        names = [json.loads(e["delta"])["name"] for e in events if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual(names, ["ok.txt"])
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("key.txt: contains a private key", text)
+
+    def test_without_send_file_in_tools_the_old_route_is_used(self):
+        self.script_saving({"resume.pdf": b"%PDF-1.7 test"})
+        status, data = self.post({"openbotRun": "signed-run"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("TOOL_CALL", data)
+        self.assertEqual(self.sent[0][3], "resume.pdf")
+
+    def continuation_body(self, results, run="r-cont"):
+        calls = [{"id": f"call_{i}", "type": "function",
+                  "function": {"name": "send_file", "arguments": "{}"}} for i in range(len(results))]
+        return {"threadId": "t-files", "runId": run, "tools": [self.SEND_FILE_TOOL],
+                "forwardedProps": {"openbotRun": "signed-run-2"},
+                "messages": [{"id": "m1", "role": "user", "content": "send me the picture"},
+                             {"id": "a1", "role": "assistant", "content": "Here it is.", "toolCalls": calls}]
+                + [{"id": f"t{i}", "role": "tool", "toolCallId": f"call_{i}", "content": json.dumps(r)}
+                   for i, r in enumerate(results)]}
+
+    def test_the_continuation_never_reaches_hermes(self):
+        self.script_saving({"chart.png": b"\x89PNG\r\n\x1a\n" + b"x" * 64})
+        self.run_offering_send_file()
+        calls_before = list(self.gateway.calls)
+        inputs_before = set(self.gateway.inputs)
+        ok = {"ok": True, "file": {"attachmentId": "a" * 36, "name": "chart.png", "mimeType": "image/png"}}
+        status, data = self.post_body(self.continuation_body([ok]))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gateway.calls, calls_before, "no RPC at all: no session, no prompt.submit")
+        self.assertEqual(self.gateway.inputs, inputs_before)
+        self.assertEqual(self.gateway.sessions["S1"][-1].count("send me the picture"), 1)
+        self.assertEqual(len(self.gateway.sessions["S1"]), 1, "Hermes heard the person's message once")
+        self.assertIsNone(self.ledger.get(
+            hermes_bridge.RequestLedger.key(PROFILE_ID, "hermes", "t-files", "r-cont")), "no ledger row")
+        types = [e["type"] for e in HermesBridgeTests.events(data)]
+        self.assertEqual(types, ["RUN_STARTED", "RUN_FINISHED"], "nothing to say when every file arrived")
+
+    def test_a_refused_file_is_said_in_the_continuation_still_without_hermes(self):
+        refused = {"ok": False, "error": "notes.exe can't be sent.", "name": "notes.exe"}
+        status, data = self.post_body(self.continuation_body([refused]))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gateway.calls, [], "no RPC at all")
+        text = "".join(e.get("delta", "") for e in HermesBridgeTests.events(data)
+                       if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("notes.exe", text)
+
+    def test_continuation_detection_is_strict(self):
+        detect = hermes_bridge.agent_files.send_file_continuation
+        ok = {"ok": True}
+        self.assertIsNotNone(detect(self.continuation_body([ok, ok])))
+        person_last = self.continuation_body([ok])
+        person_last["messages"].append({"id": "m2", "role": "user", "content": "and another"})
+        self.assertIsNone(detect(person_last), "a person's message after the results is a real turn")
+        other_tool = self.continuation_body([ok])
+        other_tool["messages"][1]["toolCalls"][0]["function"]["name"] = "generate_image"
+        self.assertIsNone(detect(other_tool))
+        mixed = self.continuation_body([ok, ok])
+        mixed["messages"][1]["toolCalls"][1]["function"]["name"] = "askChoice"
+        self.assertIsNone(detect(mixed))
+        stray = self.continuation_body([ok])
+        stray["messages"][-1]["toolCallId"] = "call_unknown"
+        self.assertIsNone(detect(stray))
+        flat = self.continuation_body([ok])
+        flat["messages"][1]["toolCalls"] = [{"id": "call_0", "name": "send_file"}]
+        self.assertIsNotNone(detect(flat), "the call may name its tool at the top level")
+        self.assertIsNone(detect({"messages": [{"role": "tool", "toolCallId": "x", "content": "{}"}]}))
+        self.assertFalse(hermes_bridge.agent_files.offers_send_file({"tools": [{"name": "askChoice"}]}))
+        self.assertTrue(hermes_bridge.agent_files.offers_send_file({"tools": [{"name": "send_file"}]}))
+
+
 if __name__ == "__main__":
     unittest.main()
