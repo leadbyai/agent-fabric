@@ -686,7 +686,9 @@ class HermesHandler(bridge.Handler):
         finally:
             if outbox is not None:
                 shutil.rmtree(outbox, ignore_errors=True)
-        self.ledger.finish(key, reply)
+        # A replay of this run (a retry after a dropped connection) gets the text only, so the ledger's copy
+        # says which files went with it.
+        self.ledger.finish(key, reply + agent_files.replay_note([item.name for item in outgoing]))
         # The files, as OpenBot's send_file calls, before the run ends (OpenBot runs the tool).
         for event in agent_files.send_file_events(outgoing, lambda: str(uuid.uuid4())):
             emit(event)
