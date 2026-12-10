@@ -786,5 +786,34 @@ class SendFileTests(ReplyFilesTests):
         self.assertIn("Files sent with this reply: chart.png", text)
 
 
+class FollowUpTests(SendFileTests):
+    """Review follow-ups after #54: over-limit bodies, prompts by mode."""
+
+    def test_an_over_limit_body_is_answered_in_the_chat_never_413(self):
+        import bridge as bridge_module
+        original = bridge_module.MAX_BODY
+        bridge_module.MAX_BODY = 4096
+        self.addCleanup(setattr, bridge_module, "MAX_BODY", original)
+        body = {"threadId": "t-big", "runId": "r-big", "tools": [self.SEND_FILE_TOOL],
+                "messages": [{"id": "m1", "role": "user", "content": "x" * 10_000}]}
+        status, data = self.post_body(body)
+        self.assertEqual(status, 200)
+        events = HermesBridgeTests.events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-big", "runId": "r-big"})
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("too many files", text)
+        self.assertEqual(self.gateway.calls, [], "nothing reaches Hermes")
+
+    def test_prompt_limits_follow_the_mode(self):
+        self.script_saving({})
+        self.run_offering_send_file(run="r-mode-1")
+        sendfile_prompt = self.gateway.sessions["S1"][-1]
+        self.assertIn("8 MB each and 24 MB in all", sendfile_prompt)
+        self.assertIn("pictures and screenshots too", sendfile_prompt)
+        self.post({"openbotRun": "signed-run"})
+        old_prompt = [t for texts in self.gateway.sessions.values() for t in texts][-1]
+        self.assertIn("4 files of 25 MB each", old_prompt)
+
 if __name__ == "__main__":
     unittest.main()
