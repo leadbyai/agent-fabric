@@ -81,7 +81,9 @@ GLOBAL_SLOTS = threading.BoundedSemaphore(8)
 WAITING_SLOTS = threading.BoundedSemaphore(64)
 # OpenBot may inline up to 32 MiB of recent attachments; base64 plus history
 # makes a full AG-UI request larger than those original bytes.
-MAX_BODY = 64 * 1024 * 1024
+# OpenBot 1.2+ replays each send_file call's arguments (the picture's base64) in every later turn of a
+# conversation, so a turn's body grows with the pictures sent before it.
+MAX_BODY = 192 * 1024 * 1024
 # The Herdr CLI prompt is an OS argument. Longer text is saved as a private
 # file for the agent to read, rather than being rejected or truncated.
 MAX_PROMPT_BYTES = 64 * 1024
@@ -666,6 +668,195 @@ def image_file_type(data: bytes) -> tuple[str, str] | None:
     return None
 
 
+# ---------------------------------------------------------------------------------------------------
+# OpenBot 1.2+: pictures go back through OpenBot's own `send_file` tool (this line has no file route).
+# A server that offers it lists `send_file` in the run's `tools`. The pictures in the turn's outbox (the
+# only files this line's prompt asks the agent for) then go back as AG-UI tool calls before
+# RUN_FINISHED, instead of inline data-URI screenshots. OpenBot runs the tool and starts a CONTINUATION
+# RUN (same runId) carrying the results; the gateway answers it right after the auth and scope checks,
+# before the pane is looked up, and never types it into the pane. Without `send_file` in the tools
+# (OpenBot 1.0.x) the inline screenshot path is unchanged.
+# ---------------------------------------------------------------------------------------------------
+SEND_FILE_MAX_FILES = 4
+SEND_FILE_MAX_BYTES = 8 * 1024 * 1024
+_SEND_FILE_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
+_PRIVATE_KEY_RE = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|PuTTY-User-Key-File-")
+
+SEND_FILE = "send_file"
+def offers_send_file(body: dict) -> bool:
+    """True when this run's server offers its `send_file` tool (OpenBot 1.2+)."""
+    tools = body.get("tools") if isinstance(body, dict) else None
+    return isinstance(tools, list) and any(
+        isinstance(tool, dict) and tool.get("name") == SEND_FILE for tool in tools)
+
+
+def _tool_calls(message: dict) -> list:
+    calls = message.get("toolCalls")
+    if calls is None:
+        calls = message.get("tool_calls")
+    return [call for call in calls if isinstance(call, dict)] if isinstance(calls, list) else []
+
+
+def _call_name(call: dict) -> str | None:
+    function = call.get("function")
+    if isinstance(function, dict) and isinstance(function.get("name"), str):
+        return function["name"]
+    name = call.get("name")
+    return name if isinstance(name, str) else None
+
+
+def _call_file_name(call: dict) -> str | None:
+    """The file name a send_file call carried (its arguments hold the whole file; read only the name)."""
+    function = call.get("function") if isinstance(call.get("function"), dict) else call
+    arguments = function.get("arguments")
+    try:
+        parsed = json.loads(arguments) if isinstance(arguments, str) else arguments
+    except ValueError:
+        return None
+    name = parsed.get("name") if isinstance(parsed, dict) else None
+    return name if isinstance(name, str) else None
+
+
+def send_file_continuation(body: dict) -> list[dict] | None:
+    """The send_file results when this run is OpenBot's continuation after our calls, else None.
+
+    FAIL CLOSED: any `tool` result for a send_file call that comes after the latest person's message
+    makes the run a continuation, wherever it sits and whatever else is around it (a system note,
+    another tool, `tool_calls` spelled the snake_case way). Sending a continuation to the agent would
+    repeat the person's old request; answering a real turn here is impossible, because a real turn
+    always ends with the person's new message, after any result."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(messages, list) or not messages:
+        return None
+    latest_user = max((i for i, m in enumerate(messages) if isinstance(m, dict) and m.get("role") == "user"),
+                      default=-1)
+    tail = [m for m in messages[latest_user + 1:] if isinstance(m, dict)]
+    calls = {}
+    for message in tail:
+        if message.get("role") == "assistant":
+            for call in _tool_calls(message):
+                if _call_name(call) == SEND_FILE and isinstance(call.get("id"), str):
+                    calls[call["id"]] = call
+    results = []
+    for message in tail:
+        if message.get("role") != "tool" or message.get("toolCallId", message.get("tool_call_id")) not in calls:
+            continue
+        call = calls[message.get("toolCallId", message.get("tool_call_id"))]
+        content = message.get("content")
+        try:
+            parsed = json.loads(content) if isinstance(content, str) else content
+        except ValueError:
+            parsed = None
+        result = dict(parsed) if isinstance(parsed, dict) else {"ok": False, "error": "unreadable result"}
+        result.setdefault("name", _call_file_name(call))
+        results.append(result)
+    return results or None
+
+
+def send_file_continuation_text(results: list[dict]) -> str:
+    """What the gateway says in the continuation: nothing when every file arrived (OpenBot already
+    draws each file's card), otherwise which files didn't and why."""
+    notes = []
+    for result in results:
+        if result.get("ok") is True:
+            continue
+        file = result.get("file") if isinstance(result.get("file"), dict) else {}
+        name = file.get("name") or result.get("name") or "a file"
+        reason = result.get("error") or result.get("message") or "OpenBot refused it"
+        notes.append(f"- {name}: {str(reason)[:200]}")
+    return "Not attached:\n" + "\n".join(notes) if notes else ""
+
+
+def replay_note(names: list[str]) -> str:
+    """Stored with a send_file reply. A run replayed from the ledger (a dropped connection, a retry)
+    carries the text only, so it says which files went with it."""
+    if not names:
+        return ""
+    return ("\n\n(Files sent with this reply: " + ", ".join(names)
+            + ". If they aren't shown above, ask for them again.)")
+
+
+def _looks_like_credential(name: str) -> bool:
+    base = name.lower().rsplit("/", 1)[-1]
+    return (base.startswith(".env") or base in ("auth.json", "credentials.json", ".netrc", ".pgpass",
+                                                "credentials", "config", "token.json", "kubeconfig")
+            or base.endswith((".pem", ".key", ".p12", ".pfx", ".token", ".ppk"))
+            or re.fullmatch(r"id_(rsa|dsa|ecdsa|ed25519)(\.pub)?", base) is not None
+            or re.fullmatch(r"client_secret.*\.json", base) is not None
+            or "keybox" in base or "bridge.token" in base)
+
+
+def collect_for_send_file(reply: str, outbox: Path) -> tuple[str, list[tuple[str, bytes]]]:
+    """The pictures to hand back with `send_file`: regular PNG, JPEG or WebP files only (no links, no hard
+    links), no credential-like names or private keys, at most 4 of 8 MB each. Legacy OPENBOT_IMAGE lines
+    are removed. The reply gets a note for any file refused here; a folder that is missing or unreadable
+    is said in the reply, never raised."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    files: list[tuple[str, bytes]] = []
+    notes: list[str] = []
+    reply = OUTBOUND_IMAGE_RE.sub("", reply).strip()
+    try:
+        outbox_fd = os.open(outbox, flags)
+    except OSError:
+        return (reply + "\n\n" if reply else "") + "Not attached: the files could not be read.", []
+    try:
+        if outbox.is_symlink() or outbox.parent.is_symlink():
+            return (reply + "\n\n" if reply else "") + "Not attached: the reply folder is not safe.", []
+        with os.scandir(outbox_fd) as entries:
+            names = sorted(entry.name for entry in entries
+                           if not entry.name.startswith(".") and not entry.name.endswith(".tmp")
+                           and Path(entry.name).suffix.lower() in _SEND_FILE_IMAGE_SUFFIXES)
+        for name in names:
+            if len(files) >= SEND_FILE_MAX_FILES:
+                notes.append(f"{name}: a reply can carry at most {SEND_FILE_MAX_FILES} pictures")
+                continue
+            try:
+                if "/" in name or "\n" in name or "\r" in name or len(name) > 255:
+                    raise ValueError("unsafe file name")
+                if _looks_like_credential(name):
+                    raise ValueError("looks like a credential")
+                fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=outbox_fd)
+                with os.fdopen(fd, "rb") as handle:
+                    info = os.fstat(handle.fileno())
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError("not a regular file")
+                    if info.st_nlink > 1:
+                        raise ValueError("hard links are not sent")
+                    if not 0 < info.st_size <= SEND_FILE_MAX_BYTES:
+                        raise ValueError("empty or larger than 8 MB")
+                    data = handle.read(SEND_FILE_MAX_BYTES + 1)
+                if not 0 < len(data) <= SEND_FILE_MAX_BYTES:
+                    raise ValueError("empty or larger than 8 MB")
+                if _PRIVATE_KEY_RE.search(data):
+                    raise ValueError("contains a private key")
+                if image_file_type(data) is None:
+                    raise ValueError("not a PNG, JPEG or WebP picture")
+            except (OSError, ValueError) as error:
+                notes.append(f"{name}: {error}")
+                continue
+            files.append((name, data))
+    except OSError:
+        return (reply + "\n\n" if reply else "") + "Not attached: the files could not be read.", []
+    finally:
+        os.close(outbox_fd)
+    if notes:
+        reply = (reply + "\n\n" if reply else "") + "Not attached:\n" + "\n".join(f"- {note}" for note in notes)
+    return reply, files
+
+
+def send_file_events(files: list[tuple[str, bytes]]) -> list[dict]:
+    """One AG-UI tool call per file, for OpenBot's `send_file` (contents base64)."""
+    events: list[dict] = []
+    parent = str(uuid.uuid4())
+    for name, data in files:
+        call = "call_" + uuid.uuid4().hex[:24]
+        events.append({"type": "TOOL_CALL_START", "toolCallId": call, "toolCallName": SEND_FILE,
+                       "parentMessageId": parent})
+        events.append({"type": "TOOL_CALL_ARGS", "toolCallId": call, "delta": json.dumps(
+            {"name": name, "content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})})
+        events.append({"type": "TOOL_CALL_END", "toolCallId": call})
+    return events
+
 def persist_reply_images(reply: str, outbox: Path) -> str:
     """Automatically attach images placed in this request's private outbox.
 
@@ -1110,14 +1301,31 @@ class Handler(BaseHTTPRequestHandler):
                                    "value": {"state": state}})
 
     def send_reply(self, msg_id: str, thread_id: str, run_id: str,
-                   response: str) -> None:
+                   response: str, files: list | None = None) -> None:
         self.send_event({"type": "TEXT_MESSAGE_START", "messageId": msg_id,
                          "role": "assistant"})
         self.send_event({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id,
                          "delta": response})
         self.send_event({"type": "TEXT_MESSAGE_END", "messageId": msg_id})
+        # OpenBot 1.2+: the reply's files as its send_file calls, before the run ends.
+        for event in send_file_events(files or []):
+            self.send_event(event)
         self.send_event({"type": "RUN_FINISHED", "threadId": thread_id,
                          "runId": run_id})
+
+    def answer_send_file_continuation(self, body: dict, results: list[dict]) -> None:
+        """OpenBot's run after our send_file calls carries only their results. Answered here: no ledger
+        row, no prompt, nothing typed into the pane. Text only when a file was refused."""
+        thread_id = str(body.get("threadId") or uuid.uuid4())
+        run_id = str(body.get("runId") or uuid.uuid4())
+        self.log_message("send_file continuation answered here: files=%d refused=%d", len(results),
+                         sum(1 for result in results if result.get("ok") is not True))
+        self.start_stream(thread_id, run_id)
+        text = send_file_continuation_text(results)
+        if text:
+            self.send_reply(str(uuid.uuid4()), thread_id, run_id, text)
+        else:
+            self.send_event({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 
     @staticmethod
     def read_activity(session: str, pane_id: str) -> tuple[str, int] | None:
@@ -1317,6 +1525,28 @@ class Handler(BaseHTTPRequestHandler):
         if (match and not in_scope(scope, *match.groups())) or (legacy and scope != ALL_ROUTES):
             self.json_response(404, {"error": "agent_not_found"})
             return
+        # OpenBot's bookkeeping after our send_file calls is answered right here, before the pane is even
+        # looked up: the pictures are already stored, so a closed pane or a Herdr blip must not fail it.
+        # The body is read once; the run below reads the same bytes (or the same read error).
+        try:
+            raw_body: bytes | Exception = self.read_request_body()
+        except Exception as error:  # noqa: BLE001 - re-raised where the run reads its body
+            raw_body = error
+
+        def cached_body() -> bytes:
+            if isinstance(raw_body, Exception):
+                raise raw_body
+            return raw_body
+        self.read_request_body = cached_body
+        if not isinstance(raw_body, Exception):
+            try:
+                early = json.loads(raw_body)
+            except ValueError:
+                early = None
+            continuation = send_file_continuation(early) if isinstance(early, dict) else None
+            if continuation is not None:
+                self.answer_send_file_continuation(early, continuation)
+                return
         if match:
             session, requested_pane = match.groups()
             try:
@@ -1562,11 +1792,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
-            response = persist_reply_images(response, outbox)
+            outgoing: list = []
+            if offers_send_file(body):
+                # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
+                try:
+                    response, outgoing = collect_for_send_file(response, outbox)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.log_message("Reply pictures failed: %s", type(exc).__name__)
+                    response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
+            else:
+                response = persist_reply_images(response, outbox)
             if LEDGER:
-                LEDGER.finish(request_key, response)
+                # A replay gets the text only, so the ledger's copy says which pictures went with it.
+                LEDGER.finish(request_key, response + replay_note([name for name, _ in outgoing]))
                 ledger_reserved = False
-            self.send_reply(msg_id, thread_id, run_id, response)
+            self.send_reply(msg_id, thread_id, run_id, response, outgoing)
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             # A protocol run failure is not proof the Herdr prompt was not sent.
             if ledger_reserved and LEDGER:
@@ -1579,6 +1819,17 @@ class Handler(BaseHTTPRequestHandler):
             if ledger_reserved and LEDGER:
                 LEDGER.uncertain(request_key)
             pass
+        except OSError as exc:
+            # Any other I/O error (a reply folder the agent removed, say) ends the stream with RUN_ERROR and
+            # leaves the ledger row uncertain, never a traceback that leaves it "submitted" for good.
+            if ledger_reserved and LEDGER:
+                LEDGER.uncertain(request_key)
+            self.log_message("run failed request=%s reason=%s", request_key[:12] if request_key else "-",
+                             type(exc).__name__)
+            try:
+                self.send_event({"type": "RUN_ERROR", "message": f"The reply could not be finished ({type(exc).__name__})."})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             herdr_browser.close_turn(browser_turn)
             if queue_ticket is not None and pane_queue is not None:
