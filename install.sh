@@ -18,7 +18,7 @@ declare -A EXTRA_SHA256=(
   [herdr_browser.py]="495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"
-  [client_keys.py]="e1a809549fe0f17ed44b7000aa97509251b094774e69943acfc84ae7fe4a8ba4"
+  [client_keys.py]="d04bc9ce8ad36da30d8d4a412e8dd9677247664911a5a958b4919cbd88a5b2d7"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
@@ -132,6 +132,9 @@ id -u "$RUN_USER" >/dev/null 2>&1 || die "User $RUN_USER does not exist"
 if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   # Named keys for apps other than OpenBot (client_keys.py). Read in place, so edits apply without a
   # restart: root-owned, not group/other-writable, and readable by the gateway's user.
+  # Plain characters only: the path is written into the service settings.
+  [[ "$CLIENT_KEYS_FILE" =~ ^/[A-Za-z0-9._/-]+$ && "$CLIENT_KEYS_FILE" != *..* ]] \
+    || die "--client-keys-file must be an absolute path of letters, digits, '.', '_', '-' and '/' (no '..')"
   [[ "$CLIENT_KEYS_FILE" == /* && -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
     || die "--client-keys-file must be an existing absolute file (not a symlink)"
   [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == 0 ]] || die "--client-keys-file must be owned by root"

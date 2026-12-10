@@ -322,13 +322,18 @@ class HermesBridgeTests(unittest.TestCase):
                   "profile_hashes": {"pilot": hashlib.sha256(b"A" * 43).hexdigest()},
                   "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
         seen = []
-        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "A" * 43, config, seen.append), ("pilot",))
+        note = lambda client, ok: seen.append((client, ok))
+        prompt = ("POST", "/profiles/pilot/ag-ui")
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "A" * 43, config, note, prompt), ("pilot",))
         self.assertEqual(seen, [])                      # OpenBot's own key: not reported as a client
-        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config, seen.append), ("pilot",))
-        self.assertEqual(seen, ["openwebui"])           # "hidden" is not served, so it is not granted
-        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "X" * 43, config), ())
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config, note, prompt), ("pilot",))
+        self.assertEqual(seen, [("openwebui", True)])   # "hidden" is not served, so it is not granted
+        # Only listing, request status and prompts: anything else is refused, and logged as refused.
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config, note, ("POST", "/agents")), ())
+        self.assertEqual(seen[-1], ("openwebui", False))
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "X" * 43, config, request=prompt), ())
         config["client_keys"] = None                    # feature off: exactly the old behaviour
-        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config), ())
+        self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config, request=prompt), ())
 
     def test_per_profile_tokens_over_http(self):
         import hashlib

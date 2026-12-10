@@ -151,16 +151,18 @@ def parse_profile_hashes(text: str) -> dict[str, str]:
     return hashes
 
 
-def bearer_scope(header: str, config: dict, on_client=None) -> tuple[str, ...]:
+def bearer_scope(header: str, config: dict, on_client=None, request: tuple[str, str] | None = None
+                 ) -> tuple[str, ...]:
     """Profiles the presented bearer may use (empty tuple = unauthorized). The gateway's own keys
-    first; then, when configured, a named client key (client_keys.py), reported to on_client."""
+    first; then, when configured, a named client key (client_keys.py) for request = (method, path),
+    which must be one a client key may make; on_client(client, allowed) is told either way."""
     own = own_bearer_scope(header, config)
     keys = config.get("client_keys")
-    if own or keys is None:
+    if own or keys is None or request is None:
         return own
-    client, allowed = keys.hermes_access(header, tuple(config.get("profiles") or ()))
+    client, allowed = keys.hermes_access(header, request[0], request[1], tuple(config.get("profiles") or ()))
     if client and on_client:
-        on_client(client)
+        on_client(client, bool(allowed))
     return allowed
 
 
@@ -454,9 +456,11 @@ class HermesHandler(bridge.Handler):
     ledger: HermesLedger | None = None
 
     def scope(self) -> tuple[str, ...]:
+        path = urlsplit(self.path).path
         return bearer_scope(self.headers.get("Authorization", ""), self.config,
-                            on_client=lambda client: self.log_message(
-                                "client=%s %s %s", client, self.command, urlsplit(self.path).path))
+                            request=(self.command, path),
+                            on_client=lambda client, ok: self.log_message(
+                                "client=%s %s%s %s", client, "" if ok else "refused ", self.command, path))
 
     def profile_id_scope(self, scope: tuple[str, ...]) -> set[str]:
         return {str(self.connector.profile_home(name)) for name in scope}
