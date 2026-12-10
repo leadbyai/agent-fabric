@@ -442,6 +442,29 @@ class HermesBridgeTests(unittest.TestCase):
         self.assertTrue(hermes_bridge.hermes_client_route_allowed("GET", "/requests/" + "0" * 64))
         self.assertFalse(hermes_bridge.hermes_client_route_allowed("PUT", "/profiles/pilot/ag-ui"))
 
+    def test_client_key_never_reaches_a_pinned_session(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        body = lambda run: {"threadId": "pinned", "runId": run,
+                            "messages": [{"id": "m1", "role": "user", "content": "x"}]}
+        # An operator-bound thread (in the client's namespace too) is never opened for a client.
+        self.ledger.map_thread(PROFILE_ID, "client-openwebui/pinned", "NATIVE", origin="bound")
+        self.gateway.sessions["NATIVE"] = []
+        self.assertEqual(self.request("POST", "/profiles/pilot/ag-ui", body("r1"), token=web)[0], 404)
+        # A gateway with native attach on refuses every client key; OpenBot's own key is unchanged.
+        handler.config = {**handler.config, "allow_native": True}
+        self.assertEqual(self.request("POST", "/profiles/pilot/ag-ui", {**body("r2"), "threadId": "fresh"},
+                                      token=web)[0], 404)
+        self.assertEqual(self.gateway.sessions["NATIVE"], [])
+        self.assertEqual(self.run_turn(thread="openbot-thread", run="r3")[0], 200)
+
     def test_per_profile_tokens_over_http(self):
         import hashlib
         tok_pilot, tok_other = "p" * 43, "o" * 43

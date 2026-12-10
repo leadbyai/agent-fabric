@@ -616,6 +616,12 @@ class HermesHandler(bridge.Handler):
         if not match or match.group(1) not in scope:
             self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
             return
+        if self.client is not None and self.config.get("allow_native", False):
+            # This line pins conversations by binding threads to native Hermes sessions
+            # (HERMES_ALLOW_NATIVE_ATTACH=1): such a gateway serves operator-bound conversations,
+            # never a client key's.
+            self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
+            return
         if self.client is not None:
             # Client keys share a few slots between them, so they can never crowd out OpenBot.
             if not bridge.CLIENT_REQUESTS.take_slot(self.client):
@@ -659,6 +665,11 @@ class HermesHandler(bridge.Handler):
         session_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
         key = RequestLedger.key(endpoint.profile_id, "hermes", session_thread, run_id)
         if self.client is not None:
+            mapping = self.ledger.thread_session(endpoint.profile_id, session_thread)
+            if mapping and mapping[1] == "bound":
+                # Even with native attach off: a client never opens an operator-bound thread.
+                self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
+                return
             bridge.CLIENT_REQUESTS.record(key, self.client)
         fingerprint = RequestLedger.fingerprint(text, attachments)
         previous = self.ledger.get(key)

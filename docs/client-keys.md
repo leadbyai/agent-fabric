@@ -122,5 +122,8 @@ malformed path setting stops the gateway at start.
   gateway on this line, set `OPENBOT_BRIDGE_CLIENT_KEYS_FILE=<path>` in the gateway's environment by
   hand (same file and folder rules as above), install `client_keys.py` next to `bridge.py`, and
   restart the gateway. `install-hermes.sh --client-keys-file` works as described.
+- A Hermes gateway with native attach on (`HERMES_ALLOW_NATIVE_ATTACH=1`, which pins OpenBot threads
+  to existing native Hermes sessions) refuses every client key with 404, and a client never opens a
+  thread an operator bound to a native session.
 - This line's Herdr bridge has no model switching and no OpenBot browser, so the `model-switch` flag
   and the browser note have no effect here; the flag is still accepted in the file.
