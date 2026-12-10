@@ -17,7 +17,7 @@ export const MAX_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_TOTAL_BYTES = 50 * 1024 * 1024;
 const UUID = /^[0-9a-fA-F-]{36}$/;
 const TYPE = /^[a-z0-9.+-]{1,60}\/[a-z0-9.+-]{1,80}$/;
-const PRIVATE_KEY = /-----BEGIN ((RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----/;
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----|PuTTY-User-Key-File-/;
 const CLAIMS = {
   ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".aac": "audio/mp4", ".wav": "audio/wav",
   ".ogg": "audio/ogg", ".opus": "audio/ogg", ".flac": "audio/flac", ".weba": "audio/webm",
@@ -46,7 +46,11 @@ export function looksLikeCredential(name) {
   const base = name.toLowerCase().replaceAll("\\", "/").split("/").pop();
   return base.startsWith(".env") || ["auth.json", "credentials.json", ".netrc", ".pgpass"].includes(base)
     || [".pem", ".key", ".p12", ".pfx"].some((s) => base.endsWith(s))
-    || /^id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/.test(base) || base.includes("keybox") || base.includes("bridge.token");
+    || /^id_(rsa|dsa|ecdsa|ed25519)(\.pub)?$/.test(base) || base.includes("keybox") || base.includes("bridge.token")
+    // Cloud and service credentials by their usual names: AWS `credentials`, kube `config`, token files,
+    // OAuth client secrets, PuTTY keys.
+    || ["credentials", "config", "token.json", "kubeconfig"].includes(base)
+    || [".token", ".ppk"].some((s) => base.endsWith(s)) || /^client_secret.*\.json$/.test(base);
 }
 
 export function replyFilesPrompt(outbox) {
@@ -84,7 +88,7 @@ export function readSafely(outbox, name) {
     let off = 0;
     while (off < info.size) { const n = readSync(fd, data, off, info.size - off, off); if (!n) break; off += n; }
     if (off !== info.size) throw new Error("changed while being read");
-    if (PRIVATE_KEY.test(data.subarray(0, 64 * 1024).toString("latin1"))) throw new Error("contains a private key");
+    if (PRIVATE_KEY.test(data.toString("latin1"))) throw new Error("contains a private key");
     return data;
   } finally { closeSync(fd); }
 }
@@ -137,4 +141,128 @@ export async function deliverFiles(reply, outbox, { url, credential, assertion, 
   if (notes.length) parts.push("Not attached:\n" + notes.map((n) => `- ${n}`).join("\n"));
   if (links.length) parts.push(links.join("\n"));
   return parts.join("\n\n");
+}
+
+// ---------------------------------------------------------------------------------------------------
+// OpenBot 1.2+: files go back through OpenBot's own `send_file` tool, not the file route above.
+// A server that offers it lists `send_file` in the run's `tools`. Each file in the reply folder is then
+// handed back as an AG-UI tool call before RUN_FINISHED; OpenBot runs the tool (it checks the bytes as
+// an upload and stores the file in the conversation) and starts a CONTINUATION RUN, under the same runId,
+// carrying the results. That run is answered by the bridge and never reaches the agent.
+// Observed on OpenBot 1.2.14 (fixtures in tests): every later turn carries each send_file call's
+// arguments (the file's base64), so bodies grow with every file sent (MAX_BODY in the bridge).
+// Without `send_file` in the tools (OpenBot 1.0.x) the file route above is used unchanged.
+// ---------------------------------------------------------------------------------------------------
+export const SEND_FILE = "send_file";
+// One reply: up to 4 pictures and 4 other files, 8 MB each (OpenBot's limit for pictures and PDFs), 24 MB in all.
+export const SEND_FILE_MAX_IMAGES = 4;
+export const SEND_FILE_MAX_OTHER = 4;
+export const SEND_FILE_MAX_BYTES = 8 * 1024 * 1024;
+export const SEND_FILE_MAX_TOTAL = 24 * 1024 * 1024;
+const IMAGE_SUFFIXES = [".png", ".jpg", ".jpeg", ".webp"];
+const isImage = (name) => IMAGE_SUFFIXES.some((s) => name.toLowerCase().endsWith(s));
+
+/** True when this run's server offers its `send_file` tool. */
+export function offersSendFile(body) {
+  return Array.isArray(body?.tools) && body.tools.some((t) => t && t.name === SEND_FILE);
+}
+
+const toolCalls = (m) => (Array.isArray(m?.toolCalls) ? m.toolCalls : Array.isArray(m?.tool_calls) ? m.tool_calls : [])
+  .filter((c) => c && typeof c === "object");
+const callName = (call) => (typeof call?.function?.name === "string" ? call.function.name
+  : typeof call?.name === "string" ? call.name : null);
+function callFileName(call) {
+  const args = call?.function?.arguments ?? call?.arguments;
+  try {
+    const parsed = typeof args === "string" ? JSON.parse(args) : args;
+    return typeof parsed?.name === "string" ? parsed.name : null;
+  } catch { return null; }
+}
+
+/** The send_file results when this run is OpenBot's continuation after our calls, else null.
+ *  FAIL CLOSED: any `tool` result for a send_file call after the latest person's message makes the run a
+ *  continuation, wherever it sits (a trailing system note, another tool's call, `tool_calls` spelling). A
+ *  real turn always ends with the person's new message, after any result. */
+export function sendFileContinuation(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : null;
+  if (!messages?.length) return null;
+  let latestUser = -1;
+  messages.forEach((m, i) => { if (m?.role === "user") latestUser = i; });
+  const tail = messages.slice(latestUser + 1).filter((m) => m && typeof m === "object");
+  const calls = new Map();
+  for (const m of tail) if (m.role === "assistant") for (const c of toolCalls(m))
+    if (callName(c) === SEND_FILE && typeof c.id === "string") calls.set(c.id, c);
+  const results = [];
+  for (const m of tail) {
+    const id = m.toolCallId ?? m.tool_call_id;
+    if (m.role !== "tool" || !calls.has(id)) continue;
+    let parsed = null;
+    try { parsed = typeof m.content === "string" ? JSON.parse(m.content) : m.content; } catch { parsed = null; }
+    const result = parsed && typeof parsed === "object" ? { ...parsed } : { ok: false, error: "unreadable result" };
+    if (result.name === undefined) result.name = callFileName(calls.get(id));
+    results.push(result);
+  }
+  return results.length ? results : null;
+}
+
+/** Nothing when every file arrived (OpenBot draws each file's card); otherwise which didn't and why. */
+export function continuationText(results) {
+  const notes = results.filter((r) => r.ok !== true).map((r) =>
+    `- ${r.file?.name ?? r.name ?? "a file"}: ${String(r.error ?? r.message ?? "OpenBot refused it").slice(0, 200)}`);
+  return notes.length ? "Not attached:\n" + notes.join("\n") : "";
+}
+
+/** Stored with a send_file reply: a replayed run carries the text only, so it says which files went with it. */
+export function replayNote(names) {
+  return names.length ? `\n\n(Files sent with this reply: ${names.join(", ")}. If they aren't shown above, ask for them again.)` : "";
+}
+
+/** Files to hand back with `send_file`, read with the file route's rules, and the reply with a note for any
+ *  file refused here. Pictures and other files have their own limits (other files first), so screenshots
+ *  never crowd out a document. A folder that can't be listed is said in the reply. */
+export function collectForSendFile(reply, outbox, { log = () => {} } = {}) {
+  const withNote = (text) => (reply.trim() ? reply.trimEnd() + "\n\n" : "") + text;
+  if (!folderSafe(outbox)) {
+    log("agent files refused: reply folder or its parent is not a plain directory");
+    return { reply: withNote("Not attached: the reply folder is not safe."), files: [] };
+  }
+  let names;
+  try { names = deliverableNames(outbox); } catch (e) {
+    log(`agent files refused: reply folder unreadable (${e?.code ?? "error"})`);
+    return { reply: withNote("Not attached: the files could not be read."), files: [] };
+  }
+  names.sort((a, b) => Number(isImage(a)) - Number(isImage(b)));
+  const files = [], notes = [];
+  let total = 0, images = 0, other = 0;
+  for (const name of names) {
+    const image = isImage(name);
+    if (image && images >= SEND_FILE_MAX_IMAGES) { notes.push(`${name}: a reply can carry at most ${SEND_FILE_MAX_IMAGES} pictures`); continue; }
+    if (!image && other >= SEND_FILE_MAX_OTHER) { notes.push(`${name}: a reply can carry at most ${SEND_FILE_MAX_OTHER} files besides pictures`); continue; }
+    try {
+      const data = readSafely(outbox, name);
+      if (data.length > SEND_FILE_MAX_BYTES) throw new Error("larger than 8 MB");
+      if (total + data.length > SEND_FILE_MAX_TOTAL) throw new Error("the reply's files would pass 24 MB");
+      total += data.length; if (image) images += 1; else other += 1;
+      files.push({ name, data });
+      log(`agent file to send_file name=${JSON.stringify(name)} bytes=${data.length}`);
+    } catch (e) {
+      notes.push(`${name}: ${e.message}`);
+      log(`agent file refused name=${JSON.stringify(name)} reason=${e.message}`);
+    }
+  }
+  if (notes.length) reply = withNote("Not attached:\n" + notes.map((n) => `- ${n}`).join("\n"));
+  return { reply, files };
+}
+
+/** One AG-UI tool call per file, for OpenBot's `send_file`. */
+export function sendFileEvents(files, newId) {
+  const parent = newId(), events = [];
+  for (const f of files) {
+    const call = "call_" + newId().replace(/-/g, "").slice(0, 24);
+    events.push({ type: "TOOL_CALL_START", toolCallId: call, toolCallName: SEND_FILE, parentMessageId: parent });
+    events.push({ type: "TOOL_CALL_ARGS", toolCallId: call,
+      delta: JSON.stringify({ name: f.name, content: Buffer.from(f.data).toString("base64"), encoding: "base64" }) });
+    events.push({ type: "TOOL_CALL_END", toolCallId: call });
+  }
+  return events;
 }
