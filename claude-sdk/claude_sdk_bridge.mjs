@@ -30,8 +30,8 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, read
 import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { collectForSendFile, continuationText, deliverFiles, filesUrlOk, folderSafe, offersSendFile, replyFilesPrompt,
-  sendFileContinuation, sendFileEvents } from "./agent_files.mjs";
+import { collectForSendFile, continuationText, deliverFiles, filesUrlOk, folderSafe, offersSendFile, replayNote,
+  replyFilesPrompt, sendFileContinuation, sendFileEvents } from "./agent_files.mjs";
 
 export const VERSION = "0.2.1-sdk-agent";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
@@ -44,7 +44,9 @@ const LIMITS = { maxTurns: [1, 500, true], maxBudgetUsd: [0.01, 100, false], tim
 export class BridgeError extends Error {
   constructor(reason, message = reason) { super(message); this.name = "BridgeError"; this.reason = reason; }
 }
-const MAX_BODY = 1024 * 1024;
+// OpenBot 1.2+ replays each send_file call's arguments (the file's base64) in every later turn, so a
+// turn's body grows with the files sent before it (24 MB per reply at most): the limit allows for that.
+const MAX_BODY = 192 * 1024 * 1024;
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 export const stableId = (...parts) => sha256(JSON.stringify(parts)).slice(0, 32);
 
@@ -307,8 +309,10 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       return r ? json(200, { id: r.key, state: r.state, reply: r.state === "finished" ? r.reply : null }) : json(404, { error: "not_found" });
     }
     if (req.method !== "POST" || url.pathname !== "/ag-ui") return json(404, { error: "not_found" });
-    let raw = "";
-    for await (const chunk of req) { raw += chunk; if (raw.length > MAX_BODY) return json(413, { error: "request_too_large" }); }
+    const parts = [];
+    let size = 0;
+    for await (const chunk of req) { size += chunk.length; if (size > MAX_BODY) return json(413, { error: "request_too_large" }); parts.push(chunk); }
+    const raw = Buffer.concat(parts).toString("utf8");
     let body, text;
     try { body = JSON.parse(raw); } catch (e) { return json(400, { error: String(e.message) }); }
     // OpenBot's run after our send_file calls carries only their results: answered here, never sent to
@@ -366,7 +370,8 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       const files = sendFile || (config.filesUrl && typeof assertion === "string" && assertion)
         ? { run, assertion, credential: req.headers.authorization, sendFile, outgoing: [] } : null;
       const reply = await runTurn(thread, text, emit, abort, files);
-      ledger.finish(key, reply);
+      // A replay of this run gets the text only, so the ledger's copy says which files went with it.
+      ledger.finish(key, reply + replayNote((files?.outgoing ?? []).map((f) => f.name)));
       // The reply's files, as OpenBot's send_file calls, before the run ends (OpenBot runs the tool).
       for (const ev of sendFileEvents(files?.outgoing ?? [], randomUUID)) emit(ev);
       emit({ type: "RUN_FINISHED", threadId: thread, runId: run });

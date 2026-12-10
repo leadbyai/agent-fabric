@@ -513,7 +513,8 @@ test("a symlinked or unusable .openbot-outbox in the workspace: the turn runs wi
 });
 
 // ------------------------------------------------------------------ OpenBot 1.2+: send_file (dual mode)
-import { offersSendFile, sendFileContinuation } from "./agent_files.mjs";
+import { collectForSendFile, offersSendFile, sendFileContinuation } from "./agent_files.mjs";
+import { readFileSync as readFixture } from "node:fs";
 
 const SEND_FILE_TOOL = { name: "send_file", description: "Send a file", parameters: { type: "object" } };
 
@@ -552,7 +553,7 @@ test("send_file offered: files go back as its tool calls before RUN_FINISHED, no
   const types = events.map((e) => e.type);
   assert.deepEqual(s.uploads, [], "the 1.0.x file route is not used");
   const names = events.filter((e) => e.type === "TOOL_CALL_ARGS").map((e) => JSON.parse(e.delta).name);
-  assert.deepEqual(names, ["chart.png", "notes.pdf"]);
+  assert.deepEqual(names, ["notes.pdf", "chart.png"], "other files first, then pictures");
   const pdf = events.filter((e) => e.type === "TOOL_CALL_ARGS").map((e) => JSON.parse(e.delta)).find((a) => a.name === "notes.pdf");
   assert.equal(Buffer.from(pdf.content, "base64").toString(), "%PDF-1.7 x");
   assert.equal(pdf.encoding, "base64");
@@ -590,18 +591,61 @@ test("without send_file in the tools the old route is kept", async (t) => {
   assert.ok(!events.some((e) => e.type.startsWith("TOOL_CALL")));
 });
 
-test("continuation detection is strict", () => {
+const fixture = (name) => JSON.parse(readFixture(new URL(`./fixtures/openbot-1.2.14/${name}.json`, import.meta.url))).body;
+
+test("real 1.2.14 continuations are detected; the next turn is not", () => {
+  for (const name of ["continuation-1to1", "continuation-group"])
+    assert.deepEqual(sendFileContinuation(fixture(name)).map((r) => r.file.name), ["bench-picture.png", "bench-report.pdf"], name);
+  assert.equal(sendFileContinuation(fixture("next-turn-after-send-file")), null);
+});
+
+test("detection fails closed", () => {
   const body = (calls, results, extra = []) => ({ messages: [{ role: "user", content: "x" },
     { role: "assistant", toolCalls: calls }, ...results, ...extra] });
-  const call = (id, name = "send_file") => ({ id, type: "function", function: { name } });
-  const res = (id) => ({ role: "tool", toolCallId: id, content: '{"ok":true}' });
+  const call = (id, name = "send_file") => ({ id, type: "function", function: { name, arguments: JSON.stringify({ name: `${id}.pdf` }) } });
+  const res = (id, content = '{"ok":true}') => ({ role: "tool", toolCallId: id, content });
   assert.ok(sendFileContinuation(body([call("a"), call("b")], [res("a"), res("b")])));
-  assert.equal(sendFileContinuation(body([call("a")], [res("a")], [{ role: "user", content: "more" }])), null);
+  assert.ok(sendFileContinuation(body([call("a")], [res("a")], [{ role: "system", content: "note" }])), "a trailing system note");
+  assert.equal(sendFileContinuation(body([call("a"), call("b", "askChoice")], [res("a"), res("b")])).length, 1, "beside another tool");
+  assert.ok(sendFileContinuation({ messages: [{ role: "user", content: "x" }, { role: "assistant", tool_calls: [call("a")] }, res("a")] }));
+  assert.equal(sendFileContinuation(body([call("a")], [res("a")], [{ role: "user", content: "more" }])), null, "a person's message after (S4)");
   assert.equal(sendFileContinuation(body([call("a", "generate_image")], [res("a")])), null);
-  assert.equal(sendFileContinuation(body([call("a"), call("b", "askChoice")], [res("a")])), null);
-  assert.equal(sendFileContinuation(body([call("a")], [res("zzz")])), null);
-  assert.ok(sendFileContinuation(body([{ id: "a", name: "send_file" }], [res("a")])));
   assert.equal(sendFileContinuation({ messages: [res("a")] }), null);
+  assert.equal(sendFileContinuation(body([call("a")], [res("a", '{"ok":false,"error":"too big"}')]))[0].name, "a.pdf", "named from the call (S6)");
   assert.equal(offersSendFile({ tools: [{ name: "askChoice" }] }), false);
   assert.equal(offersSendFile({ tools: [SEND_FILE_TOOL] }), true);
+});
+
+test("a trailing system note and a 2 MB continuation never reach the agent (S1, S2)", async (t) => {
+  const s = await sendFileSetup(t, {});
+  const big = s.continuation([{ ok: true, file: { name: "big.pdf" } }]);
+  big.messages[1].toolCalls[0].function.arguments = JSON.stringify({ name: "big.pdf", content: "A".repeat(2 * 1024 * 1024), encoding: "base64" });
+  big.messages.push({ id: "s9", role: "system", content: "a note OpenBot added" });
+  const r = await s.post(big);
+  assert.equal(r.status, 200);
+  assert.equal(s.sdkCalls.length, 0);
+  assert.deepEqual(r.events.map((e) => e.type), ["RUN_STARTED", "RUN_FINISHED"]);
+});
+
+test("pictures and other files have their own limits; credentials refused; replay names the files", async (t) => {
+  const files = { "zz.pdf": "%PDF-1.7 x", credentials: "[default]", "client_secret_1.json": "{}", "k.ppk": "x",
+    "pgp.txt": "-----BEGIN PGP PRIVATE KEY BLOCK-----\nx", "late.txt": "a".repeat(70 * 1024) + "-----BEGIN RSA PRIVATE KEY-----" };
+  for (let i = 0; i < 5; i++) files[`shot-${i}.png`] = "\x89PNG pic";
+  const s = await sendFileSetup(t, files);
+  const { events, text } = await s.post(s.turn);
+  const names = events.filter((e) => e.type === "TOOL_CALL_ARGS").map((e) => JSON.parse(e.delta).name);
+  assert.equal(names[0], "zz.pdf");
+  assert.equal(names.filter((n) => n.endsWith(".png")).length, 4);
+  assert.deepEqual(names.filter((n) => !n.endsWith(".png") && n !== "zz.pdf"), []);
+  assert.match(text, /shot-4\.png: a reply can carry at most 4 pictures/);
+  assert.match(text, /late\.txt: contains a private key/);
+  const replay = await s.post(s.turn);
+  assert.equal(s.sdkCalls.length, 1, "a replay never asks the agent again");
+  assert.match(replay.text, /Files sent with this reply: zz\.pdf/);
+});
+
+test("an unreadable reply folder is said", () => {
+  const { reply, files } = collectForSendFile("Done.", path.join(os.tmpdir(), "nowhere-" + Date.now(), "box"));
+  assert.deepEqual(files, []);
+  assert.match(reply, /Not attached/);
 });
