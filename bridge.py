@@ -106,11 +106,20 @@ OUTBOUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ARTIFACT_RE = re.compile(r"/artifacts/([A-Za-z0-9_-]{32,64})\.(png|jpg|webp)\Z")
 
 
-# The whole of an under-limit body must arrive within this long.
+# An under-limit body must arrive within BODY_READ_SECONDS, or within its size at BODY_MIN_RATE bytes a second when
+# that is longer: a body near the limit on a slow relay still arrives (body_read_seconds).
 BODY_READ_SECONDS = 300.0
+BODY_MIN_RATE = 256 * 1024
+# The over-limit drain stops when nothing arrives for this long (a stalled sender), well before DRAIN_SECONDS.
+STALL_SECONDS = 5.0
 # The drain after an over-limit body: at most this long, and at most this many bytes, then the connection closes.
 DRAIN_SECONDS = 30.0
 DRAIN_MAX_BYTES = 1024 * 1024 * 1024
+
+def body_read_seconds(size: int) -> float:
+    """How long a body of `size` bytes may take to arrive: BODY_READ_SECONDS, or its size at the minimum rate if longer."""
+    return max(BODY_READ_SECONDS, max(0, size) / BODY_MIN_RATE)
+
 
 def top_level_id(head: bytes, tail: bytes, key: str) -> str | None:
     """`"key": "value"` at the top level of a JSON body seen only in part: the first one in the head before
@@ -1051,10 +1060,10 @@ class Handler(BaseHTTPRequestHandler):
                 chunk = self.take_buffered(min(left, 1 << 20))
                 if not chunk:
                     try:
-                        self.connection.settimeout(min(5.0, remaining))
+                        self.connection.settimeout(min(STALL_SECONDS, remaining))
                         chunk = self.connection.recv(min(left, 1 << 20))
                     except socket.timeout:
-                        continue
+                        break      # stalled: nothing for STALL_SECONDS; answer now (the linger below follows)
                     except OSError:
                         break
                 if not chunk:
@@ -1108,8 +1117,48 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Unsupported or ambiguous request framing")
             chunks: list[bytes] = []
             total = 0
+            # Off rfile (a timed-out file object refuses every later read): what the header read buffered, then
+            # the socket, under one deadline that grows with the bytes received (the Content-Length rule).
+            pending = bytearray()
+            started = time.monotonic()
+
+            def fill(want: int) -> bool:
+                while len(pending) < want:
+                    remaining = started + body_read_seconds(total + len(pending)) - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("The request body did not arrive in time")
+                    chunk = self.take_buffered(1 << 20)
+                    if not chunk:
+                        self.connection.settimeout(min(30.0, remaining))
+                        try:
+                            chunk = self.connection.recv(1 << 20)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            return False
+                    pending.extend(chunk)
+                return True
+
+            def readline(limit: int) -> bytes:
+                while True:
+                    at = pending.find(b"\n")
+                    if at >= 0:
+                        line = bytes(pending[: at + 1])
+                        del pending[: at + 1]
+                        return line
+                    if len(pending) > limit or not fill(len(pending) + 1):
+                        line = bytes(pending[: limit + 1])
+                        del pending[: limit + 1]
+                        return line
+
+            def read_exact(n: int) -> bytes:
+                fill(n)
+                out = bytes(pending[:n])
+                del pending[:n]
+                return out
+
             while True:
-                length_line = self.rfile.readline(1025)
+                length_line = readline(1024)
                 if not length_line or len(length_line) > 1024:
                     raise ValueError("Invalid chunk header")
                 try:
@@ -1124,14 +1173,18 @@ class Handler(BaseHTTPRequestHandler):
                     # Consume permitted trailers so the framing stays well-formed.
                     trailer_bytes = 0
                     while True:
-                        trailer = self.rfile.readline(1025)
+                        trailer = readline(1024)
                         trailer_bytes += len(trailer)
                         if not trailer or len(trailer) > 1024 or trailer_bytes > 8192:
                             raise ValueError("Invalid request trailers")
                         if trailer in (b"\r\n", b"\n"):
+                            if pending:
+                                # Bytes past the body (a pipelined request) were read off the socket: this
+                                # connection can't serve them, so it closes after this answer.
+                                self.close_connection = True
                             return b"".join(chunks)
-                chunk = self.rfile.read(size)
-                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                chunk = read_exact(size)
+                if len(chunk) != size or read_exact(2) != b"\r\n":
                     raise ValueError("Truncated or malformed request chunk")
                 total += size
                 chunks.append(chunk)
@@ -1152,7 +1205,7 @@ class Handler(BaseHTTPRequestHandler):
         # socket reads after what the header read buffered, so a timeout never poisons the file object.
         parts = [self.take_buffered(size)]
         got = len(parts[0])
-        deadline = time.monotonic() + BODY_READ_SECONDS
+        deadline = time.monotonic() + body_read_seconds(size)
         while got < size:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
