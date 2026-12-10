@@ -1061,6 +1061,113 @@ class FollowUpTests(SendFileTests):
         self.assertLess(time_module.monotonic() - start, 10)
         self.assertEqual(self.gateway.calls, [])
 
+    # ---- round 7: a size-scaled deadline, a drain that stops on a stall, chunked uploads off rfile ----------
+    def r7_set(self, **values):
+        import bridge as mod
+        for name, value in values.items():
+            self.addCleanup(setattr, mod, name, getattr(mod, name))
+            setattr(mod, name, value)
+
+    def r7_send(self, head, keep_sending=b"", seconds=15):
+        """Send `head`, then (if given) one `keep_sending` per 0.2 s, reading the answer until it is complete."""
+        import socket as socket_module
+        import time as time_module
+        start = time_module.monotonic()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=20)
+        sock.sendall(head)
+        sock.settimeout(0.2)
+        answer = b""
+        while time_module.monotonic() - start < seconds:
+            if keep_sending:
+                try:
+                    sock.sendall(keep_sending)
+                except OSError:
+                    pass
+            try:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                answer += data
+                if b"RUN_FINISHED" in answer or b"RUN_ERROR" in answer:
+                    break
+            except (socket_module.timeout, BlockingIOError):
+                pass
+            except OSError:
+                break
+        sock.close()
+        return answer, time_module.monotonic() - start
+
+    def r7_head(self, extra):
+        return (b"POST /profiles/pilot/ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: " + b"Bearer " + TOKEN.encode()
+                + b"\r\nContent-Type: application/json\r\n" + extra + b"\r\n")
+
+    def test_a_large_body_on_a_slow_relay_gets_time_at_the_minimum_rate(self):
+        # Fixed deadline 1 s, minimum rate 4,000 bytes a second: a 12,000-byte body may take 3 s. Sent at about
+        # 6,000 bytes a second (2 s), it arrives; with the fixed deadline alone it would be refused at 1 s.
+        import json as json_module
+        import socket as socket_module
+        import time as time_module
+        self.r7_set(BODY_READ_SECONDS=1.0, BODY_MIN_RATE=4000)
+        body = json_module.dumps({"threadId": "t-slow-relay", "runId": "r-slow-relay",
+                                  "messages": [{"id": "m1", "role": "user", "content": "chunked hello " + "y" * 11800}]}).encode()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=20)
+        sock.sendall(self.r7_head(b"Content-Length: %d\r\n" % len(body)))
+        for at in range(0, len(body), 600):         # 600 bytes per 0.1 s
+            sock.sendall(body[at:at + 600])
+            time_module.sleep(0.1)
+        sock.settimeout(20)
+        answer = b""
+        while b"RUN_FINISHED" not in answer and b"RUN_ERROR" not in answer:
+            data = sock.recv(65536)
+            if not data:
+                break
+            answer += data
+        sock.close()
+        self.assertIn(b" 200 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertIn("chunked hello", str(self.gateway.calls))
+
+    def test_a_stalled_over_limit_upload_is_answered_without_waiting_out_the_drain(self):
+        # Drain allowed 30 s; the sender stops after 2 KB of a declared 50 MB: answered once 0.5 s pass with nothing.
+        self.r7_set(MAX_BODY=1000, DRAIN_SECONDS=30.0, STALL_SECONDS=0.5)
+        head = b'{"threadId":"t-stall","runId":"r-stall","messages":[{"role":"user","content":"' + b"x" * 2000
+        answer, took = self.r7_send(self.r7_head(b"Content-Length: 50000000\r\n") + head)
+        self.assertIn(b"too many files", answer)
+        self.assertLess(took, 8, "the drain stopped on the stall, not at its 30 s deadline")
+        self.assertEqual(self.gateway.calls, [])
+
+    def test_a_chunked_upload_sent_in_pieces_is_read_whole(self):
+        import json as json_module
+        import socket as socket_module
+        import time as time_module
+        body = json_module.dumps({"threadId": "t-chunked", "runId": "r-chunked",
+                                  "messages": [{"id": "m1", "role": "user", "content": "chunked hello"}]}).encode()
+        first, second = body[:20], body[20:]
+        framed = (b"%x\r\n" % len(first) + first + b"\r\n" + b"%x\r\n" % len(second) + second + b"\r\n0\r\n\r\n")
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_address[1]), timeout=20)
+        sock.sendall(self.r7_head(b"Transfer-Encoding: chunked\r\n"))
+        for at in range(0, len(framed), 7):        # 7 bytes at a time, splitting size lines, data and CRLFs
+            sock.sendall(framed[at:at + 7])
+            time_module.sleep(0.01)
+        sock.settimeout(20)
+        answer = b""
+        while b"RUN_FINISHED" not in answer and b"RUN_ERROR" not in answer:
+            data = sock.recv(65536)
+            if not data:
+                break
+            answer += data
+        sock.close()
+        self.assertIn(b" 200 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertIn(b"RUN_FINISHED", answer)
+        self.assertIn("chunked hello", str(self.gateway.calls))
+
+    def test_a_chunked_trickle_meets_the_deadline(self):
+        # Before, a chunked upload had no overall deadline (30 s per rfile read). Now: the same rule as Content-Length.
+        self.r7_set(BODY_READ_SECONDS=1.0)
+        answer, took = self.r7_send(self.r7_head(b"Transfer-Encoding: chunked\r\n") + b"1000\r\n{", keep_sending=b" ")
+        self.assertIn(b" 400 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertLess(took, 5)
+        self.assertEqual(self.gateway.calls, [])
+
     def test_the_companions_run_headers_come_first(self):
         status, data = self.big_body_over_64k(with_headers=True)
         events = HermesBridgeTests.events(data)
