@@ -217,14 +217,17 @@ class ClientKeys:
         stamp = self._file_stamp()
         if stamp == self._stamp and not initial:
             return
+        # Any failure, of any kind, switches client keys off: a revoked key never survives a reload that
+        # crashed. The stamp is kept so a broken file is not re-read on every request; any change to it
+        # (or its folder) is noticed and loaded again.
         self._stamp = stamp
         try:
             keys = parse(self._read(), self.kind)
             clash = self.gateway_digests.intersection(keys)
             if clash:
                 raise ValueError("a client key equals one of the gateway's own keys")
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            if initial and strict:
+        except Exception as exc:  # noqa: BLE001 - fail closed on anything
+            if initial and strict and isinstance(exc, (OSError, ValueError, UnicodeDecodeError)):
                 raise
             self._keys = {}
             if initial:
@@ -353,6 +356,17 @@ def run_seconds() -> int:
     return int(raw)
 
 
+def run_seconds_or_default(log=None) -> int:
+    """run_seconds(), but a bad setting is logged loudly and the default used: it never stops a
+    gateway that serves OpenBot."""
+    try:
+        return run_seconds()
+    except ValueError as exc:
+        (log or (lambda msg: sys.stderr.write(f"[client-keys] {msg}\n")))(
+            f"BAD {RUN_SECONDS_ENV}: {exc}; using {RUN_SECONDS_DEFAULT} s for client runs")
+        return RUN_SECONDS_DEFAULT
+
+
 def private_group(st: os.stat_result) -> bool:
     """The folder's group is its owner's own private group (same name, primary group, no other members),
     so group-write adds no other writer (the umask 002 convention)."""
@@ -362,7 +376,12 @@ def private_group(st: os.stat_result) -> bool:
         owner, group = pwd.getpwuid(st.st_uid), grp.getgrgid(st.st_gid)
     except (ImportError, KeyError):
         return False
-    return (st.st_gid == owner.pw_gid and group.gr_name == owner.pw_name and not group.gr_mem
+    if st.st_gid == 0:
+        return False  # never root's group: gid-0 processes (containers, Group=root units) could write
+    same_gid = [g for g in grp.getgrall() if g.gr_gid == st.st_gid]
+    if len(same_gid) != 1 or same_gid[0].gr_mem:
+        return False  # a duplicate group number (groupadd -o) or listed members: not private
+    return (st.st_gid == owner.pw_gid and group.gr_name == owner.pw_name
             and not any(p.pw_gid == st.st_gid and p.pw_uid != st.st_uid for p in pwd.getpwall()))
 
 
