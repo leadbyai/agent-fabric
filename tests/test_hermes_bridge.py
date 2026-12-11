@@ -393,6 +393,23 @@ class HermesBridgeTests(unittest.TestCase):
         self.assertTrue(hermes_bridge.hermes_client_route_allowed("GET", "/requests/" + "0" * 64))
         self.assertFalse(hermes_bridge.hermes_client_route_allowed("PUT", "/profiles/pilot/ag-ui"))
 
+    def test_client_never_opens_a_bound_thread_and_openbot_never_names_client_threads(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        self.ledger.map_thread(PROFILE_ID, "client-openwebui/t9", "NATIVE", origin="bound")
+        status, _ = self.request("POST", "/profiles/pilot/ag-ui", {
+            "threadId": "t9", "runId": "r9", "messages": [{"id": "m1", "role": "user", "content": "x"}]}, token=web)
+        self.assertEqual(status, 404)
+        self.assertEqual(self.run_turn(thread="client-openwebui/t1", run="r1")[0], 400)
+        self.assertEqual(self.run_turn(thread="thread-ok", run="r1")[0], 200)
+
     def test_per_profile_tokens_over_http(self):
         import hashlib
         tok_pilot, tok_other = "p" * 43, "o" * 43

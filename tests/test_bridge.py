@@ -563,9 +563,26 @@ sys.exit(1)
             calls.append(1)
             return real(header, all_routes, discovery) if len(calls) == 1 else (None, None, False)
         keys.herdr_grant = grant
-        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("x"), token=web)
-        self.assertIn("revoked while the request waited", body)
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "revoked.sqlite3"))
+        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui",
+                                    self.message("x", file="a,b\n1,2"), token=web)
+        self.assertEqual(status, 401)                     # no busy wait here: refused before any stream
         self.assertEqual(self.prompts, [])
+        # Nothing was staged into the agent's folder, and no request id was recorded for the client.
+        self.assertFalse(list((Path(self.tmp.name) / "pricing").rglob("test.csv")))
+        key = self.bridge.RequestLedger.key("Main", "w3:p1", "client-openwebui/t1", "r1")
+        self.assertIsNone(self.bridge.CLIENT_REQUESTS.owner(key))
+
+    def test_openbot_keys_cannot_name_client_threads(self):
+        import hashlib
+        message = self.message("x")
+        message["threadId"] = "client-openwebui/t1"
+        self.assertEqual(self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", message)[0], 200)  # feature off
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(b'C' * 43).hexdigest()}\n")
+        message["runId"] = "r2"
+        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", message)
+        self.assertEqual(status, 400)
+        self.assertEqual(len(self.prompts), 1)
 
     def test_client_key_gets_no_browser_or_file_hand_back(self):
         import hashlib

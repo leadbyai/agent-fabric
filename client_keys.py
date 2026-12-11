@@ -25,10 +25,12 @@ Safety (checked at every load, not only at install): the file is opened without 
 symlinks, must be a regular file owned by an allowed owner (root for the Herdr gateway; root or the
 gateway's own user for the user-level Hermes gateway), not group/other-writable, at most 1 MiB, and
 read from the same descriptor that was checked. Its folder must be owned by an allowed owner and not
-group/other-writable.
+group/other-writable, and every folder above it must be owned by root or an allowed owner, be no
+symlink, and not be group/other-writable (a root-owned sticky folder such as /tmp is allowed).
 
 Run ``python3 client_keys.py issue <client> <scope> [<scope> ...] [--model-switch]`` to make a key:
-it prints the key once (for the app's operator) and the line(s) to add to the file.
+it prints the key once on stderr (for the app's operator) and only the line(s) to add to the file on
+stdout, so ``... | sudo tee -a FILE`` never writes the key itself into the file.
 """
 
 from __future__ import annotations
@@ -59,7 +61,9 @@ MAX_FILE_BYTES = 1024 * 1024
 # Client-key requests in flight (queued or running) at once: per client, and all clients together.
 # The gateway's own keys never count, so OpenBot always keeps the rest of the queue and run slots.
 CLIENT_MAX_INFLIGHT = 2
-CLIENTS_MAX_INFLIGHT = 4
+CLIENTS_MAX_INFLIGHT = 2
+CLIENT_THREAD_PREFIX = "client-"
+O_PATH = getattr(os, "O_PATH", 0)  # Linux: search-only folders (0711, 0751) still open
 
 
 def bearer_digest(header: str) -> str | None:
@@ -147,7 +151,7 @@ class ClientKeys:
         """The file's text, opened without following symlinks and checked on the open descriptors."""
         if not self.path.is_absolute():
             raise PermissionError("client key file path must be absolute")
-        dfd = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        dfd = self._open_folder()
         try:
             dst = os.fstat(dfd)
             if dst.st_uid not in self.owners:
@@ -180,6 +184,30 @@ class ClientKeys:
         finally:
             os.close(fd)
         return b"".join(chunks).decode("utf-8")
+
+    def _open_folder(self) -> int:
+        """The key file's folder, reached one component at a time from / without following symlinks.
+        Every folder above it must be owned by root or an allowed owner and not group/other-writable
+        (a root-owned sticky folder like /tmp is fine: nobody else can replace what is in it)."""
+        flags = (O_PATH or os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC
+        fd = os.open("/", flags)
+        try:
+            for part in self.path.parent.parts[1:]:
+                st = os.fstat(fd)
+                if st.st_uid not in self.owners | {0}:
+                    raise PermissionError("a folder above the client key file has the wrong owner")
+                if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX):
+                    raise PermissionError("a folder above the client key file is writable by group or others")
+                try:
+                    nfd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
+                except OSError as exc:
+                    raise PermissionError("a folder above the client key file is missing or a symlink") from exc
+                os.close(fd)
+                fd = nfd
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
 
     def _reload(self, initial: bool = False, strict: bool = True) -> None:
         stamp = self._file_stamp()
@@ -269,7 +297,8 @@ class ClientRequests:
         self.all_clients = all_clients
         self.remember = remember
         self._lock = threading.Lock()
-        self._owner: collections.OrderedDict[str, str] = collections.OrderedDict()
+        # Per client, so one client's requests can never push another client's ids out.
+        self._owned: dict[str, collections.OrderedDict[str, None]] = {}
         self._inflight: collections.Counter[str] = collections.Counter()
 
     def take_slot(self, client: str) -> bool:
@@ -287,15 +316,17 @@ class ClientRequests:
                 del self._inflight[client]
 
     def record(self, request_id: str, client: str) -> None:
+        """Call only for a request row this client has just created."""
         with self._lock:
-            self._owner[request_id] = client
-            self._owner.move_to_end(request_id)
-            while len(self._owner) > self.remember:
-                self._owner.popitem(last=False)
+            owned = self._owned.setdefault(client, collections.OrderedDict())
+            owned[request_id] = None
+            owned.move_to_end(request_id)
+            while len(owned) > self.remember:
+                owned.popitem(last=False)
 
     def owner(self, request_id: str) -> str | None:
         with self._lock:
-            return self._owner.get(request_id)
+            return next((c for c, owned in self._owned.items() if request_id in owned), None)
 
     def visible(self, request_id: str, client: str | None) -> bool:
         """The gateway's own keys (client None) see every id in their scope; a client its own only."""
@@ -305,7 +336,12 @@ class ClientRequests:
 def client_thread_id(client: str, thread_id: str) -> str:
     """A client's thread ids live in their own namespace, so one can never name (and resume) an
     OpenBot thread or another client's."""
-    return f"client-{client}/{thread_id}"
+    return f"{CLIENT_THREAD_PREFIX}{client}/{thread_id}"
+
+
+def is_client_thread(thread_id: str) -> bool:
+    """A thread id in the client namespace: refused from the gateway's own keys."""
+    return thread_id.startswith(CLIENT_THREAD_PREFIX)
 
 
 def check_path(path: str) -> str:
@@ -336,12 +372,15 @@ def route_in_scope(scope, session: str, pane: str) -> bool:
     return isinstance(scope, frozenset) and ((session, pane) in scope or (session, ALL) in scope)
 
 
-def issue(argv: list[str], out=sys.stdout) -> int:
-    """issue <client> <scope> [<scope> ...] [--model-switch]: a new key and its file line(s)."""
+def issue(argv: list[str], out=None, err=None) -> int:
+    """issue <client> <scope> [<scope> ...] [--model-switch]: the key on stderr, the file line(s) alone on
+    stdout (safe to pipe into the file)."""
+    out = out or sys.stdout
+    err = err or sys.stderr
     switch = MODEL_SWITCH in argv or "--model-switch" in argv
     args = [a for a in argv if a not in ("--model-switch", MODEL_SWITCH)]
     if len(args) < 2 or not CLIENT_RE.fullmatch(args[0]):
-        out.write("usage: client_keys.py issue <client> <scope> [<scope> ...] [--model-switch]\n")
+        err.write("usage: client_keys.py issue <client> <scope> [<scope> ...] [--model-switch]\n")
         return 2
     client, scopes = args[0], args[1:]
     key = secrets.token_urlsafe(32)
@@ -349,10 +388,11 @@ def issue(argv: list[str], out=sys.stdout) -> int:
     lines = "".join(f"{client} {scope} {digest}{' ' + MODEL_SWITCH if switch else ''}\n" for scope in scopes)
     kinds = [k for k in ("herdr", "hermes") if _parses(lines, k)]
     if not kinds:
-        out.write("error: a scope is not valid for either gateway\n")
+        err.write("error: a scope is not valid for either gateway\n")
         return 2
-    out.write(f"key (give it to the app's operator privately; it is not stored anywhere): {key}\n")
-    out.write(f"add to the client key file ({' or '.join(kinds)} gateway):\n{lines}")
+    err.write(f"key (give it to the app's operator privately; it is not stored anywhere): {key}\n")
+    err.write(f"the line(s) below go into the client key file ({' or '.join(kinds)} gateway)\n")
+    out.write(lines)
     return 0
 
 
