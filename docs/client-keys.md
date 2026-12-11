@@ -61,8 +61,10 @@ Scopes still apply inside these routes.
 - A key revoked while its request waits in the queue sends nothing: it is re-checked before any file
   is written into the agent's folder and again just before the prompt goes in.
 - A client's run ends after **30 minutes** (`OPENBOT_BRIDGE_CLIENT_RUN_SECONDS`, 60–7200): it gets
-  `RUN_ERROR` and its slot is released. The agent may still finish its turn; nothing is resubmitted.
-  OpenBot's own runs keep the gateway's normal limits.
+  `RUN_ERROR` and its slot is released. The agent may still finish its turn; nothing is resubmitted,
+  and a reply that lands just after the limit leaves that request marked `uncertain` in the ledger.
+  OpenBot's own runs keep the gateway's normal limits. A bad value is logged loudly and 1800 is used;
+  it never stops the gateway.
 - Thread ids starting with `client-` are the clients' own: on a gateway with client keys configured,
   OpenBot's keys are refused (400) if they name one. A client never opens an operator-bound Hermes
   thread.
@@ -89,8 +91,12 @@ gateway opens the file **without following symlinks**, checks the open file (reg
 owner, not group/other-writable, at most 1 MiB) and reads it from that same descriptor; it also checks
 the folder and every folder above it, reached one step at a time without following symlinks: each must
 be owned by root or an allowed owner, and writable by nobody else (no other-write; group-write only
-when the group is the owner's own private group, as on umask 002 hosts). A root-owned sticky folder
-such as `/tmp` may sit *above* the key's folder, never be it. The installers refuse the same.
+when the group is the owner's own private group, as on umask 002 hosts: the owner's primary group,
+of the same name, the only group with that number, with no listed members, no other user's primary
+group, and never group 0). The user and group lists come from the system's name service; users
+or groups that only a directory service (SSSD/LDAP) can enumerate may be missed, so on such hosts
+prefer folders that are not group-writable at all. A root-owned sticky folder
+such as `/tmp` may sit *above* the key's folder; the key's own folder is never sticky. The installers refuse the same.
 In practice: keep the Herdr file under `/etc`, never under a home folder, `/tmp` or `/var/tmp` (the
 Herdr service runs with a private `/tmp`, so it could not see the file; the installer refuses those).
 If a folder on the way is group-writable by a shared group, fix it with `chmod g-w <folder>`.

@@ -14,7 +14,7 @@ declare -A EXTRA_SHA256=(
   [activity_line.py]="f05480e88bf2b84cb90c7d974d2e74381df0e743aa066765d6e346972b701866"
   [herdr_browser.py]="c2fd95f826bbfc608d7e270a7f60e1244a3bf6c9f05aab09984b5743f5367573"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
-  [client_keys.py]="9c193344db036905703edd69a2b7044bc7995c4c0915404a33c99852162770d2"
+  [client_keys.py]="96b64f1b93d0d4efd1033dfd7807aa1c830b8c4ad93cfc75bffeed82017ffe28"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
@@ -48,10 +48,13 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 private_group_folder() {
   local dir="$1" uid gid owner group others
   uid="$(stat -c %u "$dir")"; gid="$(stat -c %g "$dir")"
+  [[ "$gid" != 0 ]] || return 1  # never root's group (gid-0 processes could write)
   owner="$(getent passwd "$uid")" || return 1
   group="$(getent group "$gid")" || return 1
   [[ "$(cut -d: -f4 <<<"$owner")" == "$gid" && "$(cut -d: -f1 <<<"$group")" == "$(cut -d: -f1 <<<"$owner")" ]] || return 1
-  [[ -z "$(cut -d: -f4 <<<"$group")" ]] || return 1
+  # Exactly one group with that number (no groupadd -o duplicate), and it lists no members.
+  [[ "$(getent group | awk -F: -v g="$gid" '$3 == g' | wc -l)" == 1 ]] || return 1
+  [[ -z "$(getent group | awk -F: -v g="$gid" '$3 == g {print $4}')" ]] || return 1
   others="$(getent passwd | awk -F: -v g="$gid" -v u="$uid" '$4 == g && $3 != u' | wc -l)"
   (( others == 0 ))
 }
@@ -65,7 +68,10 @@ check_key_folders() {
     [[ -d "$dir" && ! -L "$dir" ]] || die "$dir (above --client-keys-file) must be a real folder, not a symlink"
     uid="$(stat -c %u "$dir")"; mode=$((8#$(stat -c %a "$dir")))
     [[ "$uid" =~ ^($owner_re)$ ]] || die "$dir (on the way to --client-keys-file) has the wrong owner"
-    if [[ "$uid" == 0 && $(( mode & 8#1000 )) != 0 && "$dir" != "$last" ]]; then
+    if [[ "$dir" == "$last" && $(( mode & 8#1000 )) != 0 ]]; then
+      die "$dir (the folder of --client-keys-file) must not be a sticky folder"
+    fi
+    if [[ "$uid" == 0 && $(( mode & 8#1000 )) != 0 ]]; then
       continue  # root-owned sticky (/tmp): nobody else can replace what is in it
     fi
     if (( (mode & 8#002) != 0 )) || { (( (mode & 8#020) != 0 )) && ! private_group_folder "$dir"; }; then

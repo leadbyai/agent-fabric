@@ -52,6 +52,9 @@ class InstallerFolderChecks(unittest.TestCase):
                 if not link.exists():
                     link.symlink_to(self.base / "keys")
                 self.assertIn("not a symlink", self.check(script, link / "client-keys.sha256").stdout)
+                os.chmod(self.base / "keys", 0o1700)                      # sticky key folder: refused
+                self.assertIn("must not be a sticky folder", self.check(script, self.file).stdout)
+                os.chmod(self.base / "keys", 0o700)
                 # A key file directly in a sticky folder (like /tmp itself) is refused.
                 self.assertNotIn("PASS", self.check(script, Path("/tmp/client-keys.sha256")).stdout)
 
