@@ -193,6 +193,8 @@ ROUTE_HASHES: dict[tuple[str, str], str] = (
     parse_route_hashes(Path(ROUTE_TOKENS_FILE).read_text(encoding="utf-8")) if ROUTE_TOKENS_FILE else {})
 # Named keys for other apps, loaded by main(); None = the feature is off.
 CLIENT_KEYS = None
+# Which client started which request, and the client-key slot caps (client_keys.ClientRequests).
+CLIENT_REQUESTS = client_keys.ClientRequests() if client_keys is not None else None
 
 
 def credential_scope(header: str, token: str = "", token_sha256: str = "",
@@ -213,6 +215,24 @@ def credential_scope(header: str, token: str = "", token_sha256: str = "",
         digest = hashlib.sha256(presented.encode("utf-8")).hexdigest()
         return ALL_ROUTES if hmac.compare_digest(digest, token_sha256) else None
     return ALL_ROUTES if token and hmac.compare_digest(header, "Bearer " + token) else None
+
+
+REQUEST_ROUTE = re.compile(r"/requests/[a-f0-9]{64}\Z")
+
+
+def client_route_allowed(method: str, path: str) -> bool:
+    """The allowlist for client keys (docs/client-keys.md); every other route answers 401 to them.
+    Within these, the usual scope checks apply, /requests and /attention show only the client's own
+    requests, and PUT .../model needs the key's model-switch flag."""
+    path = path.rstrip("/") or "/"
+    if method == "GET":
+        return (path in ("/agents", "/attention") or bool(REQUEST_ROUTE.fullmatch(path))
+                or bool(MODEL_ROUTE.fullmatch(path)))
+    if method == "POST":
+        return bool(AGENT_ROUTE.fullmatch(path))
+    if method == "PUT":
+        return bool(MODEL_ROUTE.fullmatch(path))
+    return False
 
 
 def in_scope(scope, session: str, pane: str) -> bool:
@@ -1113,14 +1133,35 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(),
                                           format_string % args))
 
+    # Set by scope(): the client key's name for this request (None for the gateway's own keys), and
+    # whether that key may switch models (the gateway's own keys always may, as before).
+    client: str | None = None
+    client_model_switch = False
+    client_slot = False
+
     def scope(self):
         header = self.headers.get("Authorization", "")
         scope = credential_scope(header, TOKEN, TOKEN_SHA256, ROUTE_HASHES)
+        self.client, self.client_model_switch = None, False
         if scope is None and CLIENT_KEYS is not None:
-            client, scope = CLIENT_KEYS.herdr_access(header, ALL_ROUTES, globals().get("DISCOVERY"))
+            client, scope, switch = CLIENT_KEYS.herdr_grant(header, ALL_ROUTES, globals().get("DISCOVERY"))
             if client:
-                self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+                path = urlsplit(self.path).path
+                if not client_route_allowed(self.command, path):
+                    # Deny by default: a client key reaches only the routes listed in CLIENT_ROUTES.
+                    self.log_message("client=%s refused %s %s", client, self.command, path)
+                    return None
+                self.client, self.client_model_switch = client, switch
+                self.log_message("client=%s %s %s", client, self.command, path)
         return scope
+
+    def client_still_allowed(self, session: str, pane: str) -> bool:
+        """Re-check a client key just before its prompt is sent: a key revoked while the request
+        waited in the queue sends nothing."""
+        if self.client is None:
+            return True
+        client, scope, _ = CLIENT_KEYS.herdr_grant(self.headers.get("Authorization", ""), ALL_ROUTES, None)
+        return client == self.client and in_scope(scope, session, pane)
 
     def authorized(self) -> bool:
         return self.scope() is not None
@@ -1197,6 +1238,8 @@ class Handler(BaseHTTPRequestHandler):
             record = LEDGER.get(key)
             if record is not None and not in_scope(scope, record["session"], record["pane"]):
                 record = None  # another agent's request: indistinguishable from unknown
+            if record is not None and not (self.client is None or CLIENT_REQUESTS.visible(key, self.client)):
+                record = None  # a client key reads only the requests it started itself
             if record is None:
                 self.json_response(404, {"error": "not_found"})
             else:
@@ -1222,11 +1265,12 @@ class Handler(BaseHTTPRequestHandler):
                                          "offline_sessions": [s["name"] for s in sessions
                                                               if not s["online"]],
                                          "unresolved_requests": [r for r in (LEDGER.unresolved() if LEDGER else [])
-                                                                 if in_scope(scope, r["session"], r["pane"])]})
+                                                                 if in_scope(scope, r["session"], r["pane"])
+                                                                 and (self.client is None or CLIENT_REQUESTS.visible(r["id"], self.client))]})
             else:
                 self.json_response(200, {"version": "0.7.0", "sessions": sessions})
             return
-        if path == "/agent" and TARGET and scope == ALL_ROUTES:
+        if path == "/agent" and TARGET and scope == ALL_ROUTES and self.client is None:
             try:
                 self.json_response(200, {"target": TARGET, "machine": MACHINE or "local",
                                          "state": target_state()})
@@ -1283,6 +1327,10 @@ class Handler(BaseHTTPRequestHandler):
         if not MODEL_SWITCH:
             self.json_response(403, {"error": "model_switch_disabled"})
             return
+        if self.client is not None and not self.client_model_switch:
+            self.json_response(403, {"error": "model_switch_not_allowed",
+                                     "message": "This client key may read the model but not switch it"})
+            return
         try:
             models = agent_catalogue(session, pane_id, kind)
             option, effort = model_control.validate(models, body.get("model"), body.get("effort"))
@@ -1323,6 +1371,10 @@ class Handler(BaseHTTPRequestHandler):
                                                            observed_at=observed_iso(time.monotonic())))
         finally:
             lock.release()
+
+    def offers_send_file(self, body: dict) -> bool:
+        """send_file hand-back is OpenBot's; a client key's reply carries its pictures inline."""
+        return self.client is None and offers_send_file(body)
 
     def send_event(self, payload: dict) -> None:
         message = "data: " + json.dumps(payload, separators=(",", ":")) + "\n\n"
@@ -1727,6 +1779,14 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def do_POST(self) -> None:
+        try:
+            self.post()
+        finally:
+            if self.client_slot:
+                CLIENT_REQUESTS.release_slot(self.client)
+                self.client_slot = False
+
+    def post(self) -> None:
         path = urlsplit(self.path).path.rstrip("/")
         browser = BROWSER_ROUTE.fullmatch(path)
         if browser:
@@ -1742,9 +1802,16 @@ class Handler(BaseHTTPRequestHandler):
         if scope is None:
             self.json_response(401, {"error": "unauthorized"})
             return
-        if (match and not in_scope(scope, *match.groups())) or (legacy and scope != ALL_ROUTES):
+        if (match and not in_scope(scope, *match.groups())) or (legacy and (scope != ALL_ROUTES or self.client)):
             self.json_response(404, {"error": "agent_not_found"})
             return
+        if self.client is not None:
+            # Client keys share a few slots between them, so they can never fill OpenBot's queue.
+            if not CLIENT_REQUESTS.take_slot(self.client):
+                self.json_response(503, {"error": "This client key is at its in-flight request limit",
+                                         "code": "client_capacity"})
+                return
+            self.client_slot = True
         # OpenBot's bookkeeping after our send_file calls is answered right here, before the pane is even
         # looked up: the pictures are already stored, so a closed pane or a Herdr blip must not fail it.
         # The body is read and parsed once, here; the raw bytes are let go and the run below uses this
@@ -1764,7 +1831,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001 - raised below, where the run reads its body
             body_error = error
         if prepared is not None:
-            continuation = send_file_continuation(prepared)
+            continuation = send_file_continuation(prepared) if self.client is None else None
             if continuation is not None:
                 self.answer_send_file_continuation(prepared, continuation)
                 return
@@ -1826,7 +1893,11 @@ class Handler(BaseHTTPRequestHandler):
         thread_id = str(body.get("threadId") or uuid.uuid4())
         run_id = str(body.get("runId") or uuid.uuid4())
         msg_id = str(uuid.uuid4())
-        request_key = LEDGER.key(session, pane_id, thread_id, run_id) if LEDGER else ""
+        # A client's thread ids get their own namespace in the ledger: it can never name OpenBot's runs.
+        ledger_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        request_key = LEDGER.key(session, pane_id, ledger_thread, run_id) if LEDGER else ""
+        if self.client is not None and request_key:
+            CLIENT_REQUESTS.record(request_key, self.client)
         input_digest = LEDGER.fingerprint(user_text, attachments) if LEDGER else ""
         if LEDGER:
             previous = LEDGER.get(request_key)
@@ -1979,9 +2050,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
             browser_hint = ""
             try:
-                browser_turn = herdr_browser.open_turn(body.get("forwardedProps"),
-                                                       self.headers.get("Authorization"),
-                                                       outbox, self.gateway_address())
+                # Never for a client key: OpenBot's browser and file hand-back are OpenBot's alone.
+                browser_turn = None if self.client else herdr_browser.open_turn(
+                    body.get("forwardedProps"), self.headers.get("Authorization"),
+                    outbox, self.gateway_address())
             except OSError as exc:
                 self.log_message("OpenBot browser unavailable for this request (%s)", type(exc).__name__)
             if browser_turn is not None:
@@ -1998,9 +2070,11 @@ class Handler(BaseHTTPRequestHandler):
                 "the image files in that directory. No OPENBOT_IMAGE declaration or "
                 "special reply formatting is needed. This is optional; never claim a "
                 "screenshot was attached unless you saved the image. "
-                + ("Each picture can be up to 8 MB. " if offers_send_file(body) else "")
+                + ("Each picture can be up to 8 MB. " if self.offers_send_file(body) else "")
                 + f"{browser_hint}Keep the response concise."
             )
+            if not self.client_still_allowed(session, pane_id):
+                raise RuntimeError("This client key was revoked while the request waited. No prompt submitted.")
             if LEDGER:
                 try:
                     reserved = LEDGER.reserve(request_key, session, pane_id,
@@ -2020,7 +2094,7 @@ class Handler(BaseHTTPRequestHandler):
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
             outgoing: list = []
-            if offers_send_file(body):
+            if self.offers_send_file(body):
                 # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
                 try:
                     response, outgoing = collect_for_send_file(response, outbox)
