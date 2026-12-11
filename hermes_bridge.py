@@ -35,6 +35,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import bridge
+try:
+    import client_keys  # named keys for apps other than OpenBot (docs/client-keys.md)
+except ImportError:  # an install without it: the feature stays off
+    client_keys = None
 from request_ledger import RequestLedger
 
 VERSION = "0.8.0-hermes.5"
@@ -147,8 +151,21 @@ def parse_profile_hashes(text: str) -> dict[str, str]:
     return hashes
 
 
-def bearer_scope(header: str, config: dict) -> tuple[str, ...]:
-    """Profiles the presented bearer may use (empty tuple = unauthorized).
+def bearer_scope(header: str, config: dict, on_client=None) -> tuple[str, ...]:
+    """Profiles the presented bearer may use (empty tuple = unauthorized). The gateway's own keys
+    first; then, when configured, a named client key (client_keys.py), reported to on_client."""
+    own = own_bearer_scope(header, config)
+    keys = config.get("client_keys")
+    if own or keys is None:
+        return own
+    client, allowed = keys.hermes_access(header, tuple(config.get("profiles") or ()))
+    if client and on_client:
+        on_client(client)
+    return allowed
+
+
+def own_bearer_scope(header: str, config: dict) -> tuple[str, ...]:
+    """Profiles the gateway's own credentials allow (empty tuple = unauthorized).
     With per-profile hashes a token reaches only its own profile; a single bridge-wide token or
     hash (the older configuration) reaches every exposed profile."""
     import hmac
@@ -430,6 +447,16 @@ async def open_session(client, ledger: HermesLedger, profile_id: str, thread_id:
     return session_id, True
 
 
+def hermes_client_route_allowed(method: str, path: str) -> bool:
+    """The allowlist for client keys: profile listing, own request status, and per-profile ag-ui."""
+    path = path.rstrip("/") or "/"
+    if method == "GET":
+        return path == "/agents" or bool(bridge.REQUEST_ROUTE.fullmatch(path))
+    if method == "POST":
+        return bool(ROUTE_RE.fullmatch(path))
+    return False
+
+
 class HermesHandler(bridge.Handler):
     server_version = f"AgentFabricHermes/{VERSION}"
     config: dict = {}
@@ -437,7 +464,20 @@ class HermesHandler(bridge.Handler):
     ledger: HermesLedger | None = None
 
     def scope(self) -> tuple[str, ...]:
-        return bearer_scope(self.headers.get("Authorization", ""), self.config)
+        self.client = None
+
+        def on_client(client: str) -> None:
+            self.client = client
+        path = urlsplit(self.path).path
+        scope = bearer_scope(self.headers.get("Authorization", ""), self.config, on_client=on_client)
+        if self.client is not None:
+            if not hermes_client_route_allowed(self.command, path):
+                # Deny by default: a client key reaches only the listed routes.
+                self.log_message("client=%s refused %s %s", self.client, self.command, path)
+                self.client = None
+                return ()
+            self.log_message("client=%s %s %s", self.client, self.command, path)
+        return scope
 
     def profile_id_scope(self, scope: tuple[str, ...]) -> set[str]:
         return {str(self.connector.profile_home(name)) for name in scope}
@@ -464,6 +504,8 @@ class HermesHandler(bridge.Handler):
             record = self.ledger.get(key) if re.fullmatch(r"[a-f0-9]{64}", key) else None
             if record is not None and record["session"] not in self.profile_id_scope(scope):
                 record = None  # another profile's request: indistinguishable from unknown
+            if record is not None and not (self.client is None or bridge.CLIENT_REQUESTS.visible(key, self.client)):
+                record = None  # a client key reads only the requests it started itself
             if record is None:
                 self.json_response(404, {"error": "not_found"})
             else:
@@ -473,6 +515,22 @@ class HermesHandler(bridge.Handler):
         self.json_response(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
+        try:
+            self.post()
+        finally:
+            if self.client_slot:
+                bridge.CLIENT_REQUESTS.release_slot(self.client_slot)
+                self.client_slot = None
+
+    def client_still_allowed(self, name: str) -> bool:
+        """Re-check a client key just before its prompt is sent (it may have been revoked)."""
+        if self.client is None:
+            return True
+        client, allowed = self.config["client_keys"].hermes_access(
+            self.headers.get("Authorization", ""), tuple(self.config.get("profiles") or ()))
+        return client == self.client and name in allowed
+
+    def post(self) -> None:
         scope = self.scope()
         if not scope:
             self.json_response(401, {"error": "unauthorized"})
@@ -481,6 +539,13 @@ class HermesHandler(bridge.Handler):
         if not match or match.group(1) not in scope:
             self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
             return
+        if self.client is not None:
+            # Client keys share a few slots between them, so they can never crowd out OpenBot.
+            if not bridge.CLIENT_REQUESTS.take_slot(self.client):
+                self.json_response(503, {"error": "This client key is at its in-flight request limit",
+                                         "code": "client_capacity"})
+                return
+            self.client_slot = self.client
         name = match.group(1)
         try:
             body = json.loads(self.read_request_body())
@@ -503,7 +568,20 @@ class HermesHandler(bridge.Handler):
         endpoint = found.endpoint
         thread_id = str(body.get("threadId") or uuid.uuid4())
         run_id = str(body.get("runId") or uuid.uuid4())
-        key = RequestLedger.key(endpoint.profile_id, "hermes", thread_id, run_id)
+        # A client's threads get their own namespace: it can never resume OpenBot's Hermes session.
+        session_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        if (self.client is None and self.config.get("client_keys") is not None
+                and client_keys.is_client_thread(thread_id)):
+            # The client namespace is the clients' own: OpenBot's keys never name a thread in it.
+            self.json_response(400, {"error": "invalid thread id"})
+            return
+        if self.client is not None:
+            mapping = self.ledger.thread_session(endpoint.profile_id, session_thread)
+            if mapping and mapping[1] == "bound":
+                # Defence in depth: a client never opens an operator-bound thread.
+                self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
+                return
+        key = RequestLedger.key(endpoint.profile_id, "hermes", session_thread, run_id)
         fingerprint = RequestLedger.fingerprint(text, [])
         previous = self.ledger.get(key)
         if previous:
@@ -517,7 +595,12 @@ class HermesHandler(bridge.Handler):
                 self.send_event({"type": "RUN_ERROR", "message":
                                  f"Request {key} is already {previous['state']}. No duplicate prompt sent."})
             return
-        self.ledger.reserve(key, endpoint.profile_id, "hermes", fingerprint, run_id)
+        if not self.client_still_allowed(name):
+            self.json_response(401, {"error": "unauthorized"})
+            return
+        reserved = self.ledger.reserve(key, endpoint.profile_id, "hermes", fingerprint, run_id)
+        if self.client is not None and reserved.get("created"):
+            bridge.CLIENT_REQUESTS.record(key, self.client)  # only a row this client just created
         self.start_stream(thread_id, run_id)
         detached = {"value": False}
 
@@ -531,14 +614,15 @@ class HermesHandler(bridge.Handler):
 
         async def work() -> str:
             async with self.connector.connect(endpoint) as client:
-                session_id, created = await open_session(client, self.ledger, endpoint.profile_id, thread_id,
+                session_id, created = await open_session(client, self.ledger, endpoint.profile_id, session_thread,
                                                          allow_native=self.config.get("allow_native", False),
                                                          follow_profile=self.config.get("follow_profile", True))
                 emit({"type": "CUSTOM", "name": "agent-fabric.progress",
                       "value": {"state": "submitted", "session": "created" if created else "resumed"}})
                 turn = Turn(client, emit, session_id=session_id,
-                            input_id=stable_id("input", endpoint.profile_id, thread_id, run_id),
-                            text=text, timeout=self.config["timeout"],
+                            input_id=stable_id("input", endpoint.profile_id, session_thread, run_id),
+                            text=text, timeout=(self.config["timeout"] if self.client is None else
+                                                min(self.config["timeout"], bridge.CLIENT_RUN_SECONDS)),
                             approval_wait=self.config["approval_wait"])
                 return await turn.run()
 
@@ -586,6 +670,17 @@ def main() -> None:
         sys.exit("OPENBOT_BRIDGE_TIMEOUT_SECONDS must be between 30 and 3600")
     if not 0 <= config["approval_wait"] <= 600:
         sys.exit("HERMES_APPROVAL_WAIT_SECONDS must be between 0 and 600")
+    config["client_keys"] = None
+    if os.environ.get("OPENBOT_BRIDGE_CLIENT_KEYS_FILE", "").strip():
+        if client_keys is None:
+            sys.exit("OPENBOT_BRIDGE_CLIENT_KEYS_FILE is set but client_keys.py is not installed")
+        try:
+            config["client_keys"] = client_keys.from_env("hermes", client_keys.digests_of(
+                tokens=[config["token"]],
+                hashes=[config["token_sha256"], *config["profile_hashes"].values()]))
+        except (OSError, ValueError) as exc:
+            sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
+        bridge.CLIENT_RUN_SECONDS = client_keys.run_seconds_or_default()
     os.umask(0o077)
     HermesHandler.config = config
     HermesHandler.ledger = HermesLedger(config["ledger"])
