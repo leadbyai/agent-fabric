@@ -18,7 +18,7 @@ declare -A EXTRA_SHA256=(
   [herdr_browser.py]="495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"
-  [client_keys.py]="4828ff5eb2fc1938d71c8da148618b5481ddf1b44a3fb7ee099291ccb3dbd9ac"
+  [client_keys.py]="c799b74270e9a04e4125cc297f25b38bf4ab0f9004ff8114229370d080b28698"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
@@ -51,6 +51,23 @@ usage() {
   printf 'Usage: sudo bash install.sh --user USER --sessions NAME[,NAME] --roots DIR[:DIR] [--artifact-mode inline|signed_url --public-origin https://AGENT-HOST] [--legacy-target NAME --legacy-workdir DIR] [--token-file PATH] [--port 8766] [--busy-wait-seconds 600] [--recovery-seconds 600] [--source-dir DIR [--expect-bridge-sha256 HEX] [--expect-ledger-sha256 HEX] [--expect-extra-sha256 MODULE.py=HEX ...]] [--bind 127.0.0.1|TAILSCALE-IP] [--token-file PATH | --token-sha256 HEX] [--route-token-sha256 SESSION/PANE=HEX ... [--route-tokens-only]] [--sessions auto --deny-sessions NAME[,NAME]] [--discovery-token-sha256 HEX] [--openbot-browser-url https://OPENBOT-HOST/api/agent-fabric/browser] [--client-keys-file /etc/agent-fabric/client-keys/herdr.sha256] [--instance NAME] [--no-start]\n'
 }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+# Every folder from / down to the key file's folder: no symlink, owned by root (or OWNER), and not
+# group/other-writable unless it is a root-owned sticky folder such as /tmp. The gateway checks the same.
+check_key_folders() {
+  local path="$1" owner_re="$2" dir="" part mode uid
+  local -a parts
+  IFS=/ read -ra parts <<<"${path%/*}"
+  for part in "${parts[@]}" ; do
+    [[ -z "$part" ]] && continue
+    dir="$dir/$part"
+    [[ -d "$dir" && ! -L "$dir" ]] || die "$dir (above --client-keys-file) must be a real folder, not a symlink"
+    uid="$(stat -c %u "$dir")"; mode="$(stat -c %a "$dir")"
+    [[ "$uid" =~ ^($owner_re)$ ]] || die "$dir (above --client-keys-file) has the wrong owner"
+    if (( (8#$mode & 8#022) != 0 )) && ! [[ "$uid" == 0 && $(( 8#$mode & 8#1000 )) != 0 ]]; then
+      die "$dir (above --client-keys-file) must not be group/other-writable"
+    fi
+  done
+}
 
 # Backend choice. herdr (default) is the unchanged Herdr gateway install below.
 #   --backend hermes  delegates to install-hermes.sh (run as the Hermes user, no sudo); every other
@@ -142,6 +159,7 @@ if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   CLIENT_KEYS_DIR="$(dirname "$CLIENT_KEYS_FILE")"
   [[ "$(stat -c %u "$CLIENT_KEYS_DIR")" == 0 ]] || die "The folder of --client-keys-file must be owned by root"
   (( (8#$(stat -c %a "$CLIENT_KEYS_DIR") & 8#022) == 0 )) || die "The folder of --client-keys-file must not be group/other-writable"
+  check_key_folders "$CLIENT_KEYS_FILE" "0"
   runuser -u "$RUN_USER" -- test -r "$CLIENT_KEYS_FILE" || die "--client-keys-file must be readable by $RUN_USER"
 fi
 [[ -z "$DENY_SESSIONS" || "$DENY_SESSIONS" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || die "Invalid --deny-sessions"
