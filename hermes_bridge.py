@@ -570,6 +570,16 @@ async def open_session(client, ledger: HermesLedger, profile_id: str, thread_id:
     return session_id, True
 
 
+def hermes_client_route_allowed(method: str, path: str) -> bool:
+    """The allowlist for client keys: profile listing, own request status, and per-profile ag-ui."""
+    path = path.rstrip("/") or "/"
+    if method == "GET":
+        return path == "/agents" or bool(bridge.REQUEST_ROUTE.fullmatch(path))
+    if method == "POST":
+        return bool(ROUTE_RE.fullmatch(path))
+    return False
+
+
 class HermesHandler(bridge.Handler):
     server_version = f"AgentFabricHermes/{VERSION}"
     config: dict = {}
@@ -577,9 +587,26 @@ class HermesHandler(bridge.Handler):
     ledger: HermesLedger | None = None
 
     def scope(self) -> tuple[str, ...]:
-        return bearer_scope(self.headers.get("Authorization", ""), self.config,
-                            on_client=lambda client: self.log_message(
-                                "client=%s %s %s", client, self.command, urlsplit(self.path).path))
+        self.client = None
+
+        def on_client(client: str) -> None:
+            self.client = client
+            self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+        scope = bearer_scope(self.headers.get("Authorization", ""), self.config, on_client=on_client)
+        if self.client is not None and not hermes_client_route_allowed(self.command, urlsplit(self.path).path):
+            # Deny by default: a client key reaches only the listed routes.
+            self.log_message("client=%s refused %s %s", self.client, self.command, urlsplit(self.path).path)
+            self.client = None
+            return ()
+        return scope
+
+    def client_still_allowed(self, name: str) -> bool:
+        """Re-check a client key just before its prompt is sent (it may have been revoked)."""
+        if self.client is None:
+            return True
+        client, allowed = self.config["client_keys"].hermes_access(
+            self.headers.get("Authorization", ""), tuple(self.config.get("profiles") or ()))
+        return client == self.client and name in allowed
 
     def profile_id_scope(self, scope: tuple[str, ...]) -> set[str]:
         return {str(self.connector.profile_home(name)) for name in scope}
@@ -606,6 +633,8 @@ class HermesHandler(bridge.Handler):
             record = self.ledger.get(key) if re.fullmatch(r"[a-f0-9]{64}", key) else None
             if record is not None and record["session"] not in self.profile_id_scope(scope):
                 record = None  # another profile's request: indistinguishable from unknown
+            if record is not None and not (self.client is None or bridge.CLIENT_REQUESTS.visible(key, self.client)):
+                record = None  # a client key reads only the requests it started itself
             if record is None:
                 self.json_response(404, {"error": "not_found"})
             else:
@@ -615,6 +644,14 @@ class HermesHandler(bridge.Handler):
         self.json_response(404, {"error": "not_found"})
 
     def do_POST(self) -> None:
+        try:
+            self.post()
+        finally:
+            if self.client_slot:
+                bridge.CLIENT_REQUESTS.release_slot(self.client)
+                self.client_slot = False
+
+    def post(self) -> None:
         scope = self.scope()
         if not scope:
             self.json_response(401, {"error": "unauthorized"})
@@ -623,12 +660,23 @@ class HermesHandler(bridge.Handler):
         if not match or match.group(1) not in scope:
             self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
             return
+        if self.client is not None and (self.config.get("bound_thread") or self.config.get("bound_session")):
+            # A pinned gateway serves one existing conversation: never a client key's.
+            self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
+            return
+        if self.client is not None:
+            # Client keys share a few slots between them, so they can never crowd out OpenBot.
+            if not bridge.CLIENT_REQUESTS.take_slot(self.client):
+                self.json_response(503, {"error": "This client key is at its in-flight request limit",
+                                         "code": "client_capacity"})
+                return
+            self.client_slot = True
         name = match.group(1)
         continuation = None
         try:
             body = json.loads(self.read_request_body())
             # OpenBot's own bookkeeping after our send_file calls: answered here, never sent to Hermes.
-            continuation = agent_files.send_file_continuation(body)
+            continuation = agent_files.send_file_continuation(body) if self.client is None else None
             if continuation is None:
                 text, attachments = bridge.parse_user_message(body)
         except bridge.PayloadTooLarge as exc:
@@ -665,8 +713,15 @@ class HermesHandler(bridge.Handler):
             return
         endpoint = found.endpoint
         run_id = str(body.get("runId") or uuid.uuid4())
-        key = RequestLedger.key(endpoint.profile_id, "hermes", thread_id, run_id)
+        # A client's threads get their own namespace: it can never resume OpenBot's Hermes session.
+        session_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        key = RequestLedger.key(endpoint.profile_id, "hermes", session_thread, run_id)
         fingerprint = RequestLedger.fingerprint(text, attachments)
+        if self.client is not None:
+            bridge.CLIENT_REQUESTS.record(key, self.client)
+        if not self.client_still_allowed(name):
+            self.json_response(401, {"error": "unauthorized"})
+            return
         try:
             previous = self.ledger.reserve(key, endpoint.profile_id, "hermes", fingerprint, run_id)
         except ValueError:
@@ -683,7 +738,7 @@ class HermesHandler(bridge.Handler):
         prompt = text
         if files:
             try:
-                saved = save_files(files, stable_id("files", endpoint.profile_id, thread_id, run_id, length=24),
+                saved = save_files(files, stable_id("files", endpoint.profile_id, session_thread, run_id, length=24),
                                    self.connector.profile_home(name))
             except (OSError, ValueError) as exc:
                 self.ledger.uncertain(key)
@@ -691,15 +746,17 @@ class HermesHandler(bridge.Handler):
                 self.json_response(500, {"error": "The attached files could not be saved; nothing was sent"})
                 return
             prompt += files_prompt(saved)
-        forwarded = body.get("forwardedProps")
+        # OpenBot's file hand-back (send_file or the openbotRun file route) is OpenBot's alone: a client
+        # key's request never gets it, so the client's key is never forwarded to OpenBot.
+        forwarded = body.get("forwardedProps") if self.client is None else None
         assertion = forwarded.get("openbotRun") if isinstance(forwarded, dict) else None
         reply_box = None
         # OpenBot 1.2+ offers send_file: files go back as tool calls. Otherwise the 1.0.x file route.
-        use_send_file = agent_files.offers_send_file(body)
+        use_send_file = self.client is None and agent_files.offers_send_file(body)
         outgoing: list[agent_files.Outgoing] = []
         if use_send_file or (self.config.get("files_url") and isinstance(assertion, str) and assertion):
             reply_box = (self.connector.profile_home(name) / ".openbot-outbox"
-                         / stable_id("reply", endpoint.profile_id, thread_id, run_id, length=24))
+                         / stable_id("reply", endpoint.profile_id, session_thread, run_id, length=24))
             try:
                 reply_box.mkdir(mode=0o700, parents=True, exist_ok=True)
                 os.chmod(reply_box, 0o700)
@@ -743,7 +800,7 @@ class HermesHandler(bridge.Handler):
 
         async def work() -> str:
             async with self.connector.connect(endpoint) as client:
-                session_id, created = await open_session(client, self.ledger, endpoint.profile_id, thread_id,
+                session_id, created = await open_session(client, self.ledger, endpoint.profile_id, session_thread,
                                                          allow_native=self.config.get("allow_native", False),
                                                          follow_profile=self.config.get("follow_profile", True),
                                                          bound_session=self.config.get("bound_session", ""))
@@ -763,7 +820,7 @@ class HermesHandler(bridge.Handler):
                             "OpenBot attaches files from this folder automatically."
                         )
                     turn = Turn(client, emit, session_id=session_id,
-                                input_id=stable_id("input", endpoint.profile_id, thread_id, run_id),
+                                input_id=stable_id("input", endpoint.profile_id, session_thread, run_id),
                                 text=turn_prompt, timeout=self.config["timeout"],
                                 approval_wait=self.config["approval_wait"])
                     return await turn.run(images, outbox=outbox, finish=finish)

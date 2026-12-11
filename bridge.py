@@ -190,6 +190,8 @@ ROUTE_HASHES: dict[tuple[str, str], str] = (
     parse_route_hashes(Path(ROUTE_TOKENS_FILE).read_text(encoding="utf-8")) if ROUTE_TOKENS_FILE else {})
 # Named keys for other apps, loaded by main(); None = the feature is off.
 CLIENT_KEYS = None
+# Which client started which request, and the client-key slot caps (client_keys.ClientRequests).
+CLIENT_REQUESTS = client_keys.ClientRequests() if client_keys is not None else None
 
 
 def credential_scope(header: str, token: str = "", token_sha256: str = "",
@@ -214,6 +216,21 @@ def credential_scope(header: str, token: str = "", token_sha256: str = "",
         digest = hashlib.sha256(presented.encode("utf-8")).hexdigest()
         return ALL_ROUTES if hmac.compare_digest(digest, token_sha256) else None
     return ALL_ROUTES if token and hmac.compare_digest(header, "Bearer " + token) else None
+
+
+REQUEST_ROUTE = re.compile(r"/requests/[a-f0-9]{64}\Z")
+
+
+def client_route_allowed(method: str, path: str) -> bool:
+    """The allowlist for client keys (docs/client-keys.md); every other route answers 401 to them.
+    Within these, the usual scope checks apply, and /requests and /attention show only the client's
+    own requests. (This line has no model routes.)"""
+    path = path.rstrip("/") or "/"
+    if method == "GET":
+        return path in ("/agents", "/attention") or bool(REQUEST_ROUTE.fullmatch(path))
+    if method == "POST":
+        return bool(AGENT_ROUTE.fullmatch(path))
+    return False
 
 
 def in_scope(scope, session: str, pane: str) -> bool:
@@ -829,15 +846,35 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[%s] %s\n" % (self.log_date_time_string(),
                                           format_string % args))
 
+    # Set by scope(): the client key's name for this request (None for the gateway's own keys).
+    client: str | None = None
+    client_model_switch = False
+    client_slot = False
+
     def scope(self):
         header = self.headers.get("Authorization", "")
         scope = credential_scope(header, TOKEN, TOKEN_SHA256, ROUTE_HASHES,
                                 DISCOVERY_SHA256)
+        self.client, self.client_model_switch = None, False
         if scope is None and CLIENT_KEYS is not None:
-            client, scope = CLIENT_KEYS.herdr_access(header, ALL_ROUTES, globals().get("DISCOVERY"))
+            client, scope, switch = CLIENT_KEYS.herdr_grant(header, ALL_ROUTES, globals().get("DISCOVERY"))
             if client:
-                self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+                path = urlsplit(self.path).path
+                if not client_route_allowed(self.command, path):
+                    # Deny by default: a client key reaches only the routes listed in client_route_allowed.
+                    self.log_message("client=%s refused %s %s", client, self.command, path)
+                    return None
+                self.client, self.client_model_switch = client, switch
+                self.log_message("client=%s %s %s", client, self.command, path)
         return scope
+
+    def client_still_allowed(self, session: str, pane: str) -> bool:
+        """Re-check a client key just before its prompt is sent: a key revoked while the request
+        waited in the queue sends nothing."""
+        if self.client is None:
+            return True
+        client, scope, _ = CLIENT_KEYS.herdr_grant(self.headers.get("Authorization", ""), ALL_ROUTES, None)
+        return client == self.client and in_scope(scope, session, pane)
 
     def authorized(self) -> bool:
         return self.scope() is not None
@@ -909,6 +946,8 @@ class Handler(BaseHTTPRequestHandler):
             record = LEDGER.get(key)
             if record is not None and not in_scope(scope, record["session"], record["pane"]):
                 record = None  # another agent's request: indistinguishable from unknown
+            if record is not None and not (self.client is None or CLIENT_REQUESTS.visible(key, self.client)):
+                record = None  # a client key reads only the requests it started itself
             if record is None:
                 self.json_response(404, {"error": "not_found"})
             else:
@@ -939,12 +978,13 @@ class Handler(BaseHTTPRequestHandler):
                                          "offline_sessions": [s["name"] for s in sessions
                                                               if not s["online"]],
                                          "unresolved_requests": [r for r in (LEDGER.unresolved() if LEDGER else [])
-                                                                 if in_scope(scope, r["session"], r["pane"])]})
+                                                                 if in_scope(scope, r["session"], r["pane"])
+                                                                 and (self.client is None or CLIENT_REQUESTS.visible(r["id"], self.client))]})
             else:
                 self.json_response(200, {"version": "0.7.0", "sessions": sessions,
                                          "session_mode": "auto" if AUTO_SESSIONS else "configured"})
             return
-        if path == "/agent" and TARGET and scope == ALL_ROUTES:
+        if path == "/agent" and TARGET and scope == ALL_ROUTES and self.client is None:
             try:
                 self.json_response(200, {"target": TARGET, "machine": MACHINE or "local",
                                          "state": target_state()})
@@ -1260,6 +1300,14 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def do_POST(self) -> None:
+        try:
+            self.post()
+        finally:
+            if self.client_slot:
+                CLIENT_REQUESTS.release_slot(self.client)
+                self.client_slot = False
+
+    def post(self) -> None:
         path = urlsplit(self.path).path.rstrip("/")
         match = AGENT_ROUTE.fullmatch(path)
         legacy = path == "/ag-ui" and bool(TARGET)
@@ -1270,9 +1318,17 @@ class Handler(BaseHTTPRequestHandler):
         if scope is None:
             self.json_response(401, {"error": "unauthorized"})
             return
-        if scope == DISCOVERY or (match and not in_scope(scope, *match.groups())) or (legacy and scope != ALL_ROUTES):
+        if scope == DISCOVERY or (match and not in_scope(scope, *match.groups())) or (
+                legacy and (scope != ALL_ROUTES or self.client)):
             self.json_response(404, {"error": "agent_not_found"})
             return
+        if self.client is not None:
+            # Client keys share a few slots between them, so they can never fill OpenBot's queue.
+            if not CLIENT_REQUESTS.take_slot(self.client):
+                self.json_response(503, {"error": "This client key is at its in-flight request limit",
+                                         "code": "client_capacity"})
+                return
+            self.client_slot = True
         if match:
             session, requested_pane = match.groups()
             try:
@@ -1328,7 +1384,11 @@ class Handler(BaseHTTPRequestHandler):
         thread_id = str(body.get("threadId") or uuid.uuid4())
         run_id = str(body.get("runId") or uuid.uuid4())
         msg_id = str(uuid.uuid4())
-        request_key = LEDGER.key(session, pane_id, thread_id, run_id) if LEDGER else ""
+        # A client's thread ids get their own namespace in the ledger: it can never name OpenBot's runs.
+        ledger_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        request_key = LEDGER.key(session, pane_id, ledger_thread, run_id) if LEDGER else ""
+        if self.client is not None and request_key:
+            CLIENT_REQUESTS.record(request_key, self.client)
         input_digest = LEDGER.fingerprint(user_text, attachments) if LEDGER else ""
         if LEDGER:
             previous = LEDGER.get(request_key)
@@ -1503,6 +1563,8 @@ class Handler(BaseHTTPRequestHandler):
                 f"{begin}\n<your response>\n{end}\n"
                 f"{screenshot_instructions}Keep the response concise."
             )
+            if not self.client_still_allowed(session, pane_id):
+                raise RuntimeError("This client key was revoked while the request waited. No prompt submitted.")
             if LEDGER:
                 try:
                     reserved = LEDGER.reserve(request_key, session, pane_id,
