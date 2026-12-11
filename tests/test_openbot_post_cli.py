@@ -24,11 +24,19 @@ class Companion:
     def __init__(self):
         self.requests = []
         self.answer = (202, {"ok": True, "messageId": "afp-123"})
+        self.location = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
+
+            def do_GET(self):
+                outer.requests.append({"auth": self.headers.get("authorization"), "body": None, "method": "GET"})
+                self.send_response(200)
+                self.send_header("content-length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
 
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers.get("content-length") or 0))
@@ -36,6 +44,8 @@ class Companion:
                 status, body = outer.answer
                 data = json.dumps(body).encode()
                 self.send_response(status)
+                if outer.location:
+                    self.send_header("location", outer.location)
                 self.send_header("content-type", "application/json")
                 self.send_header("content-length", str(len(data)))
                 self.end_headers()
@@ -163,6 +173,41 @@ class PostCliTests(unittest.TestCase):
         code, _, err = self.run_cli(["--chat", "chat-1", "--tag", "a"], env={**self.env, "OPENBOT_POST_URL": "http://openbot.example/api/agent-fabric/posts"})
         self.assertIn("post_url_must_be_https", err)
         self.assertEqual(self.companion.requests, [])
+
+    def test_redirects_are_never_followed(self):
+        other = Companion()
+        try:
+            for status in (301, 302, 303, 307, 308):
+                with self.subTest(status):
+                    self.companion.answer = (status, {})
+                    self.companion.location = other.url
+                    code, _, err = self.run_cli(["--chat", "chat-1", "--tag", "a"])
+                    self.assertEqual(code, 1)
+                    self.assertIn("redirect", err)
+            self.assertEqual(other.requests, [])     # the second listener never saw the key, or anything
+        finally:
+            other.close()
+
+    def test_post_url_is_parsed_not_prefix_matched(self):
+        port = self.companion.url.split(":")[2].split("/")[0]
+        bad = [
+            ("http://127.0.0.1.attacker.invalid/api/agent-fabric/posts", "post_url_must_be_https"),
+            (f"http://localhost@127.0.0.1:{port}/api/agent-fabric/posts", "bad_post_url"),
+            (f"https://user:pw@example.invalid/api/agent-fabric/posts", "bad_post_url"),
+            ("http://10.0.0.5/api/agent-fabric/posts", "post_url_must_be_https"),
+            ("ftp://127.0.0.1/x", "post_url_must_be_https"),
+            ("http://[::1/x", "bad_post_url"),
+            ("https:///nohost", "bad_post_url"),
+        ]
+        for url, name in bad:
+            with self.subTest(url):
+                code, _, err = self.run_cli(["--chat", "chat-1", "--tag", "a"], env={**self.env, "OPENBOT_POST_URL": url})
+                self.assertEqual(code, 1)
+                self.assertIn(name, err)
+        self.assertEqual(self.companion.requests, [])
+        for url in ("https://openbot.example/api/agent-fabric/posts", "http://localhost:1/x", "http://[::1]:1/x", "http://127.0.0.1:1/x"):
+            with self.subTest(url):
+                cli.check_url(url)   # accepted (not sent)
 
     def test_unreachable_companion(self):
         url = self.companion.url

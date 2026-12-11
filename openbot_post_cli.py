@@ -25,6 +25,7 @@ import secrets
 import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 MAX_TEXT_CHARS = 8000
@@ -57,6 +58,34 @@ REASONS = {
 
 class Refused(Exception):
     pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: urllib would resend the request, with the key, wherever it points."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Refused("redirect")
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+
+
+def check_url(url: str) -> None:
+    """https anywhere; plain http only to this computer. No user info in the address."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port  # raises on a bad port
+    except ValueError:
+        raise Refused("bad_post_url") from None
+    if not host or parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise Refused("bad_post_url")
+    if parts.scheme == "https":
+        return
+    if parts.scheme == "http" and host in LOOPBACK:
+        return
+    raise Refused("post_url_must_be_https")
 
 
 def read_key(path: str) -> str:
@@ -116,15 +145,17 @@ def build_body(chat: str, tags: list[str], text: str, request_id: str, file_path
 
 
 def send(url: str, key: str, body: dict, timeout: float = 60) -> dict:
-    if not url.startswith(("https://", "http://127.0.0.1", "http://localhost", "http://[::1]")):
-        raise Refused("post_url_must_be_https")
+    check_url(url)
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(url, data=data, method="POST", headers={
         "content-type": "application/json", "authorization": f"Bearer {key}", "content-length": str(len(data))})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _OPENER.open(request, timeout=timeout) as response:
             return json.loads(response.read(65536) or b"{}")
     except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400:
+            error.close()
+            raise Refused("redirect") from None
         try:
             code = json.loads(error.read(65536) or b"{}").get("error")
         except (ValueError, AttributeError, OSError):
