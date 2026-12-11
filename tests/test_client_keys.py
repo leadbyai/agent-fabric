@@ -12,6 +12,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import client_keys  # noqa: E402
 
 
+def _key_base():
+    """A folder chain the key-file checks accept: /tmp when it is root-owned and sticky (then each
+    test's own 0700 folder below it), whatever TMPDIR is."""
+    try:
+        st = os.stat("/tmp")
+        return "/tmp" if st.st_uid == 0 and st.st_mode & 0o1000 else None
+    except OSError:
+        return None
+
+
+KEY_BASE = _key_base()
+
+
 def h(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -54,7 +67,7 @@ class ParseTests(unittest.TestCase):
 
 class FileTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir=KEY_BASE)
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "client-keys.sha256"
         self.logs = []
@@ -152,7 +165,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(client_keys.default_owners("herdr"), frozenset({0}))
         self.assertEqual(client_keys.default_owners("hermes"), frozenset({0, os.geteuid()}))
         k = self.keys()
-        os.chmod(self.tmp.name, 0o770)                      # folder becomes group-writable
+        os.chmod(self.tmp.name, 0o707)                      # folder becomes other-writable
         self.addCleanup(os.chmod, self.tmp.name, 0o700)
         self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None), (None, None))
         os.chmod(self.tmp.name, 0o700)
@@ -224,6 +237,34 @@ class FileTests(unittest.TestCase):
         self.assertEqual(client_keys.issue(["openwebui", "not a scope!"], out, io.StringIO()), 2)
         self.assertEqual(out.getvalue(), "")
 
+    def test_group_write_only_for_the_owners_private_group(self):
+        inner = Path(self.tmp.name) / "inner"
+        inner.mkdir(mode=0o700)
+        self.path = inner / "client-keys.sha256"
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        os.chmod(inner, 0o770)                                 # umask 002 style
+        if client_keys.private_group(os.stat(inner)):
+            self.assertEqual(self.keys().herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
+        else:
+            with self.assertRaises(PermissionError):
+                self.keys()
+        os.chmod(inner, 0o707)                                 # other-writable: never
+        with self.assertRaises(PermissionError):
+            self.keys()
+
+    def test_client_run_limit_setting(self):
+        old = os.environ.get(client_keys.RUN_SECONDS_ENV)
+        self.addCleanup(lambda: os.environ.__setitem__(client_keys.RUN_SECONDS_ENV, old) if old is not None
+                        else os.environ.pop(client_keys.RUN_SECONDS_ENV, None))
+        os.environ.pop(client_keys.RUN_SECONDS_ENV, None)
+        self.assertEqual(client_keys.run_seconds(), 1800)
+        os.environ[client_keys.RUN_SECONDS_ENV] = "600"
+        self.assertEqual(client_keys.run_seconds(), 600)
+        for bad in ("59", "7201", "x", "-5"):
+            os.environ[client_keys.RUN_SECONDS_ENV] = bad
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                client_keys.run_seconds()
+
     def test_search_only_folder_still_loads(self):
         self.write(f"openwebui lbai/* {h(WEB)}\n")
         os.chmod(self.tmp.name, 0o711)
@@ -236,7 +277,7 @@ class FileTests(unittest.TestCase):
         self.path = inner / "client-keys.sha256"
         self.write(f"openwebui lbai/* {h(WEB)}\n")
         self.assertEqual(self.keys().herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
-        os.chmod(self.tmp.name, 0o770)                         # a group-writable folder above
+        os.chmod(self.tmp.name, 0o707)                         # an other-writable folder above
         self.addCleanup(os.chmod, self.tmp.name, 0o700)
         with self.assertRaises(PermissionError):
             self.keys()

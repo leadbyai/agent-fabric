@@ -20,6 +20,21 @@ TOKEN = "t" * 32
 PROFILE_ID = "/home/example/.hermes/profiles/pilot"
 
 
+import os  # noqa: E402
+
+
+def _key_base():
+    """A folder chain the key-file checks accept: /tmp when it is root-owned and sticky (then each
+    test's own 0700 folder below it), whatever TMPDIR is."""
+    try:
+        st = os.stat("/tmp")
+        return "/tmp" if st.st_uid == 0 and st.st_mode & 0o1000 else None
+    except OSError:
+        return None
+
+
+KEY_BASE = _key_base()
+
 class FakeClient:
     """Canonical-WS stand-in: records RPCs and plays scripted events after prompt.submit."""
 
@@ -303,7 +318,7 @@ class HermesBridgeTests(unittest.TestCase):
         import hashlib
         import os
         import client_keys
-        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path = Path(tempfile.mkdtemp(dir=KEY_BASE)) / "client-keys.sha256"
         path.write_text(f"openwebui pilot {hashlib.sha256(b'W' * 43).hexdigest()}\n"
                         f"openwebui hidden {hashlib.sha256(b'W' * 43).hexdigest()}\n")
         os.chmod(path, 0o600)
@@ -324,7 +339,7 @@ class HermesBridgeTests(unittest.TestCase):
         import os
         import client_keys
         web = "W" * 43
-        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path = Path(tempfile.mkdtemp(dir=KEY_BASE)) / "client-keys.sha256"
         path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
         os.chmod(path, 0o600)
         handler = self.server.RequestHandlerClass
@@ -369,7 +384,7 @@ class HermesBridgeTests(unittest.TestCase):
         import os
         import client_keys
         web = "W" * 43
-        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path = Path(tempfile.mkdtemp(dir=KEY_BASE)) / "client-keys.sha256"
         path.write_text(f"openwebui * {hashlib.sha256(web.encode()).hexdigest()}\n")
         os.chmod(path, 0o600)
         handler = self.server.RequestHandlerClass
@@ -387,7 +402,7 @@ class HermesBridgeTests(unittest.TestCase):
         import os
         import client_keys
         web = "W" * 43
-        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path = Path(tempfile.mkdtemp(dir=KEY_BASE)) / "client-keys.sha256"
         path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
         os.chmod(path, 0o600)
         handler = self.server.RequestHandlerClass
