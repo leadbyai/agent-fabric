@@ -379,6 +379,92 @@ class HermesBridgeTests(unittest.TestCase):
         config["client_keys"] = None                    # feature off: exactly the old behaviour
         self.assertEqual(hermes_bridge.bearer_scope("Bearer " + "W" * 43, config), ())
 
+    def test_client_threads_and_requests_are_their_own(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        self.assertEqual(self.run_turn(thread="thread-1", run="run-1")[0], 200)          # OpenBot's thread
+        openbot_key = hermes_bridge.RequestLedger.key(PROFILE_ID, "hermes", "thread-1", "run-1")
+        openbot_session = self.ledger.thread_session(PROFILE_ID, "thread-1")
+        # The client names OpenBot's thread: it gets a session of its own, never OpenBot's.
+        status, body = self.request("POST", "/profiles/pilot/ag-ui", {
+            "threadId": "thread-1", "runId": "run-1",
+            "messages": [{"id": "m1", "role": "user", "content": "hi"}]}, token=web)
+        self.assertEqual(status, 200)
+        mine = self.ledger.thread_session(PROFILE_ID, "client-openwebui/thread-1")
+        self.assertIsNotNone(mine)
+        self.assertNotEqual(mine[0], openbot_session[0])
+        self.assertEqual(self.ledger.thread_session(PROFILE_ID, "thread-1"), openbot_session)
+        client_key = hermes_bridge.RequestLedger.key(PROFILE_ID, "hermes", "client-openwebui/thread-1", "run-1")
+        self.assertEqual(self.request("GET", f"/requests/{openbot_key}")[0], 200)
+        self.assertEqual(self.request("GET", f"/requests/{openbot_key}", token=web)[0], 404)
+        self.assertEqual(self.request("GET", f"/requests/{client_key}", token=web)[0], 200)
+        # Revoked: refused before anything is sent.
+        path.write_text("# none\n")
+        self.assertEqual(self.request("POST", "/profiles/pilot/ag-ui", {
+            "threadId": "t2", "runId": "r2", "messages": [{"id": "m1", "role": "user", "content": "x"}]},
+            token=web)[0], 401)
+        # The slot cap: a client at its limit gets 503, OpenBot does not.
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        limits = hermes_bridge.bridge.CLIENT_REQUESTS
+        for _ in range(limits.per_client):
+            limits.take_slot("openwebui")
+        try:
+            self.assertEqual(self.request("POST", "/profiles/pilot/ag-ui", {
+                "threadId": "t3", "runId": "r3", "messages": [{"id": "m1", "role": "user", "content": "x"}]},
+                token=web)[0], 503)
+            self.assertEqual(self.run_turn(thread="t4", run="r4")[0], 200)
+        finally:
+            for _ in range(limits.per_client):
+                limits.release_slot("openwebui")
+
+    def test_client_keys_reach_only_listed_routes(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui * {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        self.assertEqual(self.request("GET", "/agents", token=web)[0], 200)
+        self.assertEqual(self.request("GET", "/some-new-route", token=web)[0], 401)
+        self.assertEqual(self.request("GET", "/some-new-route")[0], 404)            # OpenBot's own key as before
+        self.assertEqual(self.request("POST", "/profiles/pilot/other", {}, token=web)[0], 401)
+        self.assertTrue(hermes_bridge.hermes_client_route_allowed("POST", "/profiles/pilot/ag-ui"))
+        self.assertTrue(hermes_bridge.hermes_client_route_allowed("GET", "/requests/" + "0" * 64))
+        self.assertFalse(hermes_bridge.hermes_client_route_allowed("PUT", "/profiles/pilot/ag-ui"))
+
+    def test_client_key_never_reaches_a_pinned_session(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        body = lambda run: {"threadId": "pinned", "runId": run,
+                            "messages": [{"id": "m1", "role": "user", "content": "x"}]}
+        # An operator-bound thread (in the client's namespace too) is never opened for a client.
+        self.ledger.map_thread(PROFILE_ID, "client-openwebui/pinned", "NATIVE", origin="bound")
+        self.gateway.sessions["NATIVE"] = []
+        self.assertEqual(self.request("POST", "/profiles/pilot/ag-ui", body("r1"), token=web)[0], 404)
+        # A gateway with native attach on refuses every client key; OpenBot's own key is unchanged.
+        handler.config = {**handler.config, "allow_native": True}
+        self.assertEqual(self.request("POST", "/profiles/pilot/ag-ui", {**body("r2"), "threadId": "fresh"},
+                                      token=web)[0], 404)
+        self.assertEqual(self.gateway.sessions["NATIVE"], [])
+        self.assertEqual(self.run_turn(thread="openbot-thread", run="r3")[0], 200)
+
     def test_per_profile_tokens_over_http(self):
         import hashlib
         tok_pilot, tok_other = "p" * 43, "o" * 43
@@ -658,6 +744,32 @@ class SendFileTests(ReplyFilesTests):
         text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
         self.assertEqual(text, "Here it is.", "no link lines: OpenBot draws each file's card")
         self.assertFalse(any((self.home / "pilot" / ".openbot-outbox").iterdir()), "folder removed after the run")
+
+    def test_client_key_gets_no_file_hand_back(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": client_keys.ClientKeys(path, "hermes", log=lambda m: None)}
+        self.gateway.script = lambda sid, adm: [("message.complete", {"text": "ok", "status": "complete"})]
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=20)
+        conn.request("POST", "/profiles/pilot/ag-ui", json.dumps({
+            "threadId": "t-files", "runId": "r-files", "forwardedProps": {"openbotRun": "signed-run"},
+            "tools": [self.SEND_FILE_TOOL],
+            "messages": [{"id": "m1", "role": "user", "content": "send me the picture"}]}),
+            {"Authorization": f"Bearer {web}", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = response.read().decode()
+        self.assertEqual(response.status, 200)
+        self.assertNotIn("TOOL_CALL_START", data)
+        self.assertEqual(self.sent, [])
+        prompt = next(iter(self.gateway.sessions.values()))[-1]
+        self.assertNotIn("save a copy directly in", prompt)
+        self.assertFalse((self.home / "pilot" / ".openbot-outbox").exists())
 
     def test_send_file_works_without_the_old_file_route_configured(self):
         self.server.RequestHandlerClass.config = {**self.server.RequestHandlerClass.config, "files_url": ""}
