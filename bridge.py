@@ -1685,10 +1685,7 @@ def main() -> None:
                                         *ROUTE_HASHES.values()]))
         except (OSError, ValueError) as exc:
             sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
-        try:
-            CLIENT_RUN_SECONDS = client_keys.run_seconds()
-        except ValueError as exc:
-            sys.exit(str(exc))
+        CLIENT_RUN_SECONDS = client_keys.run_seconds_or_default()
     if MACHINE and (SESSION or SOCKET_PATH):
         sys.exit("Use HERDR_MACHINE OR local HERDR_SESSION/SOCKET_PATH, not both")
     if (MACHINE or SOCKET_PATH) and len(SESSIONS) != 1:

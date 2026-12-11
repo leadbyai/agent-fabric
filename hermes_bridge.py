@@ -926,10 +926,7 @@ def main() -> None:
                 hashes=[config["token_sha256"], *config["profile_hashes"].values()]))
         except (OSError, ValueError) as exc:
             sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
-        try:
-            bridge.CLIENT_RUN_SECONDS = client_keys.run_seconds()
-        except ValueError as exc:
-            sys.exit(str(exc))
+        bridge.CLIENT_RUN_SECONDS = client_keys.run_seconds_or_default()
     os.umask(0o077)
     HermesHandler.config = config
     HermesHandler.ledger = HermesLedger(config["ledger"])
