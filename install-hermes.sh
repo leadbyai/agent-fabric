@@ -24,19 +24,34 @@ AGENT_DIR=""; PY=""; TOKEN_SOURCE=""; TOKEN_SHA256=""; PROFILE_HASHES=(); TIMEOU
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 # Every folder from / down to the key file's folder: no symlink, owned by root (or OWNER), and not
-# group/other-writable unless it is a root-owned sticky folder such as /tmp. The gateway checks the same.
+# writable by anyone else: no other-write, and group-write only by the owner's own private group
+# (umask 002 hosts). A root-owned sticky folder such as /tmp is fine above the key's folder. The gateway
+# checks the same.
+private_group_folder() {
+  local dir="$1" uid gid owner group others
+  uid="$(stat -c %u "$dir")"; gid="$(stat -c %g "$dir")"
+  owner="$(getent passwd "$uid")" || return 1
+  group="$(getent group "$gid")" || return 1
+  [[ "$(cut -d: -f4 <<<"$owner")" == "$gid" && "$(cut -d: -f1 <<<"$group")" == "$(cut -d: -f1 <<<"$owner")" ]] || return 1
+  [[ -z "$(cut -d: -f4 <<<"$group")" ]] || return 1
+  others="$(getent passwd | awk -F: -v g="$gid" -v u="$uid" '$4 == g && $3 != u' | wc -l)"
+  (( others == 0 ))
+}
 check_key_folders() {
-  local path="$1" owner_re="$2" dir="" part mode uid
+  local path="$1" owner_re="$2" dir="" part mode uid last="${1%/*}"
   local -a parts
-  IFS=/ read -ra parts <<<"${path%/*}"
+  IFS=/ read -ra parts <<<"$last"
   for part in "${parts[@]}" ; do
     [[ -z "$part" ]] && continue
     dir="$dir/$part"
     [[ -d "$dir" && ! -L "$dir" ]] || die "$dir (above --client-keys-file) must be a real folder, not a symlink"
-    uid="$(stat -c %u "$dir")"; mode="$(stat -c %a "$dir")"
-    [[ "$uid" =~ ^($owner_re)$ ]] || die "$dir (above --client-keys-file) has the wrong owner"
-    if (( (8#$mode & 8#022) != 0 )) && ! [[ "$uid" == 0 && $(( 8#$mode & 8#1000 )) != 0 ]]; then
-      die "$dir (above --client-keys-file) must not be group/other-writable"
+    uid="$(stat -c %u "$dir")"; mode=$((8#$(stat -c %a "$dir")))
+    [[ "$uid" =~ ^($owner_re)$ ]] || die "$dir (on the way to --client-keys-file) has the wrong owner"
+    if [[ "$uid" == 0 && $(( mode & 8#1000 )) != 0 && "$dir" != "$last" ]]; then
+      continue  # root-owned sticky (/tmp): nobody else can replace what is in it
+    fi
+    if (( (mode & 8#002) != 0 )) || { (( (mode & 8#020) != 0 )) && ! private_group_folder "$dir"; }; then
+      die "$dir (on the way to --client-keys-file) is writable by others (chmod g-w,o-w $dir)"
     fi
   done
 }
@@ -155,8 +170,8 @@ if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   fi
   CLIENT_KEYS_DIR="$(dirname "$CLIENT_KEYS_FILE")"
   [[ "$(stat -c %u "$CLIENT_KEYS_DIR")" =~ ^(0|$(id -u))$ ]] || die "The folder of --client-keys-file must be owned by $(id -un) or root"
-  (( (8#$(stat -c %a "$CLIENT_KEYS_DIR") & 8#022) == 0 )) || die "The folder of --client-keys-file must not be group/other-writable"
   check_key_folders "$CLIENT_KEYS_FILE" "0|$(id -u)"
+  [[ -r "$CLIENT_KEYS_FILE" ]] || die "--client-keys-file must be readable by $(id -un) (root-owned: 0640 with a group $(id -un) is in)"
 fi
 for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py client_keys.py; do
   install -m 0600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
