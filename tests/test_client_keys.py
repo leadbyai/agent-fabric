@@ -213,14 +213,39 @@ class FileTests(unittest.TestCase):
 
     def test_issue_helper(self):
         import io
-        out = io.StringIO()
-        self.assertEqual(client_keys.issue(["openwebui", "lbai/*", "3WM/w1:p2"], out), 0)
-        lines = out.getvalue().splitlines()
-        key = lines[0].rsplit(" ", 1)[1]
-        body = "\n".join(lines[2:]) + "\n"
+        out, err = io.StringIO(), io.StringIO()
+        self.assertEqual(client_keys.issue(["openwebui", "lbai/*", "3WM/w1:p2"], out, err), 0)
+        key = err.getvalue().splitlines()[0].rsplit(" ", 1)[1]
+        body = out.getvalue()                                  # stdout: the file lines and nothing else
+        self.assertNotIn(key, body)
         parsed = client_keys.parse(body, "herdr")
         self.assertEqual(parsed[h(key)], ("openwebui", frozenset({"lbai/*", "3WM/w1:p2"})))
-        self.assertEqual(client_keys.issue(["openwebui", "not a scope!"], io.StringIO()), 2)
+        out = io.StringIO()
+        self.assertEqual(client_keys.issue(["openwebui", "not a scope!"], out, io.StringIO()), 2)
+        self.assertEqual(out.getvalue(), "")
+
+    def test_search_only_folder_still_loads(self):
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        os.chmod(self.tmp.name, 0o711)
+        self.addCleanup(os.chmod, self.tmp.name, 0o700)
+        self.assertEqual(self.keys().herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
+
+    def test_folders_above_are_checked(self):
+        inner = Path(self.tmp.name) / "inner"
+        inner.mkdir(mode=0o700)
+        self.path = inner / "client-keys.sha256"
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        self.assertEqual(self.keys().herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
+        os.chmod(self.tmp.name, 0o770)                         # a group-writable folder above
+        self.addCleanup(os.chmod, self.tmp.name, 0o700)
+        with self.assertRaises(PermissionError):
+            self.keys()
+        os.chmod(self.tmp.name, 0o700)
+        link = Path(self.tmp.name) / "link"
+        link.symlink_to(inner)                                 # a symlinked folder on the way
+        self.path = link / "client-keys.sha256"
+        with self.assertRaises(PermissionError):
+            self.keys()
 
 
 class ClientRequestsTests(unittest.TestCase):
@@ -238,9 +263,13 @@ class ClientRequestsTests(unittest.TestCase):
         self.assertFalse(r.visible("k1", "b"))
         self.assertTrue(r.visible("k1", None))             # the gateway's own keys: unchanged
         self.assertFalse(r.visible("openbot-key", "a"))    # never started by a client
+        r.record("b1", "b")
         r.record("k2", "a")
         r.record("k3", "a")
-        self.assertIsNone(r.owner("k1"))                   # bounded memory
+        self.assertIsNone(r.owner("k1"))                   # bounded memory, per client
+        self.assertEqual(r.owner("b1"), "b")               # another client's ids are never pushed out
+        self.assertTrue(client_keys.is_client_thread("client-openwebui/t1"))
+        self.assertFalse(client_keys.is_client_thread("t1"))
         self.assertEqual(client_keys.client_thread_id("openwebui", "t1"), "client-openwebui/t1")
 
     def test_from_env_is_off_unless_set(self):
