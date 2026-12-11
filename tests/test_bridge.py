@@ -1602,6 +1602,43 @@ sys.exit(1)
                 spec.loader.exec_module(module)
             self.assertIs(module.SHOW_QUESTION_TEXT, expected, value)
 
+    def test_held_question_never_stretches_a_client_run(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        self.enable_bounded_queue(seconds=5)
+        self.bridge.QUESTION_HOLD_SECONDS = 10
+        self.bridge.CLIENT_RUN_SECONDS = 0.5
+        agent = self.roster["Main"][0]
+        agent["agent_status"] = "blocked"
+        self.screens = {("Main", "wA:p1"): self.QUESTION_SCREEN}
+        started = time.monotonic()
+        status, body = self.request("POST", "/sessions/Main/agents/wA:p1/ag-ui", self.message("held"), token=web)
+        self.held_client_seconds = time.monotonic() - started
+        self.assertIn("run limit", body)
+        self.assertLess(self.held_client_seconds, 0.5 + 0.4)      # the limit plus about one poll
+        self.assertEqual(self.prompts, [])
+        self.assertTrue(self.bridge.CLIENT_REQUESTS.take_slot("openwebui"))   # slot given back
+        self.bridge.CLIENT_REQUESTS.release_slot("openwebui")
+        # OpenBot's own key: held past the client's limit, then delivered as before.
+
+        def answered():
+            time.sleep(0.8)
+            self.screens = {}
+            agent["agent_status"] = "idle"
+        answering = threading.Thread(target=answered)
+        answering.start()
+        try:
+            started = time.monotonic()
+            status, body = self.request("POST", "/sessions/Main/agents/wA:p1/ag-ui", self.message("openbot"))
+            openbot_seconds = time.monotonic() - started
+        finally:
+            answering.join(timeout=2)
+        self.assertGreater(openbot_seconds, 0.7)
+        self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(len(self.prompts), 1)
+        print(f"\nheld-question client run ended after {self.held_client_seconds:.2f} s (limit 0.5 s)")
+
     def test_held_message_expires_with_a_clear_reason_and_is_not_submitted(self):
         self.enable_bounded_queue()
         self.bridge.QUESTION_HOLD_SECONDS = 0.15
