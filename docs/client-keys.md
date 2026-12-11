@@ -61,6 +61,9 @@ Scopes still apply inside these routes.
   a client can't fill the gateway's queue or run slots.
 - A key revoked while its request waits in the queue sends nothing: it is re-checked before any file
   is written into the agent's or profile's folder and again just before the prompt goes in.
+- A client's run ends after **30 minutes** (`OPENBOT_BRIDGE_CLIENT_RUN_SECONDS`, 60–7200): it gets
+  `RUN_ERROR` and its slot is released. The agent may still finish its turn; nothing is resubmitted.
+  OpenBot's own runs keep the gateway's normal limits.
 - Thread ids starting with `client-` are the clients' own: on a gateway with client keys configured,
   OpenBot's keys are refused (400) if they name one. A client never opens an operator-bound Hermes
   thread; on a gateway with native attach on, client keys are refused and `/agents` lists no
@@ -86,10 +89,14 @@ of an empty key in the file (that hash is refused anyway, and an empty `Bearer `
 The path may use only letters, digits and `_ . / -` (it goes into a systemd line). At every load the
 gateway opens the file **without following symlinks**, checks the open file (regular file, allowed
 owner, not group/other-writable, at most 1 MiB) and reads it from that same descriptor; it also checks
-the folder (allowed owner, not group/other-writable), and every folder above it, reached one step at a
-time without following symlinks (owned by root or an allowed owner, not group/other-writable; a
-root-owned sticky folder like `/tmp` is fine). The installers refuse the same. In practice: keep the
-Herdr file under `/etc`, never under a home folder. Anything else disables client keys until fixed.
+the folder and every folder above it, reached one step at a time without following symlinks: each must
+be owned by root or an allowed owner, and writable by nobody else (no other-write; group-write only
+when the group is the owner's own private group, as on umask 002 hosts). A root-owned sticky folder
+such as `/tmp` may sit *above* the key's folder, never be it. The installers refuse the same.
+In practice: keep the Herdr file under `/etc`, never under a home folder, `/tmp` or `/var/tmp` (the
+Herdr service runs with a private `/tmp`, so it could not see the file). If a folder on the way is
+group-writable by a shared group, fix it with `chmod g-w <folder>`.
+Anything else disables client keys until fixed.
 
 **Herdr gateway (system service):** file **and folder** root-owned, not group/other-writable, readable
 by the gateway user (its agents run as that user, so it must never own them), e.g.
@@ -101,8 +108,9 @@ sudo bash install.sh ...existing flags... --client-keys-file /etc/agent-fabric/c
 ```
 
 **Hermes gateway (user service):** the Hermes user's own file at mode 0600, or a root-owned file at
-mode 0640 with the Hermes user's group (preferred, see below), in folders not writable by
-group/others, e.g.
+mode 0640 with a group the Hermes user is in (preferred, see below; the installer checks the user can
+read it), in folders not writable by
+group/others (a private-group `~/.config` at 0775 is fine), e.g.
 `~/.config/agent-fabric-hermes/client-keys.sha256`, passed as
 `bash install-hermes.sh ...existing flags... --client-keys-file ~/.config/agent-fabric-hermes/client-keys.sha256`.
 
@@ -128,8 +136,9 @@ malformed path setting stops the gateway at start.
 
 - This line's Herdr installer (`install.sh`) does **not** take `--client-keys-file`. For a Herdr
   gateway on this line, set `OPENBOT_BRIDGE_CLIENT_KEYS_FILE=<path>` in the gateway's environment by
-  hand (same file and folder rules as above), install `client_keys.py` next to `bridge.py`, and
-  restart the gateway. `install-hermes.sh --client-keys-file` works as described.
+  hand (same file and folder rules as above; not under `/tmp` or `/var/tmp`, which a PrivateTmp unit
+  can't see; no installer checks this for you on this line), install `client_keys.py` next to
+  `bridge.py`, and restart the gateway. `install-hermes.sh --client-keys-file` works as described.
 - A Hermes gateway with native attach on (`HERMES_ALLOW_NATIVE_ATTACH=1`, which pins OpenBot threads
   to existing native Hermes sessions) refuses every client key with 404, and a client never opens a
   thread an operator bound to a native session.
