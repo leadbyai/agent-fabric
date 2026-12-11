@@ -591,13 +591,15 @@ class HermesHandler(bridge.Handler):
 
         def on_client(client: str) -> None:
             self.client = client
-            self.log_message("client=%s %s %s", client, self.command, urlsplit(self.path).path)
+        path = urlsplit(self.path).path
         scope = bearer_scope(self.headers.get("Authorization", ""), self.config, on_client=on_client)
-        if self.client is not None and not hermes_client_route_allowed(self.command, urlsplit(self.path).path):
-            # Deny by default: a client key reaches only the listed routes.
-            self.log_message("client=%s refused %s %s", self.client, self.command, urlsplit(self.path).path)
-            self.client = None
-            return ()
+        if self.client is not None:
+            if not hermes_client_route_allowed(self.command, path):
+                # Deny by default: a client key reaches only the listed routes.
+                self.log_message("client=%s refused %s %s", self.client, self.command, path)
+                self.client = None
+                return ()
+            self.log_message("client=%s %s %s", self.client, self.command, path)
         return scope
 
     def client_still_allowed(self, name: str) -> bool:
@@ -648,8 +650,8 @@ class HermesHandler(bridge.Handler):
             self.post()
         finally:
             if self.client_slot:
-                bridge.CLIENT_REQUESTS.release_slot(self.client)
-                self.client_slot = False
+                bridge.CLIENT_REQUESTS.release_slot(self.client_slot)
+                self.client_slot = None
 
     def post(self) -> None:
         scope = self.scope()
@@ -670,7 +672,7 @@ class HermesHandler(bridge.Handler):
                 self.json_response(503, {"error": "This client key is at its in-flight request limit",
                                          "code": "client_capacity"})
                 return
-            self.client_slot = True
+            self.client_slot = self.client
         name = match.group(1)
         continuation = None
         try:
@@ -715,10 +717,19 @@ class HermesHandler(bridge.Handler):
         run_id = str(body.get("runId") or uuid.uuid4())
         # A client's threads get their own namespace: it can never resume OpenBot's Hermes session.
         session_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        if (self.client is None and self.config.get("client_keys") is not None
+                and client_keys.is_client_thread(thread_id)):
+            # The client namespace is the clients' own: OpenBot's keys never name a thread in it.
+            self.json_response(400, {"error": "Thread ids starting with client- are reserved"})
+            return
+        if self.client is not None:
+            mapping = self.ledger.thread_session(endpoint.profile_id, session_thread)
+            if mapping and mapping[1] == "bound":
+                # Defence in depth: a client never opens an operator-bound thread.
+                self.json_response(404, {"error": "Unknown or not allowed Hermes profile"})
+                return
         key = RequestLedger.key(endpoint.profile_id, "hermes", session_thread, run_id)
         fingerprint = RequestLedger.fingerprint(text, attachments)
-        if self.client is not None:
-            bridge.CLIENT_REQUESTS.record(key, self.client)
         if not self.client_still_allowed(name):
             self.json_response(401, {"error": "unauthorized"})
             return
@@ -727,6 +738,8 @@ class HermesHandler(bridge.Handler):
         except ValueError:
             self.json_response(409, {"error": "Run identifier reused with different content"})
             return
+        if self.client is not None and previous["created"]:
+            bridge.CLIENT_REQUESTS.record(key, self.client)  # only a row this client just created
         if not previous["created"]:
             self.start_stream(thread_id, run_id)
             if previous["state"] == "finished":
