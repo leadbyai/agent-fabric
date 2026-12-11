@@ -830,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
     # Set by scope(): the client key's name for this request (None for the gateway's own keys).
     client: str | None = None
     client_model_switch = False
-    client_slot = False
+    client_slot: str | None = None  # the client whose slot this request holds
 
     def scope(self):
         header = self.headers.get("Authorization", "")
@@ -1285,8 +1285,8 @@ class Handler(BaseHTTPRequestHandler):
             self.post()
         finally:
             if self.client_slot:
-                CLIENT_REQUESTS.release_slot(self.client)
-                self.client_slot = False
+                CLIENT_REQUESTS.release_slot(self.client_slot)
+                self.client_slot = None
 
     def post(self) -> None:
         path = urlsplit(self.path).path.rstrip("/")
@@ -1309,7 +1309,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json_response(503, {"error": "This client key is at its in-flight request limit",
                                          "code": "client_capacity"})
                 return
-            self.client_slot = True
+            self.client_slot = self.client
         if match:
             session, requested_pane = match.groups()
             try:
@@ -1365,9 +1365,11 @@ class Handler(BaseHTTPRequestHandler):
         msg_id = str(uuid.uuid4())
         # A client's thread ids get their own namespace in the ledger: it can never name OpenBot's runs.
         ledger_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
+        if self.client is None and CLIENT_KEYS is not None and client_keys.is_client_thread(thread_id):
+            # The client namespace is the clients' own: OpenBot's keys never name a thread in it.
+            self.json_response(400, {"error": "Thread ids starting with client- are reserved"})
+            return
         request_key = LEDGER.key(session, pane_id, ledger_thread, run_id) if LEDGER else ""
-        if self.client is not None and request_key:
-            CLIENT_REQUESTS.record(request_key, self.client)
         input_digest = LEDGER.fingerprint(user_text, attachments) if LEDGER else ""
         if LEDGER:
             previous = LEDGER.get(request_key)
@@ -1484,6 +1486,12 @@ class Handler(BaseHTTPRequestHandler):
                 state = normalized_state(latest_agent)
                 if state not in ("idle", "done"):
                     raise RuntimeError(f"Agent became {state} while queued. No prompt submitted.")
+            if not self.client_still_allowed(session, pane_id):
+                # Before anything is written into the agent's folder.
+                if not stream_started:
+                    self.json_response(401, {"error": "unauthorized"})
+                    return
+                raise RuntimeError("This client key was revoked while the request waited. No prompt submitted.")
             try:
                 long_text = prompt_bytes > MAX_PROMPT_BYTES
                 staged_items = list(attachments)
@@ -1546,6 +1554,8 @@ class Handler(BaseHTTPRequestHandler):
                                          "No duplicate prompt sent."})
                     return
                 ledger_reserved = True
+                if self.client is not None:
+                    CLIENT_REQUESTS.record(request_key, self.client)  # only a row this client just created
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)

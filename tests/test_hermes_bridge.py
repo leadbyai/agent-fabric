@@ -464,6 +464,38 @@ class HermesBridgeTests(unittest.TestCase):
                                       token=web)[0], 404)
         self.assertEqual(self.gateway.sessions["NATIVE"], [])
         self.assertEqual(self.run_turn(thread="openbot-thread", run="r3")[0], 200)
+        # Refused for every request there, so /agents lists no profiles to it; OpenBot's key still sees them.
+        status, data = self.request("GET", "/agents", token=web)
+        self.assertEqual((status, json.loads(data)["profiles"]), (200, []))
+        self.assertEqual([p["name"] for p in json.loads(self.request("GET", "/agents")[1])["profiles"]], ["pilot"])
+
+    def test_openbot_keys_never_name_client_threads_and_revoked_keys_save_nothing(self):
+        import hashlib
+        import os
+        import client_keys
+        web = "W" * 43
+        home = self.with_home()
+        self.assertEqual(self.run_turn(thread="client-openwebui/t1", run="r0")[0], 200)   # feature off: as before
+        path = Path(tempfile.mkdtemp()) / "client-keys.sha256"
+        path.write_text(f"openwebui pilot {hashlib.sha256(web.encode()).hexdigest()}\n")
+        os.chmod(path, 0o600)
+        keys = client_keys.ClientKeys(path, "hermes", log=lambda m: None)
+        handler = self.server.RequestHandlerClass
+        handler.config = {**handler.config, "client_keys": keys}
+        self.assertEqual(self.run_turn(thread="client-openwebui/t1", run="r1")[0], 400)
+        # Revoked between the first check and the file save: nothing is written into the profile's folder.
+        real, calls = keys.hermes_access, []
+        keys.hermes_access = lambda header, profiles: (calls.append(1) or (
+            real(header, profiles) if len(calls) == 1 else (None, ())))
+        before = len(self.gateway.sessions)
+        status, _ = self.request("POST", "/profiles/pilot/ag-ui", {
+            "threadId": "t2", "runId": "r2", "messages": [{"id": "m", "role": "user", "content": [
+                {"type": "text", "text": "see"}, self.doc(b"hello\n")]}]}, token=web)
+        self.assertEqual(status, 401)
+        self.assertFalse((home / ".openbot-inbox").exists())
+        self.assertEqual(len(self.gateway.sessions), before)
+        key = hermes_bridge.RequestLedger.key(PROFILE_ID, "hermes", "client-openwebui/t2", "r2")
+        self.assertIsNone(hermes_bridge.bridge.CLIENT_REQUESTS.owner(key))
 
     def test_per_profile_tokens_over_http(self):
         import hashlib

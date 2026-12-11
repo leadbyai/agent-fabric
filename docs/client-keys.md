@@ -56,11 +56,15 @@ Scopes still apply inside these routes.
   gateway restart a client's older ids read as unknown too.
 - Its thread ids live in their own namespace (`client-<name>/<thread>`): it can never name an OpenBot
   thread, so it never resumes OpenBot's Hermes session or replays an OpenBot run.
-- Client keys share **2 in-flight requests per client and 4 for all clients together** (queued or
-  running). Past that they get 503 `client_capacity`; OpenBot's requests never count against this, so
+- Client keys share **2 in-flight requests, for all clients together** (queued or running), so at
+  most 2 of the gateway's 8 run slots. Past that they get 503 `client_capacity`; OpenBot's requests never count against this, so
   a client can't fill the gateway's queue or run slots.
-- A key revoked while its request waits in the queue sends nothing (it is re-checked just before the
-  prompt goes in).
+- A key revoked while its request waits in the queue sends nothing: it is re-checked before any file
+  is written into the agent's or profile's folder and again just before the prompt goes in.
+- Thread ids starting with `client-` are the clients' own: on a gateway with client keys configured,
+  OpenBot's keys are refused (400) if they name one. A client never opens an operator-bound Hermes
+  thread; on a gateway with native attach on, client keys are refused and `/agents` lists no
+  profiles to them.
 - No OpenBot browser and no `send_file` hand-back for client requests: pictures come back inline.
 - **Design point:** a Herdr pane is one conversation. An app reaching a pane shares that conversation
   with OpenBot's users of the same pane, and the agent may repeat what it saw. `lbai/*` reaches LBAI
@@ -69,9 +73,9 @@ Scopes still apply inside these routes.
 ## Issue a key
 
 ```bash
-python3 client_keys.py issue openwebui 3WM/w1:p2          # add --model-switch to allow switching
-# prints the key once (hand it to the app's operator over a private channel; it is stored nowhere)
-# and the line(s) to append to the file, e.g. with: sudo tee -a FILE
+python3 client_keys.py issue openwebui 3WM/w1:p2 | sudo tee -a FILE >/dev/null   # --model-switch to allow switching
+# the key is printed once on the terminal (stderr): hand it to the app's operator over a private
+# channel; it is stored nowhere. Only the hash line(s) go to stdout, and so into the file.
 ```
 
 The helper makes the key and its line together, so a failed key generation can never leave the hash
@@ -82,7 +86,10 @@ of an empty key in the file (that hash is refused anyway, and an empty `Bearer `
 The path may use only letters, digits and `_ . / -` (it goes into a systemd line). At every load the
 gateway opens the file **without following symlinks**, checks the open file (regular file, allowed
 owner, not group/other-writable, at most 1 MiB) and reads it from that same descriptor; it also checks
-the folder (allowed owner, not group/other-writable). Anything else disables client keys until fixed.
+the folder (allowed owner, not group/other-writable), and every folder above it, reached one step at a
+time without following symlinks (owned by root or an allowed owner, not group/other-writable; a
+root-owned sticky folder like `/tmp` is fine). The installers refuse the same. In practice: keep the
+Herdr file under `/etc`, never under a home folder. Anything else disables client keys until fixed.
 
 **Herdr gateway (system service):** file **and folder** root-owned, not group/other-writable, readable
 by the gateway user (its agents run as that user, so it must never own them), e.g.
@@ -93,8 +100,9 @@ sudo install -m 0640 -o root -g "$RUN_USER" /dev/null /etc/agent-fabric/client-k
 sudo bash install.sh ...existing flags... --client-keys-file /etc/agent-fabric/client-keys/herdr.sha256
 ```
 
-**Hermes gateway (user service):** the Hermes user's own file (or root's), mode 0600, in a folder not
-writable by group/others, e.g.
+**Hermes gateway (user service):** the Hermes user's own file at mode 0600, or a root-owned file at
+mode 0640 with the Hermes user's group (preferred, see below), in folders not writable by
+group/others, e.g.
 `~/.config/agent-fabric-hermes/client-keys.sha256`, passed as
 `bash install-hermes.sh ...existing flags... --client-keys-file ~/.config/agent-fabric-hermes/client-keys.sha256`.
 

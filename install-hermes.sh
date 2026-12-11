@@ -23,6 +23,23 @@ SOURCE_DIR=""; PROFILES=""; BIND=""; PORT="8767"; HERMES_HOME_DIR="$HOME/.hermes
 AGENT_DIR=""; PY=""; TOKEN_SOURCE=""; TOKEN_SHA256=""; PROFILE_HASHES=(); TIMEOUT_SECONDS="900"; FILES_URL=""; SKIP_START=0; UNINSTALL=0; CLIENT_KEYS_FILE=""
 
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+# Every folder from / down to the key file's folder: no symlink, owned by root (or OWNER), and not
+# group/other-writable unless it is a root-owned sticky folder such as /tmp. The gateway checks the same.
+check_key_folders() {
+  local path="$1" owner_re="$2" dir="" part mode uid
+  local -a parts
+  IFS=/ read -ra parts <<<"${path%/*}"
+  for part in "${parts[@]}" ; do
+    [[ -z "$part" ]] && continue
+    dir="$dir/$part"
+    [[ -d "$dir" && ! -L "$dir" ]] || die "$dir (above --client-keys-file) must be a real folder, not a symlink"
+    uid="$(stat -c %u "$dir")"; mode="$(stat -c %a "$dir")"
+    [[ "$uid" =~ ^($owner_re)$ ]] || die "$dir (above --client-keys-file) has the wrong owner"
+    if (( (8#$mode & 8#022) != 0 )) && ! [[ "$uid" == 0 && $(( 8#$mode & 8#1000 )) != 0 ]]; then
+      die "$dir (above --client-keys-file) must not be group/other-writable"
+    fi
+  done
+}
 usage() { sed -n '2,14p' "$0"; }
 
 while (($#)); do
@@ -129,10 +146,17 @@ if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   [[ -f "$CLIENT_KEYS_FILE" && ! -L "$CLIENT_KEYS_FILE" ]] \
     || die "--client-keys-file must be an existing file (not a symlink)"
   [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" =~ ^(0|$(id -u))$ ]] || die "--client-keys-file must be owned by $(id -un) or root"
-  (( (8#$(stat -c %a "$CLIENT_KEYS_FILE") & 8#077) == 0 )) || die "--client-keys-file must be mode 0600"
+  # 0600 for the user's own file; a root-owned file may also be group-readable (root:<user> 0640).
+  key_mode=$((8#$(stat -c %a "$CLIENT_KEYS_FILE")))
+  if [[ "$(stat -c %u "$CLIENT_KEYS_FILE")" == 0 ]]; then
+    (( (key_mode & 8#037) == 0 )) || die "--client-keys-file (root-owned) must be mode 0640 or stricter"
+  else
+    (( (key_mode & 8#077) == 0 )) || die "--client-keys-file must be mode 0600"
+  fi
   CLIENT_KEYS_DIR="$(dirname "$CLIENT_KEYS_FILE")"
   [[ "$(stat -c %u "$CLIENT_KEYS_DIR")" =~ ^(0|$(id -u))$ ]] || die "The folder of --client-keys-file must be owned by $(id -un) or root"
   (( (8#$(stat -c %a "$CLIENT_KEYS_DIR") & 8#022) == 0 )) || die "The folder of --client-keys-file must not be group/other-writable"
+  check_key_folders "$CLIENT_KEYS_FILE" "0|$(id -u)"
 fi
 for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py client_keys.py; do
   install -m 0600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
