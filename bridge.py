@@ -193,6 +193,8 @@ ROUTE_HASHES: dict[tuple[str, str], str] = (
     parse_route_hashes(Path(ROUTE_TOKENS_FILE).read_text(encoding="utf-8")) if ROUTE_TOKENS_FILE else {})
 # Named keys for other apps, loaded by main(); None = the feature is off.
 CLIENT_KEYS = None
+# A client key's run ends after this long (client_keys.run_seconds(), set by main()); OpenBot's don't.
+CLIENT_RUN_SECONDS = 1800
 # Which client started which request, and the client-key slot caps (client_keys.ClientRequests).
 CLIENT_REQUESTS = client_keys.ClientRequests() if client_keys is not None else None
 
@@ -1138,6 +1140,15 @@ class Handler(BaseHTTPRequestHandler):
     client: str | None = None
     client_model_switch = False
     client_slot: str | None = None  # the client whose slot this request holds
+    client_deadline: float | None = None  # monotonic end of a client key's run
+
+    def client_capped(self, deadline: float) -> float:
+        return deadline if self.client_deadline is None else min(deadline, self.client_deadline)
+
+    def check_client_run_limit(self) -> None:
+        if self.client_deadline is not None and time.monotonic() >= self.client_deadline:
+            raise RuntimeError(f"This client's run limit ({CLIENT_RUN_SECONDS} s) was reached. "
+                               "The run was ended for this client; nothing was resubmitted.")
 
     def scope(self):
         header = self.headers.get("Authorization", "")
@@ -1473,7 +1484,7 @@ class Handler(BaseHTTPRequestHandler):
                              marker_id: str) -> str:
         """Submit once. Give a working turn time to finish before timing reply correlation."""
         extend_working = RECOVERY_SECONDS > 0 and ACTIVE_WAIT_SECONDS > 0
-        active_deadline = time.monotonic() + ACTIVE_WAIT_SECONDS
+        active_deadline = self.client_capped(time.monotonic() + ACTIVE_WAIT_SECONDS)
         initial_agent = agent_record(session, pane_id) if extend_working else {}
         terminal_id = initial_agent.get("terminal_id")
 
@@ -1541,6 +1552,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise RuntimeError(f"Agent {pane_id} needs an approval or answer in Herdr")
 
             now = time.monotonic()
+            self.check_client_run_limit()
             if extend_working and state == "working":
                 if now >= active_deadline:
                     raise RuntimeError(
@@ -1553,7 +1565,7 @@ class Handler(BaseHTTPRequestHandler):
                 continue
 
             if correlation_deadline is None:
-                correlation_deadline = now + RECOVERY_SECONDS
+                correlation_deadline = self.client_capped(now + RECOVERY_SECONDS)
             try:
                 transcript = command("agent", "read", pane_id,
                                      "--source", "recent-unwrapped", "--lines", "200",
@@ -1561,6 +1573,7 @@ class Handler(BaseHTTPRequestHandler):
                 return normalize_prose_wrapping(extract_reply(transcript, marker_id))
             except (RuntimeError, subprocess.TimeoutExpired) as exc:
                 if time.monotonic() >= correlation_deadline:
+                    self.check_client_run_limit()
                     raise RuntimeError(
                         "Submitted agent reply could not be correlated "
                         "within the recovery window. Inspect Herdr before retrying; "
@@ -1812,6 +1825,7 @@ class Handler(BaseHTTPRequestHandler):
                                          "code": "client_capacity"})
                 return
             self.client_slot = self.client
+            self.client_deadline = time.monotonic() + CLIENT_RUN_SECONDS
         # OpenBot's bookkeeping after our send_file calls is answered right here, before the pane is even
         # looked up: the pictures are already stored, so a closed pane or a Herdr blip must not fail it.
         # The body is read and parsed once, here; the raw bytes are let go and the run below uses this
@@ -1897,7 +1911,7 @@ class Handler(BaseHTTPRequestHandler):
         ledger_thread = client_keys.client_thread_id(self.client, thread_id) if self.client else thread_id
         if self.client is None and CLIENT_KEYS is not None and client_keys.is_client_thread(thread_id):
             # The client namespace is the clients' own: OpenBot's keys never name a thread in it.
-            self.json_response(400, {"error": "Thread ids starting with client- are reserved"})
+            self.json_response(400, {"error": "invalid thread id"})
             return
         request_key = LEDGER.key(session, pane_id, ledger_thread, run_id) if LEDGER else ""
         input_digest = LEDGER.fingerprint(user_text, attachments) if LEDGER else ""
@@ -1953,7 +1967,7 @@ class Handler(BaseHTTPRequestHandler):
             if wait_enabled:
                 self.start_stream(thread_id, run_id)
                 stream_started = True
-                deadline = time.monotonic() + BUSY_WAIT_SECONDS
+                deadline = self.client_capped(time.monotonic() + BUSY_WAIT_SECONDS)
                 # Explicit FIFO: lock acquisition alone is not guaranteed fair.
                 queue_ticket = object()
                 with WAIT_QUEUES_GUARD:
@@ -1967,6 +1981,7 @@ class Handler(BaseHTTPRequestHandler):
                             queue_ticket = None
                             break
                     if time.monotonic() >= deadline:
+                        self.check_client_run_limit()
                         raise RuntimeError("Agent is still busy; waiting expired. No prompt submitted.")
                     progress_if_due("queued")
                     time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
@@ -2158,7 +2173,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    global LEDGER, CLIENT_KEYS
+    global LEDGER, CLIENT_KEYS, CLIENT_RUN_SECONDS
     if TARGET and not re.fullmatch(r"(?:w[0-9A-Za-z]+:p[0-9A-Za-z]+|[a-z][a-z0-9_-]{0,31})", TARGET):
         sys.exit("HERDR_AGENT_TARGET must be an existing agent name or pane ID")
     if not SESSIONS or any(not SESSION_RE.fullmatch(s) for s in SESSIONS):
@@ -2188,6 +2203,10 @@ def main() -> None:
                                         *ROUTE_HASHES.values()]))
         except (OSError, ValueError) as exc:
             sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
+        try:
+            CLIENT_RUN_SECONDS = client_keys.run_seconds()
+        except ValueError as exc:
+            sys.exit(str(exc))
     if MACHINE and (SESSION or SOCKET_PATH):
         sys.exit("Use HERDR_MACHINE OR local HERDR_SESSION/SOCKET_PATH, not both")
     if (MACHINE or SOCKET_PATH) and len(SESSIONS) != 1:
