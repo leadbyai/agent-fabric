@@ -63,6 +63,10 @@ MAX_FILE_BYTES = 1024 * 1024
 CLIENT_MAX_INFLIGHT = 2
 CLIENTS_MAX_INFLIGHT = 2
 CLIENT_THREAD_PREFIX = "client-"
+# A client's run ends (RUN_ERROR, slot released) after this many seconds; OpenBot's runs are unchanged.
+RUN_SECONDS_ENV = "OPENBOT_BRIDGE_CLIENT_RUN_SECONDS"
+RUN_SECONDS_DEFAULT = 1800
+RUN_SECONDS_MAX = 7200
 O_PATH = getattr(os, "O_PATH", 0)  # Linux: search-only folders (0711, 0751) still open
 
 
@@ -156,7 +160,7 @@ class ClientKeys:
             dst = os.fstat(dfd)
             if dst.st_uid not in self.owners:
                 raise PermissionError("client key folder has the wrong owner")
-            if dst.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            if _writable_by_others(dst) or dst.st_mode & stat.S_ISVTX:
                 raise PermissionError("client key folder must not be writable by group or others")
             fd = os.open(self.path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
                          dir_fd=dfd)
@@ -196,7 +200,7 @@ class ClientKeys:
                 st = os.fstat(fd)
                 if st.st_uid not in self.owners | {0}:
                     raise PermissionError("a folder above the client key file has the wrong owner")
-                if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not (st.st_uid == 0 and st.st_mode & stat.S_ISVTX):
+                if _writable_by_others(st):
                     raise PermissionError("a folder above the client key file is writable by group or others")
                 try:
                     nfd = os.open(part, flags | os.O_NOFOLLOW, dir_fd=fd)
@@ -337,6 +341,39 @@ def client_thread_id(client: str, thread_id: str) -> str:
     """A client's thread ids live in their own namespace, so one can never name (and resume) an
     OpenBot thread or another client's."""
     return f"{CLIENT_THREAD_PREFIX}{client}/{thread_id}"
+
+
+def run_seconds() -> int:
+    """The client-only run limit: OPENBOT_BRIDGE_CLIENT_RUN_SECONDS, 60..7200, default 1800."""
+    raw = os.environ.get(RUN_SECONDS_ENV, "").strip()
+    if not raw:
+        return RUN_SECONDS_DEFAULT
+    if not raw.isdigit() or not 60 <= int(raw) <= RUN_SECONDS_MAX:
+        raise ValueError(f"{RUN_SECONDS_ENV} must be between 60 and {RUN_SECONDS_MAX}")
+    return int(raw)
+
+
+def private_group(st: os.stat_result) -> bool:
+    """The folder's group is its owner's own private group (same name, primary group, no other members),
+    so group-write adds no other writer (the umask 002 convention)."""
+    try:
+        import grp
+        import pwd
+        owner, group = pwd.getpwuid(st.st_uid), grp.getgrgid(st.st_gid)
+    except (ImportError, KeyError):
+        return False
+    return (st.st_gid == owner.pw_gid and group.gr_name == owner.pw_name and not group.gr_mem
+            and not any(p.pw_gid == st.st_gid and p.pw_uid != st.st_uid for p in pwd.getpwall()))
+
+
+def _writable_by_others(st: os.stat_result) -> bool:
+    """A folder someone besides its owner could change: other-writable, or group-writable by a group
+    that isn't the owner's private group. A root-owned sticky folder (/tmp) is not."""
+    if st.st_uid == 0 and st.st_mode & stat.S_ISVTX:
+        return False
+    if st.st_mode & stat.S_IWOTH:
+        return True
+    return bool(st.st_mode & stat.S_IWGRP) and not private_group(st)
 
 
 def is_client_thread(thread_id: str) -> bool:

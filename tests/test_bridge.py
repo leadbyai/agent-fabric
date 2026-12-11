@@ -30,6 +30,19 @@ if not BRIDGE_PATH.is_file():
     BRIDGE_PATH = PACKAGE_ROOT / "bridge.py"
 
 
+
+def _key_base():
+    """A folder chain the key-file checks accept: /tmp when it is root-owned and sticky (then each
+    test's own 0700 folder below it), whatever TMPDIR is."""
+    try:
+        st = os.stat("/tmp")
+        return "/tmp" if st.st_uid == 0 and st.st_mode & 0o1000 else None
+    except OSError:
+        return None
+
+
+KEY_BASE = _key_base()
+
 class BridgeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -447,7 +460,9 @@ sys.exit(1)
             self.assertEqual(listed["result"]["session"], "Main")
 
     def use_client_keys(self, text):
-        path = Path(self.tmp.name) / "client-keys.sha256"
+        folder = tempfile.TemporaryDirectory(dir=KEY_BASE)
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "client-keys.sha256"
         path.write_text(text)
         os.chmod(path, 0o600)
         self.client_keys_path = path
@@ -630,6 +645,29 @@ sys.exit(1)
         self.assertTrue(allowed("PUT", "/sessions/Main/agents/w3:p1/model"))
         self.assertFalse(allowed("PUT", "/agents"))
         self.assertFalse(allowed("GET", "/health/../agent"))
+
+    def test_client_run_limit_ends_only_client_runs(self):
+        handler = self.bridge.Handler.__new__(self.bridge.Handler)
+        handler.check_client_run_limit()                       # OpenBot's own request: no limit
+        self.assertEqual(handler.client_capped(123.0), 123.0)
+        handler.client_deadline = time.monotonic() - 1
+        self.assertLess(handler.client_capped(time.monotonic() + 3600), time.monotonic())
+        with self.assertRaisesRegex(RuntimeError, "run limit"):
+            handler.check_client_run_limit()
+
+    def test_client_run_limit_over_http(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        self.bridge.CLIENT_RUN_SECONDS = 0                     # already over: the run ends for the client
+        self.bridge.RECOVERY_SECONDS = 1
+        self.bridge.ACTIVE_WAIT_SECONDS = 1
+        status, body = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("x"), token=web)
+        self.assertIn("run limit", body)
+        self.assertTrue(self.bridge.CLIENT_REQUESTS.take_slot("openwebui"))   # its slot was given back
+        self.bridge.CLIENT_REQUESTS.release_slot("openwebui")
+        status, body = self.request("POST", "/sessions/Main/agents/wA:p1/ag-ui", self.message("y"))
+        self.assertIn("Reply from Main/wA:p1", body)          # OpenBot's own key: unchanged
 
     def test_bind_host_policy(self):
         self.bridge.check_bind_host("127.0.0.1")

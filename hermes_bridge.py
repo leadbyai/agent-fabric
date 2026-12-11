@@ -573,7 +573,7 @@ class HermesHandler(bridge.Handler):
         if (self.client is None and self.config.get("client_keys") is not None
                 and client_keys.is_client_thread(thread_id)):
             # The client namespace is the clients' own: OpenBot's keys never name a thread in it.
-            self.json_response(400, {"error": "Thread ids starting with client- are reserved"})
+            self.json_response(400, {"error": "invalid thread id"})
             return
         if self.client is not None:
             mapping = self.ledger.thread_session(endpoint.profile_id, session_thread)
@@ -621,7 +621,8 @@ class HermesHandler(bridge.Handler):
                       "value": {"state": "submitted", "session": "created" if created else "resumed"}})
                 turn = Turn(client, emit, session_id=session_id,
                             input_id=stable_id("input", endpoint.profile_id, session_thread, run_id),
-                            text=text, timeout=self.config["timeout"],
+                            text=text, timeout=(self.config["timeout"] if self.client is None else
+                                                min(self.config["timeout"], bridge.CLIENT_RUN_SECONDS)),
                             approval_wait=self.config["approval_wait"])
                 return await turn.run()
 
@@ -679,6 +680,10 @@ def main() -> None:
                 hashes=[config["token_sha256"], *config["profile_hashes"].values()]))
         except (OSError, ValueError) as exc:
             sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
+        try:
+            bridge.CLIENT_RUN_SECONDS = client_keys.run_seconds()
+        except ValueError as exc:
+            sys.exit(str(exc))
     os.umask(0o077)
     HermesHandler.config = config
     HermesHandler.ledger = HermesLedger(config["ledger"])
