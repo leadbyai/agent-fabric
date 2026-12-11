@@ -252,6 +252,48 @@ class FileTests(unittest.TestCase):
         with self.assertRaises(PermissionError):
             self.keys()
 
+    def test_private_group_rules(self):
+        import grp
+        import pwd
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        me = pwd.getpwuid(os.geteuid())
+        st = SimpleNamespace(st_uid=me.pw_uid, st_gid=me.pw_gid)
+        self.assertFalse(client_keys.private_group(SimpleNamespace(st_uid=0, st_gid=0)))   # never gid 0
+        mine = grp.struct_group((me.pw_name, "x", me.pw_gid, []))
+        twin = grp.struct_group(("twin", "x", me.pw_gid, []))                              # groupadd -o
+        with patch.object(grp, "getgrgid", lambda gid: mine), patch.object(grp, "getgrall", lambda: [mine]), \
+                patch.object(pwd, "getpwall", lambda: [me]):
+            self.assertTrue(client_keys.private_group(st))
+        with patch.object(grp, "getgrgid", lambda gid: mine), patch.object(grp, "getgrall", lambda: [mine, twin]), \
+                patch.object(pwd, "getpwall", lambda: [me]):
+            self.assertFalse(client_keys.private_group(st))
+        member = grp.struct_group(("twin", "x", me.pw_gid, ["someone"]))
+        with patch.object(grp, "getgrgid", lambda gid: mine), patch.object(grp, "getgrall", lambda: [mine, member]), \
+                patch.object(pwd, "getpwall", lambda: [me]):
+            self.assertFalse(client_keys.private_group(st))
+
+    def test_any_reload_failure_switches_keys_off(self):
+        from unittest.mock import patch
+        self.write(f"openwebui lbai/* {h(WEB)}\n")
+        k = self.keys()
+        self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None)[0], "openwebui")
+        self.write(f"openwebui lbai/* {h(WEB)}\n# revoked soon\n")
+        with patch.object(client_keys, "parse", side_effect=RuntimeError("unexpected")):
+            self.assertEqual(k.herdr_access("Bearer " + WEB, "ALL", None), (None, None))
+        self.assertTrue(any("disabled" in m for m in self.logs))
+
+    def test_bad_run_limit_setting_never_stops_a_gateway(self):
+        old = os.environ.get(client_keys.RUN_SECONDS_ENV)
+        self.addCleanup(lambda: os.environ.__setitem__(client_keys.RUN_SECONDS_ENV, old) if old is not None
+                        else os.environ.pop(client_keys.RUN_SECONDS_ENV, None))
+        os.environ[client_keys.RUN_SECONDS_ENV] = "nonsense"
+        logs = []
+        self.assertEqual(client_keys.run_seconds_or_default(logs.append), 1800)
+        self.assertTrue(logs and "BAD" in logs[0])
+        os.environ[client_keys.RUN_SECONDS_ENV] = "900"
+        self.assertEqual(client_keys.run_seconds_or_default(logs.append), 900)
+
     def test_client_run_limit_setting(self):
         old = os.environ.get(client_keys.RUN_SECONDS_ENV)
         self.addCleanup(lambda: os.environ.__setitem__(client_keys.RUN_SECONDS_ENV, old) if old is not None

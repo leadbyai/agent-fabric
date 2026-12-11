@@ -2216,12 +2216,13 @@ class Handler(BaseHTTPRequestHandler):
             last_held = None
             while wait_enabled and (state == "working" or
                                     (state == "blocked" and QUESTION_HOLD_SECONDS > 0)):
+                self.check_client_run_limit()  # every pass: a held question never stretches a client's run
                 if state == "blocked":
                     hold = hold_for(hold_key)
                     if time.monotonic() >= hold["until"]:
                         raise WaitExpired(question_expired)
                     # After the answer the agent usually works on; wait for that turn too.
-                    deadline = max(deadline, time.monotonic() + BUSY_WAIT_SECONDS)
+                    deadline = self.client_capped(max(deadline, time.monotonic() + BUSY_WAIT_SECONDS))
                     line = held_line(agent_title(current_agent, pane_id), held_question(session, pane_id))
                     if line != last_held:
                         last_held = line
@@ -2232,6 +2233,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     end_hold(hold_key)
                     if time.monotonic() >= deadline:
+                        self.check_client_run_limit()
                         raise WaitExpired("Agent is still working; waiting expired. No prompt submitted.")
                     show_queued(1)
                 time.sleep(min(STATE_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
@@ -2257,7 +2259,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 raise RuntimeError(signed_out_error(agent_title(current_agent, pane_id), shown, False))
             if wait_enabled:
+                deadline = self.client_capped(deadline)
                 while not GLOBAL_SLOTS.acquire(blocking=False):
+                    self.check_client_run_limit()
                     if time.monotonic() >= deadline:
                         raise WaitExpired("Bridge is still at capacity; waiting expired. No prompt submitted.")
                     progress_if_due("waiting_for_capacity")
@@ -2518,10 +2522,7 @@ def main() -> None:
                                         *ROUTE_HASHES.values()]))
         except (OSError, ValueError) as exc:
             sys.exit(f"OPENBOT_BRIDGE_CLIENT_KEYS_FILE: {exc}")
-        try:
-            CLIENT_RUN_SECONDS = client_keys.run_seconds()
-        except ValueError as exc:
-            sys.exit(str(exc))
+        CLIENT_RUN_SECONDS = client_keys.run_seconds_or_default()
     if MACHINE and (SESSION or SOCKET_PATH):
         sys.exit("Use HERDR_MACHINE OR local HERDR_SESSION/SOCKET_PATH, not both")
     if (MACHINE or SOCKET_PATH) and len(SESSIONS) != 1:
