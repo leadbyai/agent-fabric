@@ -10,8 +10,9 @@ LEDGER_SHA256="d29cdac58cf0b17dfc2c8f85e8178671ec490e5483dd0e71eb431bdb517af52f"
 MODEL_SHA256="2a9d74a3f3eb96190f68157d543fab365c0c3b0eafa0d775e7b2505f7924b1c2"
 # OpenBot activity line and browser (activity_line.py, herdr_browser.py, openbot_browser_cli.py), and the
 # reply fallback from the agent's own transcript (transcript_reply.py), and files an agent hands back
-# through OpenBot (agent_files.py).
-EXTRA_MODULES=(activity_line.py agent_files.py herdr_browser.py openbot_browser_cli.py transcript_reply.py client_keys.py)
+# through OpenBot (agent_files.py), and answering a pane's question from the owner's chat when switched
+# on (question_answer.py, off by default).
+EXTRA_MODULES=(activity_line.py agent_files.py herdr_browser.py openbot_browser_cli.py transcript_reply.py client_keys.py question_answer.py)
 declare -A EXTRA_SHA256=(
   [activity_line.py]="63bfe3b211fe42794e6bf84780b82f6760a045f0be6969fbb6a61f39b69e549f"
   [agent_files.py]="e1b993887a2b34c48ce174106567c9ab72f2b634b4887cd189ef1de5f143d84e"
@@ -19,6 +20,7 @@ declare -A EXTRA_SHA256=(
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"
   [client_keys.py]="96b64f1b93d0d4efd1033dfd7807aa1c830b8c4ad93cfc75bffeed82017ffe28"
+  [question_answer.py]="07f1682a697cbdb783e732f5e178a6bfdd0c6469ebc0d5d6fce6ea1d83c6e4f6"
 )
 RUN_USER=""
 HERDR_SESSIONS=""

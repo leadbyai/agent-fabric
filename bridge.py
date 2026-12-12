@@ -40,6 +40,10 @@ try:
     import client_keys  # named keys for apps other than OpenBot (docs/client-keys.md)
 except ImportError:  # an install without it: the feature stays off
     client_keys = None
+try:
+    import question_answer  # answer a pane's question from OpenBot (docs/answer-questions.md)
+except ImportError:  # an install without it: the feature stays off
+    question_answer = None
 
 
 TARGET = os.environ.get("HERDR_AGENT_TARGET", "").strip()
@@ -96,6 +100,16 @@ QUESTION_HOLD_MAX = int(os.environ.get("OPENBOT_BRIDGE_QUESTION_HOLD_MAX", "3"))
 # The held line names the question only when this is 1. The gateway cannot tell a Bot's owner from
 # someone the Bot is shared with, and the question is the operator's, so the default is generic.
 SHOW_QUESTION_TEXT = os.environ.get("OPENBOT_BRIDGE_SHOW_QUESTION_TEXT", "0").strip() == "1"
+# Answer a Claude Code pane's question from the Bot owner's own OpenBot chat (question_answer.py,
+# docs/answer-questions.md). Off unless exactly 1, and then only on the routes listed in
+# OPENBOT_BRIDGE_ANSWER_ROUTES ("session/pane" or "session/*", comma-separated): the gateway can tell a
+# group chat from a one-to-one chat, but not the Bot's owner from a person it is shared with one-to-one,
+# so the operator names the routes whose one-to-one chats may answer. Off = the behaviour before it.
+ANSWER_QUESTIONS = os.environ.get("OPENBOT_BRIDGE_ANSWER_QUESTIONS", "0").strip() == "1"
+ANSWER_ROUTES_TEXT = os.environ.get("OPENBOT_BRIDGE_ANSWER_ROUTES", "").strip()
+# OpenBot (1.2.14) names a one-to-one chat's user message with a bare UUID and a group chat's with
+# "group-user:<id>:<agent>". Only the bare-UUID shape counts as one-to-one; anything else never answers.
+ONE_TO_ONE_MESSAGE_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 # When the marked reply cannot be read from the pane's screen (a resize after the reply, a wrong or
 # missing marker), read the reply from the Claude Code agent's own session transcript instead.
 # On by default; 0 restores marker-only correlation. Local panes only (not with --machine).
@@ -488,6 +502,82 @@ def signed_out_error(title: str, shown: str, submitted: bool) -> str:
             "Sign it in again, then send your message again.")
 
 
+def parse_answer_routes(text: str) -> frozenset[tuple[str, str]]:
+    """OPENBOT_BRIDGE_ANSWER_ROUTES: "session/pane" or "session/*" entries, comma-separated."""
+    routes = set()
+    for entry in (part.strip() for part in text.split(",")):
+        if not entry:
+            continue
+        session, _, pane = entry.partition("/")
+        if not SESSION_RE.fullmatch(session) or not (pane == "*" or PANE_RE.fullmatch(pane)):
+            raise ValueError(f"OPENBOT_BRIDGE_ANSWER_ROUTES entry {entry[:80]!r} must be session/pane or session/*")
+        routes.add((session, pane))
+    return frozenset(routes)
+
+
+try:
+    ANSWER_ROUTES = parse_answer_routes(ANSWER_ROUTES_TEXT)
+except ValueError:
+    ANSWER_ROUTES = frozenset()  # main() refuses to start with it
+
+
+def answer_route(session: str, pane_id: str) -> bool:
+    """May one-to-one chats on this route answer its pane's questions (switch on, route listed)?"""
+    return (question_answer is not None and ANSWER_QUESTIONS
+            and ((session, pane_id) in ANSWER_ROUTES or (session, "*") in ANSWER_ROUTES))
+
+
+def last_user_message_id(body: dict) -> str:
+    for msg in reversed(body.get("messages") or []):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            value = msg.get("id")
+            return value if isinstance(value, str) else ""
+    return ""
+
+
+# Questions shown to a chat, so that chat may answer them: {(session, pane): {thread: offer}} where an
+# offer is {"question": question_answer.Question, "until": monotonic}. Only a question this chat was
+# shown can be answered from it, and only while its fingerprint is unchanged.
+OFFERS: dict[tuple[str, str], dict[str, dict]] = {}
+OFFERS_GUARD = threading.Lock()
+ANSWER_LOCKS: dict[tuple[str, str], threading.Lock] = {}
+# Runs already answered, for gateways without a ledger: a retried run never types twice.
+ANSWERED_RUNS: deque[tuple[str, str, str, str]] = deque(maxlen=512)
+
+
+def offer_seconds() -> float:
+    return float(max(QUESTION_HOLD_SECONDS, 300))
+
+
+def remember_offer(session: str, pane_id: str, thread: str, question) -> None:
+    with OFFERS_GUARD:
+        offers = OFFERS.setdefault((session, pane_id), {})
+        offers[thread] = {"question": question, "until": time.monotonic() + offer_seconds()}
+        while len(offers) > 32:
+            offers.pop(next(iter(offers)))
+
+
+def current_offer(session: str, pane_id: str, thread: str):
+    with OFFERS_GUARD:
+        offer = OFFERS.get((session, pane_id), {}).get(thread)
+        if offer is None:
+            return None
+        if time.monotonic() >= offer["until"]:
+            OFFERS[(session, pane_id)].pop(thread, None)
+            return None
+        return offer["question"]
+
+
+def drop_offers(session: str, pane_id: str) -> None:
+    with OFFERS_GUARD:
+        OFFERS.pop((session, pane_id), None)
+
+
+def answer_lock(session: str, pane_id: str) -> threading.Lock:
+    with LOCKS_GUARD:
+        return ANSWER_LOCKS.setdefault((session, pane_id), threading.Lock())
+
+
 def hold_for(key: tuple[str, str]) -> dict:
     """The current hold for a pane's open question, started now if there is none."""
     with WAIT_QUEUES_GUARD:
@@ -521,6 +611,12 @@ class HerdrPane:
 
     def submit(self, text: str) -> None:
         command("agent", "prompt", self.pane_id, text, session=self.session)
+
+    def text(self, text: str) -> None:
+        # Literal text, no Enter (question_answer.py: own words into a dialog's text row). `agent
+        # prompt` refuses a blocked agent by design, so this goes through the pane surface; "--" keeps
+        # words that start with "-" from being read as options.
+        command("pane", "send-text", "--", self.pane_id, text, session=self.session)
 
 
 MODEL_STATE_GUARD = threading.Lock()
@@ -1239,6 +1335,8 @@ class Handler(BaseHTTPRequestHandler):
     client_model_switch = False
     client_slot: str | None = None  # the client whose slot this request holds
     client_deadline: float | None = None  # monotonic end of a client key's run
+    # Set by post() on routes where questions may be answered: {"thread", "eligible", "why"}.
+    answer_ctx: dict | None = None
 
     def client_capped(self, deadline: float) -> float:
         return deadline if self.client_deadline is None else min(deadline, self.client_deadline)
@@ -1738,7 +1836,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError(
                         f"{agent_title(agent, pane_id)} is still waiting for an answer on its own screen. "
                         "The request was submitted once. Answer it there; the reply stays in Herdr.")
-                line = held_line(agent_title(agent, pane_id), held_question(session, pane_id))
+                line = self.held_line_for(session, pane_id, agent)
                 if line != last_question:
                     last_question = line
                     self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.progress",
@@ -1748,6 +1846,8 @@ class Handler(BaseHTTPRequestHandler):
                 correlation_deadline = None
                 time.sleep(STATE_POLL_SECONDS)
                 continue
+            if blocked_since is not None:
+                drop_offers(session, pane_id)  # the question is gone: a later "2" is an ordinary message
             blocked_since = None
 
             now = time.monotonic()
@@ -1814,6 +1914,204 @@ class Handler(BaseHTTPRequestHandler):
                     ) from exc
             self.send_submitted_progress("recovering")
             time.sleep(min(STATE_POLL_SECONDS, max(0.0, correlation_deadline - time.monotonic())))
+
+    # ------------------------------------------------------------ answering a pane's question
+
+    def answer_eligibility(self, body: dict, agent: dict) -> tuple[bool, str]:
+        """May this request answer its pane's question (docs/answer-questions.md)? The route is already
+        known to be listed. (eligible, reason when not)."""
+        if self.client is not None:
+            return False, "client_key"  # only OpenBot's bridge-wide or route tokens may answer
+        if str(agent.get("agent") or "") != "claude":
+            return False, "agent_kind"
+        if not ONE_TO_ONE_MESSAGE_ID.fullmatch(last_user_message_id(body)):
+            return False, "not_one_to_one"  # a group chat, or a request shape that can't be told apart
+        return True, ""
+
+    def held_line_for(self, session: str, pane_id: str, agent: dict) -> str:
+        """The held-progress line. In an answering chat it shows the question, every option and how to
+        reply, and remembers that this chat was shown this exact question; otherwise as before."""
+        title = agent_title(agent, pane_id)
+        ctx = self.answer_ctx
+        if ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude":
+            screen = pane_screen(session, pane_id)
+            question = question_answer.parse(screen) if screen else None
+            if question is not None:
+                remember_offer(session, pane_id, ctx["thread"], question)
+                return question_answer.held_line(title, question)
+        return held_line(title, held_question(session, pane_id))
+
+    def audit_answer(self, session: str, pane_id: str, question, option, result: str,
+                     words: str | None = None) -> None:
+        """One journal line per answer attempt: pane, question fingerprint, option label, time, result.
+        Own words only as their length and sha256, never the words."""
+        extra = ""
+        if words is not None:
+            kept = question_answer.free_text_audit(words)
+            extra = f" free_text_chars={kept['chars']} free_text_sha256={kept['sha256']}"
+        label = question_answer.display_label(option) if option is not None else "-"
+        self.log_message("question answer pane=%s fingerprint=%s option=%s result=%s at=%s%s",
+                         f"{session}/{pane_id}", question.fingerprint if question is not None else "-",
+                         json.dumps(label, ensure_ascii=True), result,
+                         time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), extra)
+
+    def try_answer(self, session: str, pane_id: str, agent: dict, user_text: str, attachments: list,
+                   thread_id: str, run_id: str, msg_id: str, request_key: str, input_digest: str) -> bool:
+        """Handle this message as an answer to the pane's open question when it is one; True when the
+        run was answered here (the reply says what happened). False leaves it a normal message: held or
+        queued as before, never typed into a dialog."""
+        ctx = self.answer_ctx
+        words = question_answer.explicit_words(user_text)
+        offer = current_offer(session, pane_id, ctx["thread"]) if ctx["eligible"] else None
+        if attachments or (words is None and offer is None):
+            return False
+        if words is None and question_answer.match(offer, user_text) is None:
+            return False  # not exactly an option number or label: a normal message
+        if offer is None and normalized_state(agent) != "blocked":
+            return False  # "answer: …" to an agent with no question open is an ordinary message
+        title = agent_title(agent, pane_id)
+        replay = (session, pane_id, ctx["thread"], run_id)
+        if LEDGER:
+            try:
+                reserved = LEDGER.reserve(request_key, session, pane_id, input_digest, "answer")
+            except ValueError:
+                self.json_response(409, {"error": "Run identifier reused with different content"})
+                return True
+            if not reserved["created"]:
+                self.start_stream(thread_id, run_id)
+                self.send_reply(msg_id, thread_id, run_id, reserved.get("reply") or
+                                "Not answered again: this request was already handled. Nothing was typed.")
+                return True
+        elif replay in ANSWERED_RUNS:
+            self.start_stream(thread_id, run_id)
+            self.send_reply(msg_id, thread_id, run_id,
+                            "Not answered again: this request was already handled. Nothing was typed.")
+            return True
+        ANSWERED_RUNS.append(replay)
+        try:
+            self.start_stream(thread_id, run_id)
+            reply = self.run_answer(session, pane_id, agent, title, user_text, offer)
+        except (BrokenPipeError, ConnectionResetError):
+            if LEDGER:
+                LEDGER.uncertain(request_key)
+            return True
+        except Exception:  # noqa: BLE001 - never leave the row "submitted" for good
+            if LEDGER:
+                LEDGER.uncertain(request_key)
+            raise
+        if LEDGER:
+            LEDGER.finish(request_key, reply, "answer")
+        try:
+            self.send_reply(msg_id, thread_id, run_id, reply)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        return True
+
+    def run_answer(self, session: str, pane_id: str, agent: dict, title: str, user_text: str, offer) -> str:
+        """The answer attempt itself, under this pane's answer lock. Returns the run's reply text."""
+        ctx = self.answer_ctx
+        if not ctx["eligible"]:
+            self.audit_answer(session, pane_id, offer, None, f"refused_{ctx['why']}")
+            if ctx["why"] == "agent_kind":
+                return (f"Not answered: answering from OpenBot works for Claude Code agents only. "
+                        f"Nothing was typed. Answer it on {title}'s own screen.")
+            return (f"Not answered: {title}'s question can only be answered from its owner's own one-to-one "
+                    f"OpenBot chat. Nothing was typed.")
+        lock = answer_lock(session, pane_id)
+        if not lock.acquire(blocking=False):
+            return f"Not answered: another answer to {title}'s question is being sent. Nothing was typed."
+        try:
+            pane = HerdrPane(session, pane_id)
+            try:
+                current = agent_record(session, pane_id)
+                state = normalized_state(current)
+            except (RuntimeError, OSError, subprocess.TimeoutExpired, ValueError, json.JSONDecodeError):
+                return f"Not answered: {title} could not be reached. Nothing was typed."
+            if agent_identity(current) != agent_identity(agent):
+                drop_offers(session, pane_id)
+                return f"Not answered: {title} changed since your message was sent. Nothing was typed."
+            if state != "blocked":
+                drop_offers(session, pane_id)
+                self.audit_answer(session, pane_id, offer, None, "refused_not_blocked")
+                return f"Not answered: {title} is no longer waiting on a question. Nothing was typed."
+            if offer is None:
+                # Own words for a question this chat has not been shown: show it; type nothing.
+                try:
+                    shown = question_answer.parse(pane.screen())
+                except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                    shown = None
+                if shown is None:
+                    return (f"Not answered: {title}'s question can't be read from here. Nothing was typed. "
+                            "Answer it on its own screen.")
+                remember_offer(session, pane_id, ctx["thread"], shown)
+                return ("Not answered yet: check the question first. Nothing was typed.\n\n"
+                        + question_answer.held_line(title, shown))
+            found = question_answer.match(offer, user_text)
+            refusal = self.answer_refusal(title, offer, found)
+            if refusal is not None:
+                self.audit_answer(session, pane_id, offer, found.option if found else None,
+                                  f"refused_{found.kind if found else 'no_match'}")
+                return refusal
+            option, words = found.option, found.words
+            try:
+                after = question_answer.Driver().answer(pane, offer, option, words)
+            except question_answer.Changed as exc:
+                self.audit_answer(session, pane_id, offer, option, "changed", words)
+                if exc.question is None:
+                    drop_offers(session, pane_id)
+                    return (f"Not answered: {title}'s question is no longer on its screen. Nothing was typed.")
+                remember_offer(session, pane_id, ctx["thread"], exc.question)
+                return (f"Not answered: {title}'s question changed before your answer. Nothing was typed.\n\n"
+                        + question_answer.held_line(title, exc.question))
+            except question_answer.Busy as exc:
+                self.audit_answer(session, pane_id, offer, option, "busy", words)
+                return f"Not answered: {exc} on {title}'s own screen. Nothing was typed."
+            except question_answer.Failed as exc:
+                self.audit_answer(session, pane_id, offer, option,
+                                  "unconfirmed" if exc.submitted else "failed", words)
+                if exc.submitted:
+                    return (f"Not confirmed: your answer was sent, but {exc}. "
+                            f"Check {title}'s own screen.")
+                return f"Not answered: {exc}. Nothing was submitted."
+            except (RuntimeError, OSError, subprocess.TimeoutExpired):
+                self.audit_answer(session, pane_id, offer, option, "unreachable", words)
+                return f"Not answered: {title}'s screen could not be read. Nothing was typed."
+            self.audit_answer(session, pane_id, offer, option, "answered", words)
+            drop_offers(session, pane_id)
+            if words is not None:
+                reply = f"Answered with your own words ({len(words)} characters)."
+            else:
+                reply = f"Answered: {question_answer.display_label(option)}"
+            if after is not None:
+                remember_offer(session, pane_id, ctx["thread"], after)
+                reply += f"\n\n{title} has another question: " + question_answer.held_line(title, after)
+            return reply
+        finally:
+            lock.release()
+
+    @staticmethod
+    def answer_refusal(title: str, question, found) -> str | None:
+        """The reply for an answer that is refused before any key is sent, or None to go ahead."""
+        hint = question_answer.reply_hint(question)
+        if found is None:
+            return f"Not answered: that is not one of the options ({hint}). Nothing was typed."
+        option = found.option
+        if found.kind == "persistent":
+            return (f"Not answered: option {option.number} ({question_answer.display_label(option)}) would "
+                    f"keep a permission for later, so it can't be chosen from OpenBot. Choose another option "
+                    f"({hint}), or answer it on {title}'s own screen.")
+        if found.kind == "needs_words":
+            return (f"Not answered: option {option.number} takes your own words. Send them as "
+                    f"\"answer: <your words>\". Nothing was typed.")
+        if found.kind == "no_free_text":
+            return (f"Not answered: this question has no option for your own words ({hint}). "
+                    "Nothing was typed.")
+        if found.kind == "empty":
+            return f"Not answered: write your words after \"answer:\" ({hint}). Nothing was typed."
+        if found.kind == "bad_words":
+            return (f"Not answered: your words must be one line of at most {question_answer.MAX_FREE_TEXT} "
+                    "characters. Nothing was typed.")
+        return None
 
     def take_buffered(self, limit: int) -> bytes:
         """The body bytes the header read already buffered, up to `limit`, without waiting for more: a
@@ -2166,6 +2464,13 @@ class Handler(BaseHTTPRequestHandler):
                                      "No duplicate prompt sent. Inspect Herdr or check /requests/ID."})
                 return
 
+        if answer_route(session, pane_id):
+            eligible, why = self.answer_eligibility(body, agent)
+            self.answer_ctx = {"thread": ledger_thread, "eligible": eligible, "why": why}
+            if self.try_answer(session, pane_id, agent, user_text, attachments, thread_id, run_id, msg_id,
+                               request_key, input_digest):
+                return
+
         wait_enabled = BUSY_WAIT_SECONDS > 0
         if wait_enabled:
             if not WAITING_SLOTS.acquire(blocking=False):
@@ -2283,7 +2588,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise WaitExpired(question_expired)
                     # After the answer the agent usually works on; wait for that turn too.
                     deadline = self.client_capped(max(deadline, time.monotonic() + BUSY_WAIT_SECONDS))
-                    line = held_line(agent_title(current_agent, pane_id), held_question(session, pane_id))
+                    line = self.held_line_for(session, pane_id, current_agent)
                     if line != last_held:
                         last_held = line
                         self.send_progress_line("held", line)
@@ -2292,6 +2597,7 @@ class Handler(BaseHTTPRequestHandler):
                         progress_if_due("held")
                 else:
                     end_hold(hold_key)
+                    drop_offers(session, pane_id)
                     if time.monotonic() >= deadline:
                         self.check_client_run_limit()
                         raise WaitExpired("Agent is still working; waiting expired. No prompt submitted.")
@@ -2308,6 +2614,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if state in ("idle", "done"):
                 end_hold(hold_key)
+                drop_offers(session, pane_id)
             if state not in ("idle", "done"):
                 raise RuntimeError(f"Agent is {state}. No prompt submitted; inspect Herdr.")
             screen = pane_screen(session, pane_id)
@@ -2600,6 +2907,14 @@ def main() -> None:
             route_media_directory(route)
         except (ValueError, OSError) as exc:
             sys.exit(f"Dedicated media directory unavailable: {exc}")
+    try:
+        parse_answer_routes(ANSWER_ROUTES_TEXT)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    if ANSWER_QUESTIONS and question_answer is None:
+        sys.exit("OPENBOT_BRIDGE_ANSWER_QUESTIONS=1 needs question_answer.py next to bridge.py")
+    if ANSWER_QUESTIONS and not ANSWER_ROUTES:
+        sys.exit("OPENBOT_BRIDGE_ANSWER_QUESTIONS=1 needs OPENBOT_BRIDGE_ANSWER_ROUTES (session/pane or session/*)")
     if TIMEOUT_MS < 1000 or TIMEOUT_MS > 600000:
         sys.exit("OPENBOT_BRIDGE_TIMEOUT_MS must be between 1000 and 600000")
     if BUSY_WAIT_SECONDS < 0 or BUSY_WAIT_SECONDS > 3600:

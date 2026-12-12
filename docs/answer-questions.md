@@ -1,0 +1,104 @@
+# Answering an agent's question from OpenBot (Herdr gateway)
+
+When a Claude Code agent stops on a question or an approval in its Herdr pane, Herdr marks it
+`blocked`. Without this feature the gateway holds new messages and tells the person to answer on the
+agent's own screen. With it, the Bot's owner can answer from their one-to-one OpenBot chat.
+
+**Off by default.** Two settings, both required:
+
+```ini
+# systemd drop-in for the gateway unit, e.g. /etc/systemd/system/<unit>.service.d/answer.conf
+[Service]
+Environment=OPENBOT_BRIDGE_ANSWER_QUESTIONS=1
+Environment=OPENBOT_BRIDGE_ANSWER_ROUTES=main/w1:p2,ops/*
+```
+
+- `OPENBOT_BRIDGE_ANSWER_QUESTIONS=1` switches the feature on (any other value: off).
+- `OPENBOT_BRIDGE_ANSWER_ROUTES` lists the routes where it applies: `session/pane` or `session/*`,
+  comma-separated. There is no gateway-wide `*`. The gateway refuses to start when the switch is on and
+  the list is empty or malformed, or when `question_answer.py` is missing.
+- The bounded queue must be on (`OPENBOT_BRIDGE_BUSY_WAIT_SECONDS` > 0) for messages to be held.
+  A question asked during a turn that is already running is shown either way.
+
+With the switch off, or on a route that is not listed, the gateway behaves exactly as before.
+
+## What the person sees and sends
+
+While a message is held, the progress line (in place of "Thinking") shows the question and every
+option, with the key words first:
+
+> Demo is asking (reply 1, 2, 3 or 5 to answer or "answer: &lt;your words&gt;"): Rollout: Which rollout
+> should we use…? 1) Staged rollout (Recommended) · 2) All at once · 3) Not yet · 4) Type something.
+> [send "answer: &lt;your words&gt;"] · 5) Chat about this
+
+The person's next message answers the question **only** if it is exactly:
+
+- one of the option numbers (`2`), or
+- one option's whole label, case-insensitive and trimmed (`all at once`). A trailing
+  `(Recommended)` may be left out.
+
+**Own words** need both of these:
+
+- the dialog itself offers a type-your-own row ("Type something.", "Other"), and
+- the explicit form **`answer: <your words>`** (case-insensitive, one line, at most 500 characters).
+  `answer: 2` or `answer: All at once` picks that option, as if sent bare.
+
+Anything else (`go with 2`, `yes`, `2.`, a sentence) is an ordinary message: it stays held and goes to
+the agent as a prompt once the question is answered, as before. It is never typed into a dialog.
+
+The run's reply says what happened: `Answered: All at once`, `Answered with your own words (29
+characters).`, or `Not answered: <reason>. Nothing was typed.` The message itself is never sent to the
+agent as a prompt when it was handled as an answer.
+
+## Safety rules
+
+- **Only a question this chat was shown.** The held line records, per chat (OpenBot thread), the
+  fingerprint of the question it showed: sha256 of the parsed question text and options (labels and
+  descriptions, not the cursor). An answer counts only while that fingerprint is unchanged. `answer:`
+  sent before the chat has seen the question shows it first and types nothing.
+- **Checked in one step, immediately before any key**, under a per-pane lock: Herdr reports the pane
+  `blocked` and the same agent session; the dialog on screen has the same fingerprint; its cursor still
+  rests on option 1 (nobody is using it on the agent's own screen); and the prompt has no unsent draft
+  (read with styling, as `model_control.py` does, so a dim placeholder is not a draft). If anything
+  changed, nothing is typed and the reply shows the new question, which that chat may then answer.
+- **Only that pane gets keys**: `Down`/`Up` to the option, each move re-read and checked, then one
+  `Enter` on the verified row. Own words: move to the text row, type them with `herdr pane send-text`
+  (no Enter; `agent prompt` refuses blocked agents by design), check they show, then `Enter`. A change
+  part-way stops the attempt and puts the cursor back on option 1. The answer is reported only once the
+  dialog has gone from the screen; otherwise the reply says it was sent but not confirmed.
+- **Never from OpenBot**: options that keep a permission past this one request ("Yes, and don't ask
+  again…", "always allow", "for this session", auto mode, "remember…", and the like, matched on the
+  label and its wrapped detail lines). They are refused with a plain message and marked
+  `[only on its screen]` in the held line.
+- **Never from group chats.** OpenBot 1.2.14 sends a one-to-one chat's user message with a bare UUID
+  `id` and a group chat's with `group-user:<id>:<agent>`. Only the bare-UUID shape may answer; any other
+  shape, or none, never does. A group's held line stays the generic one.
+- **Never with client keys** (`client_keys.py`). Only OpenBot's bridge-wide token or a route token may
+  answer.
+- **Owner versus shared one-to-one chats.** The gateway cannot tell the Bot's owner from a person the
+  Bot is shared with in their own one-to-one chat: OpenBot sends the same request shape and the same
+  credential for both. That is why the route list exists: list only routes whose Bot is not shared
+  one-to-one with anyone who should not answer the operator's questions (the same judgement as
+  `OPENBOT_BRIDGE_SHOW_QUESTION_TEXT`).
+- **Retries never type twice.** With the ledger on, the attempt is reserved as a ledger row before any
+  key and finished with its reply (`reply_source=answer`); a retried run replays that reply. Without a
+  ledger, an in-memory list of answered runs does the same.
+- Claude Code panes only. A message with attachments is never an answer.
+
+## Audit
+
+One journal line per attempt, including refusals:
+
+```
+question answer pane=main/w1:p2 fingerprint=<sha256> option="All at once" result=answered at=2026-12-12T20:16:45Z
+question answer pane=main/w1:p2 fingerprint=<sha256> option="Type something." result=answered at=… free_text_chars=29 free_text_sha256=<sha256>
+```
+
+Own words are kept only as their length and sha256, never the words, in the journal and in the
+ledger's reply text. Results: `answered`, `changed`, `busy`, `failed`, `unconfirmed`, `unreachable`,
+`refused_<reason>`.
+
+## Rollback
+
+Remove the drop-in (or set `OPENBOT_BRIDGE_ANSWER_QUESTIONS=0`) and restart the gateway: the behaviour
+is then exactly as before. Or reinstall the previous gateway release with `install.sh`.
