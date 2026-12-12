@@ -2362,10 +2362,228 @@ class TranscriptFallbackTests(BridgeTests):
         self.assertEqual(getattr(self, "process_info_reads", 0), 0)
 
 
+class TurnEndTests(BridgeTests):
+    """A turn whose pane settles idle and then flips between working and idle for background reasons
+    (the agent's own subagents or monitors) must not hold the request, and the chat, open; a turn
+    that is really still running must never be cut short."""
+
+    def setUp(self):
+        super().setUp()
+        self.bridge.RECOVERY_SECONDS = 0.3
+        self.bridge.ACTIVE_WAIT_SECONDS = 6
+        self.bridge.STATE_POLL_SECONDS = 0.02
+        self.bridge.BUSY_TRANSCRIPT_SECONDS = 0.05
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "turn-end.sqlite3"))
+        self.transcript = Path(self.tmp.name) / "session.jsonl"
+        self.transcript.write_text("")
+        self.addCleanup(setattr, self.bridge.transcript_reply, "transcript_path",
+                        self.bridge.transcript_reply.transcript_path)
+        self.bridge.transcript_reply.transcript_path = lambda info, sid=None: self.transcript
+        self.before = []  # transcript entries written before the request (an earlier turn)
+        # After the prompt: (seconds, pane status, transcript entries (a function of the marker) written as
+        # the phase starts, the screen during it). The last phase lasts until the run ends.
+        self.phases = []
+        self.pane = next(a for a in self.roster["Main"] if a["pane_id"] == "wA:p1")
+        self.pane["agent_status"] = "idle"
+        self.started = None
+        self.entered = set()
+        self.marker = None
+        self.prompt_in_transcript = True
+        base = self.fake_command
+
+        def agent(*args, **kwargs):
+            if args[:2] == ("agent", "prompt"):
+                self.prompts.append((kwargs.get("session"), args[2], args[3]))
+                self.marker = re.search(r"OPENBOT_BEGIN_([A-F0-9]{16})", args[3]).group(1)
+                prompt = [{"type": "user", "message": {"content": args[3]}}] if self.prompt_in_transcript else []
+                self.write(*self.before, *prompt)
+                self.started = time.monotonic()
+                self.advance()
+                return '{"result":{"agent_status":"done"}}'
+            if self.started is not None and args[:2] in (("agent", "get"), ("agent", "list"),
+                                                         ("agent", "read")):
+                self.advance()
+            return base(*args, **kwargs)
+
+        self.bridge.command = agent
+
+    def write(self, *entries):
+        with self.transcript.open("a") as handle:
+            handle.writelines(json.dumps(entry) + "\n" for entry in entries)
+
+    def advance(self):
+        elapsed, start = time.monotonic() - self.started, 0.0
+        for index, (seconds, status, entries, screen) in enumerate(self.phases):
+            if elapsed >= start:
+                current = index
+            start += seconds
+        for index in range(current + 1):
+            if index not in self.entered:
+                self.entered.add(index)
+                _, status, entries, screen = self.phases[index]
+                if entries:
+                    self.write(*entries(self.marker))
+        _, status, _, screen = self.phases[current]
+        self.pane["agent_status"] = status
+        self.screens = {("Main", "wA:p1"): screen(self.marker) if screen else "nothing readable"}
+
+    @staticmethod
+    def says(text, stop="end_turn"):
+        return {"type": "assistant", "message": {"stop_reason": stop,
+                                                 "content": [{"type": "text", "text": text}]}}
+
+    @staticmethod
+    def tool_call():
+        return {"type": "assistant", "message": {"stop_reason": "tool_use", "content": [
+            {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {}}]}}
+
+    def background_flips(self, cycles=40):
+        """Working, idle, working ... with nothing new for this request."""
+        return [(0.08, "working", None, None), (0.08, "idle", None, None)] * cycles
+
+    def run_request(self, text="Hello"):
+        started = time.monotonic()
+        status, body = self.request("POST", "/ag-ui", self.message(text))
+        events = self.events(body)
+        reply = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        return events, reply, time.monotonic() - started
+
+    def ledger(self):
+        return self.bridge.LEDGER.get(self.bridge.LEDGER.key("Main", "wA:p1", "t1", "r1"))
+
+    def test_an_unmarked_final_answer_ends_the_run_despite_background_activity(self):
+        # No markers and no turn-end record; the agent's background work keeps waking the pane.
+        self.phases = [(0.1, "idle", lambda m: [self.says("The deploy check passed. Nothing to fix.")], None),
+                       *self.background_flips()]
+        events, reply, took = self.run_request("Check the deploy")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "The deploy check passed. Nothing to fix.")
+        self.assertEqual((self.ledger()["state"], self.ledger()["reply_source"]),
+                         ("finished", "transcript_unmarked"))
+        self.assertLess(took, 3)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_background_flips_cannot_hold_the_run_past_the_recovery_window(self):
+        # The turn ended (its record is there) with no text to deliver: the window runs from the first
+        # settled idle and working spells after it do not restart it.
+        self.phases = [(0.1, "idle", lambda m: [self.tool_call(), {"type": "system", "subtype": "turn_duration"}],
+                        None), *self.background_flips()]
+        events, reply, took = self.run_request()
+        self.assertEqual(events[-1]["type"], "RUN_ERROR")
+        self.assertIn("finished, but its reply couldn't be matched", events[-1]["message"])
+        self.assertIn("live session", events[-1]["message"])
+        self.assertEqual(self.ledger()["state"], "uncertain")
+        self.assertLess(took, 3)  # the old behaviour waited out every working spell (6 s active limit)
+        self.assertEqual(len(self.prompts), 1)
+
+    def unreadable_transcript(self):
+        self.bridge.transcript_reply.transcript_path = (
+            lambda info, sid=None: (_ for _ in ()).throw(self.bridge.transcript_reply.Unavailable("none")))
+
+    def marked_after_long_work(self, text):
+        return [(0.1, "idle", None, None),  # a two-poll idle blip
+                (1.5, "working", None, None),  # five recovery windows of work
+                (5, "done", None, lambda m: f"OPENBOT_BEGIN_{m}\n{text}\nOPENBOT_END_{m}")]
+
+    def test_an_unreadable_transcript_never_ends_a_working_pane(self):
+        # Unknown means wait: with no transcript to say the turn ended, a working pane is never cut off.
+        self.unreadable_transcript()
+        self.phases = self.marked_after_long_work("Migration done.")
+        events, reply, took = self.run_request("Run the migration")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "Migration done.")
+        self.assertGreater(took, 1.5)
+
+    def test_a_transcript_without_the_request_never_ends_a_working_pane(self):
+        self.prompt_in_transcript = False
+        self.before = [{"type": "user", "message": {"content": "Some other conversation"}},
+                       self.says("Another answer."), {"type": "system", "subtype": "turn_duration"}]
+        self.phases = self.marked_after_long_work("Report sent.")
+        events, reply, took = self.run_request("Send the report")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "Report sent.")
+        self.assertNotIn("Another answer", reply)
+        self.assertGreater(took, 1.5)
+
+    def test_a_long_foreground_tool_run_is_never_ended(self):
+        # Working without a break for many recovery windows, then the marked reply.
+        self.phases = [(0.02, "working", lambda m: [self.says("Running the suite.", "tool_use"), self.tool_call()],
+                        None),
+                       (1.5, "working", None, None),
+                       (5, "done", lambda m: [self.says(f"OPENBOT_BEGIN_{m}\nAll 40 tests pass.\nOPENBOT_END_{m}")],
+                        lambda m: f"OPENBOT_BEGIN_{m}\nAll 40 tests pass.\nOPENBOT_END_{m}")]
+        events, reply, took = self.run_request("Run the suite")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "All 40 tests pass.")
+        self.assertEqual(self.ledger()["reply_source"], "marker")
+        self.assertGreater(took, 1.5)
+
+    def test_a_settled_idle_mid_turn_does_not_cut_a_running_turn_short(self):
+        # The pane looks idle for a few polls between tool calls, then works far past the window. The
+        # transcript shows this request's turn still running, so the run waits for its reply.
+        self.phases = [(0.1, "idle", lambda m: [self.says("Starting the build.", "tool_use"), self.tool_call()],
+                        None),
+                       (1.2, "working", None, None),
+                       (5, "done", lambda m: [self.says(f"OPENBOT_BEGIN_{m}\nBuild is green.\nOPENBOT_END_{m}")],
+                        lambda m: f"OPENBOT_BEGIN_{m}\nBuild is green.\nOPENBOT_END_{m}")]
+        events, reply, took = self.run_request("Build it")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "Build is green.")
+        self.assertGreater(took, 1.2)
+
+    def test_a_late_marked_reply_after_an_idle_blip_wins(self):
+        # One idle poll between tool calls (with interim prose in the transcript), more work, then the
+        # marked reply inside the window: the marked reply is delivered, never the interim prose.
+        self.phases = [(0.02, "idle", lambda m: [self.says("Let me look at the logs first.", "tool_use"),
+                                                 self.tool_call()], None),
+                       (0.15, "working", None, None),
+                       (5, "done", lambda m: [self.says(f"OPENBOT_BEGIN_{m}\nThe logs are clean.\nOPENBOT_END_{m}")],
+                        lambda m: f"OPENBOT_BEGIN_{m}\nThe logs are clean.\nOPENBOT_END_{m}")]
+        events, reply, took = self.run_request("Check the logs")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "The logs are clean.")
+        self.assertEqual(self.ledger()["reply_source"], "marker")
+
+    def test_a_normal_marked_reply_is_unchanged(self):
+        self.phases = [(5, "done", lambda m: [self.says(f"OPENBOT_BEGIN_{m}\nHello back.\nOPENBOT_END_{m}")],
+                        lambda m: f"OPENBOT_BEGIN_{m}\nHello back.\nOPENBOT_END_{m}")]
+        events, reply, _ = self.run_request()
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "Hello back.")
+        self.assertEqual(self.ledger()["reply_source"], "marker")
+
+    def test_the_settled_turn_end_can_be_turned_off(self):
+        self.bridge.SETTLED_TURN_END = False
+        self.bridge.ACTIVE_WAIT_SECONDS = 1
+        self.phases = [(0.1, "idle", lambda m: [self.says("Unmarked final text.")], None),
+                       *self.background_flips()]
+        events, reply, _ = self.run_request()
+        self.assertEqual(events[-1]["type"], "RUN_ERROR")
+        self.assertNotIn("Unmarked final text.", reply)
+        self.assertNotIn("couldn't be matched", events[-1]["message"])
+
+    def test_text_from_before_the_prompt_is_never_returned(self):
+        # The previous turn ended with a final answer; this request's turn has no text yet.
+        # It ends without text of its own; the earlier answer must still not be taken.
+        self.before = [{"type": "user", "message": {"content": "An earlier question"}},
+                       self.says("The earlier answer, not for this request."),
+                       {"type": "system", "subtype": "turn_duration"}]
+        self.phases = [(0.1, "idle", lambda m: [self.tool_call(), {"type": "system", "subtype": "turn_duration"}],
+                        None), *self.background_flips()]
+        events, reply, _ = self.run_request()
+        self.assertEqual(events[-1]["type"], "RUN_ERROR")
+        self.assertIn("couldn't be matched", events[-1]["message"])
+        self.assertNotIn("earlier answer", json.dumps(events))
+        self.assertEqual(self.ledger()["state"], "uncertain")
+
+
 # Only its own tests: the inherited ones already run in BridgeTests, under the plain setup.
 for _name in [n for n in vars(BridgeTests) if n.startswith("test_")]:
     if _name not in vars(TranscriptFallbackTests):
         setattr(TranscriptFallbackTests, _name, None)
+for _name in [n for n in vars(BridgeTests) if n.startswith("test_")]:
+    if _name not in vars(TurnEndTests):
+        setattr(TurnEndTests, _name, None)
 
 
 if __name__ == "__main__":

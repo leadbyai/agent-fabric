@@ -100,6 +100,10 @@ SHOW_QUESTION_TEXT = os.environ.get("OPENBOT_BRIDGE_SHOW_QUESTION_TEXT", "0").st
 # missing marker), read the reply from the Claude Code agent's own session transcript instead.
 # On by default; 0 restores marker-only correlation. Local panes only (not with --machine).
 TRANSCRIPT_FALLBACK = os.environ.get("OPENBOT_BRIDGE_TRANSCRIPT_FALLBACK", "1").strip() != "0"
+# A turn the pane shows settled idle after the submission ends the request: its unmarked final text is
+# the reply, and later working spells (background work) no longer restart the correlation window.
+# 0 restores the previous behaviour.
+SETTLED_TURN_END = os.environ.get("OPENBOT_BRIDGE_SETTLED_TURN_END", "1").strip() != "0"
 BROWSER_ROUTE = re.compile(r"/openbot-browser/([A-Za-z0-9_-]{40,64})")
 BROWSER_CLI = Path(__file__).resolve().parent / "openbot_browser_cli.py"
 WORKDIR = os.environ.get("OPENBOT_BRIDGE_WORKDIR", "").strip()
@@ -976,6 +980,12 @@ def persist_reply_images(reply: str, outbox: Path) -> str:
         raise
 
 
+def unmatched_reply_error(title: str) -> str:
+    """The run's end when the agent's turn ended but no reply could be matched to the request."""
+    return (f"{title} finished, but its reply couldn't be matched to your message. See the agent's live "
+            "session in Herdr. The message was sent once and will not be sent again.")
+
+
 def extract_reply(transcript: str, marker_id: str) -> str:
     # The prompt itself contains the sentinels. Take the LAST complete pair.
     begin = f"OPENBOT_BEGIN_{marker_id}"
@@ -1590,15 +1600,32 @@ class Handler(BaseHTTPRequestHandler):
         self.json_response(status, result)
 
     def transcript_fallback(self, session: str, pane_id: str, marker_id: str,
-                            herdr_session_id: str | None, idle: bool) -> tuple[str, str] | None:
-        """(reply, source) from the agent's own transcript, or None (not available, not Claude, not done)."""
+                            herdr_session_id: str | None, idle: bool,
+                            settled: bool = False) -> tuple[str, str] | None:
+        """(reply, source) from the agent's own transcript, or None (not available, not Claude, not done).
+
+        `settled`: the pane was seen idle on consecutive polls after the submission (see reply_and_source)."""
+        return self.read_transcript(session, pane_id, marker_id, herdr_session_id,
+                                    lambda path: transcript_reply.reply_and_source(path, marker_id, idle,
+                                                                                   settled))
+
+    def turn_still_running(self, session: str, pane_id: str, marker_id: str,
+                           herdr_session_id: str | None) -> bool | None:
+        """Whether this request's own turn is still going on, from the agent's transcript; None when
+        unknown (not Claude, no transcript, a read error, fallback off, the request not in it)."""
+        return self.read_transcript(session, pane_id, marker_id, herdr_session_id,
+                                    lambda path: transcript_reply.turn_running(path, marker_id))
+
+    def read_transcript(self, session: str, pane_id: str, marker_id: str,
+                        herdr_session_id: str | None, read):
+        """read(path) on the pane's own Claude Code transcript; None when it is not available."""
         if not TRANSCRIPT_FALLBACK or MACHINE:
             return None
         try:
             output = command("pane", "process-info", "--pane", pane_id, session=session)
             info = json.loads(output).get("result", {}).get("process_info", {})
             path = transcript_reply.transcript_path(info if isinstance(info, dict) else {}, herdr_session_id)
-            return transcript_reply.reply_and_source(path, marker_id, idle)
+            return read(path)
         except (transcript_reply.Unavailable, RuntimeError, ValueError, OSError,
                 subprocess.TimeoutExpired) as exc:
             reason = str(exc) if isinstance(exc, transcript_reply.Unavailable) else type(exc).__name__
@@ -1663,6 +1690,15 @@ class Handler(BaseHTTPRequestHandler):
         blocked_since: float | None = None
         last_question: str | None = None
         next_busy_check = time.monotonic() + BUSY_TRANSCRIPT_SECONDS
+        # The turn's end as the pane shows it: idle (or done) on consecutive polls after the submission.
+        # A single idle poll may be a blip between two tool calls of a running turn, so it never counts.
+        # From then on, working again no longer restarts the correlation window. RECOVERY_SECONDS after
+        # this point a working pane ends the run only when the transcript says this request's turn has
+        # ended (background activity: a subagent, a monitor, a new message). When it says the turn is
+        # still running, or cannot tell, the settle is dropped and the run waits as before.
+        idle_polls = 0
+        settled_at: float | None = None
+        busy_since_settled = False
 
         def finished_while_busy() -> tuple[str, str] | None:
             """This request's reply when its turn has already ended although the pane is still busy
@@ -1671,7 +1707,8 @@ class Handler(BaseHTTPRequestHandler):
             if BUSY_TRANSCRIPT_SECONDS <= 0 or time.monotonic() < next_busy_check:
                 return None
             next_busy_check = time.monotonic() + BUSY_TRANSCRIPT_SECONDS
-            return self.transcript_fallback(session, pane_id, marker_id, session_id, idle=False)
+            return self.transcript_fallback(session, pane_id, marker_id, session_id, idle=False,
+                                            settled=settled_at is not None)
 
         while True:
             agent = agent_record(session, pane_id)
@@ -1682,6 +1719,10 @@ class Handler(BaseHTTPRequestHandler):
                 raise RuntimeError("Agent session changed after submission. Inspect Herdr before retrying.")
             session_id = session_id or current_session
             self.check_client_run_limit()
+            idle_polls = idle_polls + 1 if state in ("idle", "done") else 0
+            if SETTLED_TURN_END and idle_polls >= 2 and settled_at is None:
+                settled_at = time.monotonic()
+            busy_since_settled = busy_since_settled or (settled_at is not None and state == "working")
             if state in ("blocked", "working"):
                 finished = finished_while_busy()
                 if finished:
@@ -1717,12 +1758,28 @@ class Handler(BaseHTTPRequestHandler):
                         "The request was submitted once. Inspect Herdr before retrying."
                     )
                 correlation_deadline = None
+                if settled_at is not None and now >= settled_at + RECOVERY_SECONDS:
+                    # The pane settled idle after this turn and the window since has run out. Never cut
+                    # this request's own turn short: a working pane ends the run only when the transcript
+                    # says this turn has ended (False). Unknown (None) waits, up to the active wait limit.
+                    finished = self.transcript_fallback(session, pane_id, marker_id, session_id,
+                                                        idle=False, settled=True)
+                    if finished:
+                        reply, self.reply_source = finished
+                        return reply
+                    if self.turn_still_running(session, pane_id, marker_id, session_id) is not False:
+                        settled_at, busy_since_settled = None, False
+                    else:
+                        self.check_client_run_limit()
+                        raise RuntimeError(unmatched_reply_error(agent_title(agent, pane_id)))
                 self.send_submitted_progress("working")
                 time.sleep(min(STATE_POLL_SECONDS, max(0.0, active_deadline - time.monotonic())))
                 continue
 
             if correlation_deadline is None:
-                correlation_deadline = self.client_capped(now + RECOVERY_SECONDS)
+                # Measured from the turn's settled end when there is one, so working spells in between
+                # (background activity) do not restart it.
+                correlation_deadline = self.client_capped((settled_at or now) + RECOVERY_SECONDS)
             try:
                 transcript = command("agent", "read", pane_id,
                                      "--source", "recent-unwrapped", "--lines", "200",
@@ -1739,7 +1796,8 @@ class Handler(BaseHTTPRequestHandler):
                 # The marked reply could not be read from the screen. The agent's own transcript has
                 # the turn whatever its screen shows, so take the reply from there once the turn ended.
                 fallback = self.transcript_fallback(session, pane_id, marker_id, session_id,
-                                                    idle=state in ("idle", "done"))
+                                                    idle=state in ("idle", "done"),
+                                                    settled=settled_at is not None)
                 if fallback:
                     # As written: a transcript has no terminal wrapping to undo, and unwrapping could
                     # merge Markdown lines. It is already cleaned and capped.
@@ -1747,6 +1805,8 @@ class Handler(BaseHTTPRequestHandler):
                     return reply
                 if time.monotonic() >= correlation_deadline:
                     self.check_client_run_limit()
+                    if settled_at is not None and busy_since_settled:
+                        raise RuntimeError(unmatched_reply_error(agent_title(agent, pane_id))) from exc
                     raise RuntimeError(
                         f"{agent_title(agent, pane_id)} got your message, but its reply couldn't be "
                         "fetched. It is on the agent's own screen in Herdr. The message was sent once "

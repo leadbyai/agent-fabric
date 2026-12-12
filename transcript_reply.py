@@ -12,6 +12,9 @@ from the process's environment, and the session id from Claude Code's own `sessi
 record (or the id Herdr reports for the pane). In that file it finds the person's entry carrying this
 request's id (`[OpenBot pilot request <id>]`) and returns this request's marked reply from that turn, or,
 with no marker pair, the turn's final text once the turn has ended (recorded as `transcript_unmarked`).
+A turn has ended at a turn-end record or the next person's entry, or, once the gateway has seen the pane
+settle idle after the submission, when the turn's last entry is the model's own end of turn. Background
+work that later flips the pane back to working then cannot hold the request open.
 
 Codex panes use another format and are not read here; the caller keeps its current behaviour.
 """
@@ -168,22 +171,17 @@ def _clean(text: str, marker_id: str) -> str:
     return "\n".join(line for line in text.splitlines() if not MARKER_LINE.match(line)).strip()
 
 
-def reply_and_source(path: Path, marker_id: str, pane_idle: bool) -> tuple[str, str] | None:
-    """The agent's reply to request `marker_id` and where it came from, or None while there is none yet.
+def _turn(entries: list[dict], marker_id: str) -> dict | None:
+    """The turn request `marker_id` began, or None when the request is not in the transcript.
 
-    The source is "transcript" when the reply is the inside of a marker pair and "transcript_unmarked"
-    when the agent wrote no pair, so the turn's final text is taken as it stands.
-    - This request's pair wins wherever it is in the turn (an agent may write it and then keep working).
-    - Unmarked text is taken only when it is the final text of a turn that has ended (a turn-end record
-      or the next person's entry follows it). An idle pane alone is not enough for it: an unmarked text
-      in a turn that may still be running could be about anything.
-    None also when the turn has not ended: no turn-end record follows the request and the pane was not
-    seen idle. Raises Unavailable when the file cannot be read."""
+    texts: the main chain's assistant texts in that turn, in order.
+    ended: a turn-end record or the next person's entry follows the request.
+    final: the turn's last main-chain assistant entry is text the model ended its turn with
+           (stop_reason "end_turn"), so no tool call of this turn is still to come."""
     tag = f"[OpenBot pilot request {marker_id}]"
-    entries = _entries(path)
     # The request itself: the first person's entry that opens with this request's tag (the gateway
     # puts it on the prompt's first line; a client may wrap the prompt in a short envelope). A later
-    # message that merely quotes the id is never taken for it.
+    # message that merely quotes the id is never taken for it. Nothing before it is ever read.
     start = None
     for index, entry in enumerate(entries):
         if _is_person(entry) and tag in _text((entry.get("message") or {}).get("content"))[:PROMPT_HEAD]:
@@ -193,16 +191,42 @@ def reply_and_source(path: Path, marker_id: str, pane_idle: bool) -> tuple[str, 
         return None
     # Only the turn this request began: it ends at the first turn-end record or the next person's
     # entry. A later turn (a background task finishing, say) is never taken for the reply.
-    texts, ended = [], False
+    texts, ended, last = [], False, None
     for entry in entries[start + 1:]:
         if _is_person(entry) or (entry.get("type") == "system" and entry.get("subtype") == "turn_duration"):
             ended = True
             break
         if entry.get("type") == "assistant" and not entry.get("isSidechain"):
+            last = entry
             said = _text((entry.get("message") or {}).get("content")).strip()
             if said:
                 texts.append(said)
-    if not (ended or pane_idle) or not texts:
+    message = (last or {}).get("message") or {}
+    final = bool(last is not None and message.get("stop_reason") == "end_turn"
+                 and _text(message.get("content")).strip())
+    return {"texts": texts, "ended": ended, "final": final}
+
+
+def reply_and_source(path: Path, marker_id: str, pane_idle: bool,
+                     settled: bool = False) -> tuple[str, str] | None:
+    """The agent's reply to request `marker_id` and where it came from, or None while there is none yet.
+
+    The source is "transcript" when the reply is the inside of a marker pair and "transcript_unmarked"
+    when the agent wrote no pair, so the turn's final text is taken as it stands.
+    - This request's pair wins wherever it is in the turn (an agent may write it and then keep working).
+    - Unmarked text is taken only when it is the final text of a turn that has ended: a turn-end record
+      or the next person's entry follows it, or (with `settled`: the caller saw the pane idle on
+      consecutive polls after the submission) the turn's last entry is the model's own end of turn
+      (stop_reason "end_turn"), with no tool call after it. An idle pane alone is not enough: an
+      unmarked text in a turn that may still be running could be about anything.
+    None also when the turn has not ended: no turn-end record follows the request and the pane was not
+    seen idle. Raises Unavailable when the file cannot be read."""
+    turn = _turn(_entries(path), marker_id)
+    if turn is None:
+        return None
+    texts, ended = turn["texts"], turn["ended"]
+    finished = ended or (settled and turn["final"])
+    if not (finished or pane_idle or settled) or not texts:
         return None
     own = re.compile(rf"OPENBOT_BEGIN_{re.escape(marker_id)}\s*(.*?)\s*OPENBOT_END_{re.escape(marker_id)}",
                      flags=re.DOTALL)
@@ -211,7 +235,7 @@ def reply_and_source(path: Path, marker_id: str, pane_idle: bool) -> tuple[str, 
         reply, source = _clean(own_text, marker_id), "transcript"
     elif ANY_PAIR.search(texts[-1]):
         reply, source = _clean(texts[-1], marker_id), "transcript"
-    elif ended:
+    elif finished:
         reply, source = _clean(texts[-1], marker_id), "transcript_unmarked"
     else:
         return None
@@ -221,6 +245,20 @@ def reply_and_source(path: Path, marker_id: str, pane_idle: bool) -> tuple[str, 
     if len(lines) > MAX_REPLY_LINES or len(reply) > MAX_REPLY_CHARS:
         reply = "\n".join(lines[:MAX_REPLY_LINES])[:MAX_REPLY_CHARS].rstrip() + CUT_NOTE
     return reply, source
+
+
+def turn_running(path: Path, marker_id: str) -> bool | None:
+    """Is request `marker_id`'s own turn still going on (foreground work the gateway must wait for)?
+
+    True when the request is in the transcript, its turn has not ended and its last entry is not the
+    model's end of turn (a tool call or its result is the latest thing, or nothing yet). False only
+    when the turn ended or its final text is written; activity after that is not this request's turn
+    (a background task, a monitor, a new message). None when the request is not in the transcript:
+    unknown, which the caller treats as still running. Raises Unavailable when the file cannot be read."""
+    turn = _turn(_entries(path), marker_id)
+    if turn is None:
+        return None
+    return not turn["ended"] and not turn["final"]
 
 
 def reply_for(path: Path, marker_id: str, pane_idle: bool) -> str | None:
