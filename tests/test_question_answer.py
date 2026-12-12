@@ -202,6 +202,37 @@ class ShownInFullTests(unittest.TestCase):
         q = qa.parse(screen)
         self.assertEqual(qa.problem(q), "an option is too long to show here in full")
 
+    def test_every_description_is_shown_under_its_option(self):
+        line = qa.held_line("Demo", qa.parse(QUESTION))
+        rows = line.split("\n")
+        self.assertTrue(rows[0].startswith("Demo is asking (reply 1, 2, 3 or 5 to answer"))
+        self.assertEqual(rows[1:], [
+            "1) Staged rollout (Recommended)",
+            "   Turn it on for one assistant first, then the rest a day later.",
+            "2) All at once",
+            "   Every assistant gets it today.",
+            "3) Not yet",
+            "   Keep today's behaviour.",
+            '4) Type something. [send "answer: <your words>"]',
+            "5) Chat about this",
+        ])
+
+    def test_wrapped_description_is_shown_whole(self):
+        screen = QUESTION.replace("     Every assistant gets it today.",
+                                  "     Every assistant gets it today, including the ones\n     that were added last week.")
+        line = qa.held_line("Demo", qa.parse(screen))
+        self.assertIn("2) All at once\n   Every assistant gets it today, including the ones that were added last week.", line)
+
+    def test_description_too_long_to_show_in_full(self):
+        long = "\n".join("     and then step %d of the rollout happens" % n for n in range(12))
+        screen = QUESTION.replace("     Every assistant gets it today.", long)
+        q = qa.parse(screen)
+        self.assertTrue(q.complete)
+        self.assertGreater(len(q.options[1].detail), qa.MAX_DETAIL)
+        self.assertEqual(qa.problem(q), "an option's description is too long to show here in full")
+        with self.assertRaises(ValueError):
+            qa.held_line("Demo", q)
+
     def test_driver_refuses_a_dialog_it_could_not_show(self):
         pane = FakeDialog(long_command_dialog(top_on_screen=False))
         q = qa.parse(pane.screen())
