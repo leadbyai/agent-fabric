@@ -18,9 +18,9 @@ ask again…", "always allow", "for this session", auto mode, remember…). Thos
 (and by the option's wrapped detail lines, so a label cut by the pane's width is still caught).
 
 Shown in full or not at all: the person sees the whole question (redacted, up to MAX_QUESTION
-characters) and every option's whole label. A dialog whose top is not on the screen, or whose question
-or any label would have to be cut, is never fingerprinted or offered: the chat is told to answer it on
-the agent's own screen, and nothing is typed into it.
+characters), every option's whole label and, under it, its whole description. A dialog whose top is
+not on the screen, or whose question, any label or any description would have to be cut, is never
+fingerprinted or offered: the chat is told to answer it on the agent's own screen, and nothing is typed into it.
 
 Fail closed: keys are sent only while the dialog's cursor still rests on option 1 (nobody is using it
 on the agent's own screen), its fingerprint (question + options) is unchanged since it was shown, and
@@ -47,6 +47,7 @@ MAX_FREE_TEXT = 500
 # the chat: it is refused with "answer it on its own screen", never cut and offered.
 MAX_QUESTION = 1500
 MAX_LABEL = 300
+MAX_DETAIL = 300  # an option's description lines, joined
 # How far above option 1 the dialog's top (its rule or "☐ header") is looked for. Running out first means
 # the dialog is not wholly on screen (a long command scrolled its top away): never fingerprinted.
 MAX_CONTEXT_LINES = 60
@@ -234,6 +235,8 @@ def problem(question: Question) -> str | None:
         return "the question is too long to show here in full"
     if any(len(shown_text(option.label)) > MAX_LABEL for option in question.options):
         return "an option is too long to show here in full"
+    if any(len(shown_text(option.detail)) > MAX_DETAIL for option in question.options):
+        return "an option's description is too long to show here in full"
     return None
 
 
@@ -257,8 +260,9 @@ def reply_hint(question: Question) -> str:
 
 def held_line(title: str, question: Question) -> str:
     """The question in full: key words first (a progress line may be cut to one row), then the whole
-    question and every option's whole label, marked where it can't be chosen from the chat. Only for a
-    dialog with no problem(); callers show cannot_answer_line() otherwise."""
+    question, and one row per option with its whole label (marked where it can't be chosen from the
+    chat) and, under it, its whole description. Everything fingerprinted is shown. Only for a dialog
+    with no problem(); callers show cannot_answer_line() otherwise."""
     if problem(question):
         raise ValueError("A dialog that can't be shown in full is never offered")
     rows = []
@@ -268,9 +272,11 @@ def held_line(title: str, question: Question) -> str:
             row += " [only on its screen]"
         elif option.free_text:
             row += ' [send "answer: <your words>"]'
+        if option.detail:
+            row += f"\n   {shown_text(option.detail)}"
         rows.append(row)
-    return (f"{title} is asking ({reply_hint(question)}): {shown_text(question.text)} "
-            + " · ".join(rows))
+    return (f"{title} is asking ({reply_hint(question)}): {shown_text(question.text)}\n"
+            + "\n".join(rows))
 
 
 def cannot_answer_line(title: str, question: Question) -> str:

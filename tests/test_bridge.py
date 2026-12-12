@@ -2879,6 +2879,18 @@ class AnswerQuestionTests(BridgeTests):
         self.assert_refused_whole(self.QUESTION_SCREEN.replace("All at once", "All at once " + "and more " * 40),
                                   "an option is too long to show here in full")
 
+    def test_option_description_too_long_to_show_is_refused(self):
+        long = "\n".join("     and then step %d of the rollout happens" % n for n in range(12))
+        self.assert_refused_whole(self.QUESTION_SCREEN.replace("     Every assistant gets it today.", long),
+                                  "an option's description is too long to show here in full")
+
+    def test_descriptions_are_shown_in_the_question_reply(self):
+        worker, first = self.hold_first()
+        reply = self.reply_text(first["r"][1])
+        self.assertIn("\n2) All at once\n   Every assistant gets it today.\n", reply)
+        self.assertIn("\n1) Staged rollout (Recommended)\n   Turn it on for one assistant first, then the rest a day later.\n",
+                      reply)
+
     def test_offered_dialog_that_grows_past_the_screen_types_nothing(self):
         from test_question_answer import long_command_dialog
         self.dialog = self.FakeDialog(long_command_dialog())

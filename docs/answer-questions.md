@@ -31,8 +31,15 @@ ends at once, the message is **not** sent to the agent, and the reply shows the 
 > Your message wasn't sent to Demo because it's waiting on this question.
 >
 > Demo is asking (reply 1, 2, 3 or 5 to answer or "answer: &lt;your words&gt;"): Rollout: Which rollout
-> should we use…? 1) Staged rollout (Recommended) · 2) All at once · 3) Not yet · 4) Type something.
-> [send "answer: &lt;your words&gt;"] · 5) Chat about this
+> should we use for the new reply checks? The staged one is slower but easier to undo.<br>
+> 1) Staged rollout (Recommended)<br>
+> &nbsp;&nbsp;&nbsp;Turn it on for one assistant first, then the rest a day later.<br>
+> 2) All at once<br>
+> &nbsp;&nbsp;&nbsp;Every assistant gets it today.<br>
+> 3) Not yet<br>
+> &nbsp;&nbsp;&nbsp;Keep today's behaviour.<br>
+> 4) Type something. [send "answer: &lt;your words&gt;"]<br>
+> 5) Chat about this
 
 The gateway remembers, for that chat, the fingerprint of the question it showed, for
 `OPENBOT_BRIDGE_QUESTION_HOLD_SECONDS` (at least a minute). A later message in that chat that is not an
@@ -65,13 +72,14 @@ as a prompt.
 
 The person sees exactly what they approve: the whole question (on a tool approval, the whole command),
 whitespace collapsed and secrets redacted as in the activity line, up to 1,500 characters, and every
-option's whole label (up to 300 characters). Nothing is cut. The gateway refuses to offer a dialog,
+option's whole label (up to 300 characters) with, under it, its whole description (up to 300
+characters). Everything that is fingerprinted is shown. Nothing is cut. The gateway refuses to offer a dialog,
 types nothing into it, and tells the chat to answer it on its own screen when:
 
 - the dialog's top (its rule or `☐` header) was not found within 60 lines above option 1, so the
   dialog is not wholly on the screen (a long command can scroll its top away in a short pane);
 - the question would have to be cut to show it (over 1,500 characters after redaction); or
-- any option's label would have to be cut (over 300 characters).
+- any option's label or description would have to be cut (over 300 characters each).
 
 Such a dialog is never fingerprinted, so no later message can answer it. The message that ended the
 run says: "<agent> is waiting on a question that can't be answered from here: <reason>. Answer it on
