@@ -2902,6 +2902,33 @@ class AnswerQuestionTests(BridgeTests):
         self.assertIn("Answer it on its own screen", reply)
         self.assertEqual(self.typed, [])
 
+    # ---------------------------------------------------------------- live-captured dialogs
+
+    def test_live_approval_yes_once_end_to_end(self):
+        live = (PACKAGE_ROOT / "tests" / "fixtures" / "screens" / "claude-permission-live.txt").read_text()
+        self.dialog = self.FakeDialog(live)
+        worker, first = self.hold_first()
+        reply = self.reply_text(first["r"][1])
+        self.assertIn("(reply 1 or 4 to answer)", reply)
+        self.assertIn("echo hello > hello.txt", reply)
+        for text in ("2", "3"):
+            status, body = self.post(self.chat(text, f"r-{text}"))
+            self.assertIn("can't be chosen from OpenBot", self.reply_text(body))
+        self.assertEqual(self.typed, [])
+        status, body = self.post(self.chat("1", "r-yes"))
+        self.assertEqual(self.reply_text(body), "Answered: Yes" + self.SENT_AGAIN)
+        self.assertEqual([a[3:] for a in self.typed], [("Enter",)])
+
+    def test_live_question_own_words_end_to_end(self):
+        live = (PACKAGE_ROOT / "tests" / "fixtures" / "screens" / "claude-question-live.txt").read_text()
+        self.dialog = self.FakeDialog(live)
+        worker, first = self.hold_first()
+        self.assertIn("4) Type something else [send \"answer: <your words>\"]", self.reply_text(first["r"][1]))
+        status, body = self.post(self.chat("answer: Pear", "r-pear"))
+        self.assertEqual(self.reply_text(body), "Answered with your own words (4 characters)." + self.SENT_AGAIN)
+        self.assertIn(("pane", "send-text", "wA:p1", "Pear"), self.typed)
+        self.assertEqual(self.dialog.chosen, 4)
+
     # ---------------------------------------------------------------- own words
 
     def test_own_words_only_with_the_explicit_form_and_never_in_the_journal(self):
@@ -2911,7 +2938,7 @@ class AnswerQuestionTests(BridgeTests):
         self.assertEqual(self.reply_text(body), "Answered with your own words (29 characters)." + self.SENT_AGAIN)
         self.assertEqual(self.dialog.texts, [self.WORDS])
         self.assertEqual(self.dialog.chosen, 4)
-        self.assertEqual(self.typed[-2][:3], ("pane", "send-text", "--"))
+        self.assertEqual(self.typed[-2], ("pane", "send-text", "wA:p1", self.WORDS))  # no "--": Herdr 0.9.5
         journal = " ".join(str(c.args) for c in log.call_args_list)
         self.assertNotIn("test assistant", journal)
         import hashlib
@@ -3045,6 +3072,41 @@ class AnswerQuestionTests(BridgeTests):
         for bad in ("*", "Main", "Main/", "Main/p1", "/wA:p1", "Main/wA:p1/x"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 self.bridge.parse_answer_routes(bad)
+
+    def test_startup_line_lists_opted_in_routes_or_says_off(self):
+        self.bridge.ANSWER_ROUTES = frozenset({("Other", "*"), ("Main", "wA:p1")})
+        line = self.bridge.answer_startup_line()
+        self.assertTrue(line.startswith("WARNING: answering pane questions from OpenBot is ON"), line)
+        self.assertTrue(line.endswith(": Main/wA:p1, Other/*"), line)
+        self.assertIn("published or shared", line)
+        for on, routes in ((False, frozenset({("Main", "wA:p1")})), (True, frozenset())):
+            self.bridge.ANSWER_QUESTIONS, self.bridge.ANSWER_ROUTES = on, routes
+            self.assertEqual(self.bridge.answer_startup_line(), "answering off")
+
+    def test_startup_journal_records_the_answer_setting(self):
+        import subprocess
+        import tempfile as _tempfile
+        with _tempfile.TemporaryDirectory() as tmp:
+            for extra, expected in (({}, "answering off"),
+                                    ({"OPENBOT_BRIDGE_ANSWER_QUESTIONS": "1",
+                                      "OPENBOT_BRIDGE_ANSWER_ROUTES": "Main/wA:p1,Other/*"},
+                                     "ON for these routes")):
+                env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "TMPDIR": tmp,
+                       "HERDR_SESSIONS": "Main,Other", "OPENBOT_BRIDGE_TOKEN": "Z" * 48,
+                       "OPENBOT_BRIDGE_PORT": "0", "HERDR_BIN": "/bin/false", **extra}
+                proc = subprocess.Popen([sys.executable, str(BRIDGE_PATH)], env=env, cwd=tmp,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 10
+                    line = ""
+                    while time.monotonic() < deadline and expected not in line:
+                        line = proc.stderr.readline()
+                        if not line and proc.poll() is not None:
+                            break
+                    self.assertIn(expected, line)
+                finally:
+                    proc.terminate()
+                    proc.communicate(timeout=10)
 
     def test_the_guards_are_what_stop_the_keys(self):
         """Without the pre-key checks the changed-question and draft cases above WOULD type: the tests

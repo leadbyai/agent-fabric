@@ -63,7 +63,11 @@ OPTION_ROW = re.compile(r"^\s*(?:[│┃|]\s*)?(?P<cursor>[❯›])?\s*(?P<numbe
 # screen is not recognised as a dialog (a numbered list in a reply is not one).
 FOOTER = re.compile(r"(?i)\b(?:esc to cancel|enter to select)\b")
 CHROME = re.compile(r"^\s*[─━═╭╰]{1}[─━═]{7,}")
-HEADER = re.compile(r"^\s*[☐☒✔]\s+(.+)$")
+# The dialog's header: "☐ Rollout" (older Claude Code) or "Ask · Fruit" (2.1.346, captured live).
+HEADER = re.compile(r"^\s*(?:[☐☒✔]\s+|Ask · )(.+)$")
+# The dashed lines Claude Code 2.1.346 draws around a command inside an approval (captured live): a
+# paragraph break inside the dialog, not text and not its top.
+DASHED = re.compile(r"^\s*[╌┄┈╍]{8,}\s*$")
 # A key hint drawn after a label: "No, and tell Claude what to do differently (esc)".
 KEY_HINT = re.compile(r"\s*\((?:esc|tab|shift\+tab|ctrl\+[a-z])\)\s*$", re.IGNORECASE)
 RECOMMENDED = re.compile(r"\s*\(recommended\)\s*$", re.IGNORECASE)
@@ -175,7 +179,7 @@ def parse(screen: str) -> Question | None:
                          "cursor": bool(match.group("cursor")), "detail": []})
             continue
         stripped = _strip_frame(line)
-        if not stripped or CHROME.match(line):
+        if not stripped or CHROME.match(line) or DASHED.match(line):
             continue
         if FOOTER.search(line):
             break
@@ -193,7 +197,7 @@ def parse(screen: str) -> Question | None:
             header = found.group(1).strip()
             complete = True
             break
-        stripped = _strip_frame(line)
+        stripped = "" if DASHED.match(line) else _strip_frame(line)
         if stripped:
             paragraph.insert(0, stripped)
         elif paragraph:
@@ -343,7 +347,8 @@ def match(question: Question, message: str) -> Match | None:
     target = question.free_text_option
     if target is None:
         return Match("no_free_text")
-    if CONTROL.search(words) or len(words) > MAX_FREE_TEXT:
+    if CONTROL.search(words) or len(words) > MAX_FREE_TEXT or words.startswith("-"):
+        # A leading "-" would reach Herdr's command line as an option (it takes no "--" separator).
         return Match("bad_words")
     return Match("free_text", target, words)
 
@@ -444,7 +449,7 @@ class Driver:
             raise ValueError("Own words go only into the dialog's own text row")
         self.check(pane, expected)
         target = option.number - 1
-        moved = typed = False
+        moved = False
         try:
             if target:
                 moved = True
@@ -453,11 +458,12 @@ class Driver:
             if current.cursor != target:
                 raise Failed("the dialog moved before the answer")
             if words is not None:
-                typed = True
                 pane.text(words)
                 self._wait_for_words(pane, expected, target, words)
         except (Changed, Failed, RuntimeError, OSError) as exc:
-            if moved and not typed:
+            if moved:
+                # Back to option 1, one checked key at a time: _restore re-reads the dialog before every
+                # key and stops at the first difference, so words that did get typed are left alone.
                 self._restore(pane, expected)
             if isinstance(exc, Failed):
                 raise

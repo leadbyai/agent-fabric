@@ -15,6 +15,11 @@ import question_answer as qa  # noqa: E402
 SCREENS = ROOT / "tests" / "fixtures" / "screens"
 QUESTION = (SCREENS / "claude-question.txt").read_text()
 PERMISSION = (SCREENS / "claude-permission.txt").read_text()
+# Captured live from Claude Code 2.1.346 in a throwaway Herdr pane (Herdr 0.9.5, `pane read --source
+# visible`), trimmed to start at the prompt that raised the dialog, with the working folder path replaced
+# by a neutral one of the same length so the wrapping is unchanged.
+PERMISSION_LIVE = (SCREENS / "claude-permission-live.txt").read_text()
+QUESTION_LIVE = (SCREENS / "claude-question-live.txt").read_text()
 RULE = "─" * 119
 # A long multi-line Bash command (over 240 characters) whose risky part comes last.
 LONG_COMMAND = [
@@ -239,6 +244,77 @@ class ShownInFullTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             driver().answer(pane, q, q.options[0])
         self.assertEqual(pane.keys_sent, [])
+
+
+class LiveCaptureTests(unittest.TestCase):
+    """The dialogs as Claude Code 2.1.346 really draws them."""
+
+    def test_live_approval_parses_whole(self):
+        q = qa.parse(PERMISSION_LIVE)
+        self.assertTrue(q.complete)
+        self.assertIsNone(qa.problem(q))
+        # The dashed lines around the command are breaks, not text.
+        self.assertEqual(q.text, "Bash command Write hello to a text file — echo hello > hello.txt — Do you want to proceed?")
+        self.assertEqual([o.label for o in q.options][0::3], ["Yes", "No"])
+        self.assertEqual([o.persistent for o in q.options], [False, True, True, False])
+        self.assertEqual(q.fingerprint, qa.parse(PERMISSION_LIVE).fingerprint)
+        line = qa.held_line("Demo", q)
+        self.assertTrue(line.startswith("Demo is asking (reply 1 or 4 to answer): Bash command"), line)
+        self.assertNotIn("╌", line)
+
+    def test_live_approval_refuses_always_allow_and_auto_mode(self):
+        q = qa.parse(PERMISSION_LIVE)
+        for text in ("2", "3", "Yes, and switch to auto mode · auto mode handles these prompts for you", "answer: 3"):
+            with self.subTest(text=text):
+                self.assertEqual(qa.match(q, text).kind, "persistent")
+        self.assertEqual(qa.match(q, "1").option.number, 1)
+        self.assertEqual(qa.match(q, "no").option.number, 4)
+        self.assertEqual(qa.match(q, "answer: only once").kind, "no_free_text")
+
+    def test_live_approval_yes_once_is_just_enter(self):
+        pane = FakeDialog(PERMISSION_LIVE)
+        q = qa.parse(pane.screen())
+        self.assertIsNone(driver().answer(pane, q, q.options[0]))
+        self.assertEqual(pane.keys_sent, ["Enter"])
+
+    def test_live_question_parses_whole_with_header(self):
+        q = qa.parse(QUESTION_LIVE)
+        self.assertTrue(q.complete)
+        self.assertEqual(q.text, "Fruit: Which fruit should I write into fruit.txt?")
+        self.assertEqual([o.label for o in q.options], ["Apple", "Banana", "Cherry", "Type something else"])
+        self.assertEqual(q.options[1].detail, "A soft, sweet tropical fruit.")
+        self.assertEqual([o.free_text for o in q.options], [False, False, False, True])
+        # Its header is the dialog's top: whole even when the rule above it has scrolled away.
+        no_rule = "\n".join(line for line in QUESTION_LIVE.splitlines() if not line.startswith("─"))
+        self.assertTrue(qa.parse(no_rule).complete)
+
+    def test_live_question_option_and_own_words(self):
+        q = qa.parse(QUESTION_LIVE)
+        self.assertEqual(qa.match(q, "banana").option.number, 2)
+        self.assertEqual(qa.match(q, "4").kind, "needs_words")
+        found = qa.match(q, "answer: Pear")
+        self.assertEqual((found.kind, found.option.number, found.words), ("free_text", 4, "Pear"))
+        pane = FakeDialog(QUESTION_LIVE)
+        driver().answer(pane, q, found.option, found.words)
+        self.assertEqual((pane.keys_sent, pane.texts, pane.chosen), (["Down"] * 3 + ["Enter"], ["Pear"], 4))
+
+    def test_words_starting_with_a_dash_are_refused(self):
+        # Herdr 0.9.5 reads a leading "-" as an option and takes no "--" separator (seen live).
+        self.assertEqual(qa.match(qa.parse(QUESTION_LIVE), "answer: -rf").kind, "bad_words")
+
+    def test_a_failed_send_puts_the_cursor_back(self):
+        # Seen live: Herdr refused the text command; the cursor was left on the text row. It now goes back.
+        pane = FakeDialog(QUESTION_LIVE)
+        q = qa.parse(pane.screen())
+
+        def refuse(text):
+            raise RuntimeError("Herdr command failed (exit=1): pane_not_found")
+
+        pane.text = refuse
+        with self.assertRaises(qa.Failed):
+            driver().answer(pane, q, q.options[3], "Pear")
+        self.assertEqual(pane.cursor, 0)
+        self.assertNotIn("Enter", pane.keys_sent)
 
 
 class MatchTests(unittest.TestCase):

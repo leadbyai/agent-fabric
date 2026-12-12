@@ -1,0 +1,18 @@
+❯ Use your AskUserQuestion tool to ask me one question: which fruit to write into fruit.txt. Offer exactly three
+  choices: Apple, Banana, Cherry (each with a one-line description). After I answer, write only that fruit name into
+  fruit.txt in the current directory.
+
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Ask · Fruit
+
+  Which fruit should I write into fruit.txt?
+  ❯ 1. Apple
+       A crisp, sweet-tart orchard fruit.
+    2. Banana
+       A soft, sweet tropical fruit.
+    3. Cherry
+       A small, juicy stone fruit.
+    4. Type something else
+
+  ↑/↓ to navigate · enter to select · esc to cancel

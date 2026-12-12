@@ -527,6 +527,15 @@ except ValueError:
     ANSWER_ROUTES = frozenset()  # main() refuses to start with it
 
 
+def answer_startup_line() -> str:
+    """One journal line at startup recording whether chats may answer pane questions, and where."""
+    if not (ANSWER_QUESTIONS and question_answer is not None and ANSWER_ROUTES):
+        return "answering off"
+    routes = ", ".join(f"{session}/{pane}" for session, pane in sorted(ANSWER_ROUTES))
+    return ("WARNING: answering pane questions from OpenBot is ON for these routes (one-to-one chats; "
+            f"take a route off before its Bot is published or shared): {routes}")
+
+
 def answer_route(session: str, pane_id: str) -> bool:
     """May one-to-one chats on this route answer its pane's questions (switch on, route listed)?"""
     return (question_answer is not None and ANSWER_QUESTIONS
@@ -623,9 +632,10 @@ class HerdrPane:
 
     def text(self, text: str) -> None:
         # Literal text, no Enter (question_answer.py: own words into a dialog's text row). `agent
-        # prompt` refuses a blocked agent by design, so this goes through the pane surface; "--" keeps
-        # words that start with "-" from being read as options.
-        command("pane", "send-text", "--", self.pane_id, text, session=self.session)
+        # prompt` refuses a blocked agent by design, so this goes through the pane surface. Herdr 0.9.5
+        # takes "--" as the pane id (verified live), so none is passed; question_answer refuses words
+        # that start with "-" before they get here.
+        command("pane", "send-text", self.pane_id, text, session=self.session)
 
 
 def pane_process_info(session: str, pane_id: str) -> dict:
@@ -2185,7 +2195,7 @@ class Handler(BaseHTTPRequestHandler):
             return f"Not answered: write your words after \"answer:\" ({hint}). Nothing was typed."
         if found.kind == "bad_words":
             return (f"Not answered: your words must be one line of at most {question_answer.MAX_FREE_TEXT} "
-                    "characters. Nothing was typed.")
+                    "characters and must not start with \"-\". Nothing was typed.")
         return None
 
     def take_buffered(self, limit: int) -> bytes:
@@ -3051,6 +3061,7 @@ def main() -> None:
     print(f"Bridge ready on http://{HOST}:{PORT}/agents | "
           f"sessions={'auto' if AUTO_SESSIONS else ','.join(SESSIONS)} deny={len(SESSIONS_DENY)} "
           f"discovery={'on' if DISCOVERY_SHA256 else 'off'} | legacy_target={TARGET or 'disabled'}", flush=True)
+    print(answer_startup_line(), file=sys.stderr, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
