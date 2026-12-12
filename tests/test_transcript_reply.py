@@ -177,6 +177,59 @@ class Replies(unittest.TestCase):
             tr.reply_for(Path(self.tmp.name) / "missing.jsonl", ID, pane_idle=True)
 
 
+class SettledTurnEnd(unittest.TestCase):
+    """With the pane seen settled idle after the submission, the model's own end of turn ends the turn."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "session.jsonl"
+
+    def write(self, *entries):
+        self.path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+
+    @staticmethod
+    def ends(text, stop="end_turn"):
+        entry = says(text)
+        entry["message"]["stop_reason"] = stop
+        return entry
+
+    def test_an_end_of_turn_text_without_a_turn_end_record(self):
+        self.write(prompt(), calls("Bash"), result(), self.ends("All checks pass."))
+        self.assertIsNone(tr.reply_and_source(self.path, ID, pane_idle=True))
+        self.assertEqual(tr.reply_and_source(self.path, ID, pane_idle=False, settled=True),
+                         ("All checks pass.", "transcript_unmarked"))
+        self.assertFalse(tr.turn_running(self.path, ID))
+
+    def test_interim_text_before_a_tool_call_is_never_the_reply(self):
+        self.write(prompt(), self.ends("Let me check the logs.", "tool_use"), calls("Bash"))
+        self.assertIsNone(tr.reply_and_source(self.path, ID, pane_idle=True, settled=True))
+        self.assertTrue(tr.turn_running(self.path, ID))
+        # Text ending in tool_use with the call still to be written is not the end either.
+        self.write(prompt(), self.ends("Let me check the logs.", "tool_use"))
+        self.assertIsNone(tr.reply_and_source(self.path, ID, pane_idle=True, settled=True))
+        self.assertTrue(tr.turn_running(self.path, ID))
+
+    def test_a_marked_reply_still_wins(self):
+        self.write(prompt(), self.ends(marked("The marked answer.")))
+        self.assertEqual(tr.reply_and_source(self.path, ID, pane_idle=False, settled=True),
+                         ("The marked answer.", "transcript"))
+
+    def test_text_before_the_request_is_never_taken(self):
+        earlier = {"type": "user", "message": {"content": "An earlier question"}}
+        self.write(earlier, self.ends("The earlier answer."), END, prompt())
+        self.assertIsNone(tr.reply_and_source(self.path, ID, pane_idle=True, settled=True))
+        self.assertTrue(tr.turn_running(self.path, ID))
+        # Another request's turn is not this one's either.
+        self.write(prompt(OTHER), self.ends("Answer for the other request."))
+        self.assertIsNone(tr.reply_and_source(self.path, ID, pane_idle=True, settled=True))
+        self.assertFalse(tr.turn_running(self.path, ID))
+
+    def test_an_ended_turn_is_not_running(self):
+        self.write(prompt(), says("Working."), calls("Bash"), result(), END)
+        self.assertFalse(tr.turn_running(self.path, ID))
+
+
 class Location(unittest.TestCase):
     """The pane's own transcript, found from its own process and never by searching."""
 
