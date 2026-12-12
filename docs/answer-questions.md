@@ -57,7 +57,8 @@ The person's next message answers the question **only** if it is exactly:
 **Own words** need both of these:
 
 - the dialog itself offers a type-your-own row ("Type something.", "Other"), and
-- the explicit form **`answer: <your words>`** (case-insensitive, one line, at most 500 characters).
+- the explicit form **`answer: <your words>`** (case-insensitive, one line, at most 500 characters,
+  not starting with `-`: Herdr would read that as an option).
   `answer: 2` or `answer: All at once` picks that option, as if sent bare.
 
 Anything else (`go with 2`, `yes`, `2.`, a sentence) is an ordinary message: it stays held and goes to
@@ -110,6 +111,10 @@ its own screen."
   shape, or none, never does. A group's held line stays the generic one.
 - **Never with client keys** (`client_keys.py`). Only OpenBot's bridge-wide token or a route token may
   answer.
+- **If a Bot is ever published or shared, take its route off `OPENBOT_BRIDGE_ANSWER_ROUTES` first** (and
+  restart the gateway); the gateway cannot see share state.
+- **The journal records what is on.** At startup the gateway logs one line: `answering off`, or
+  `WARNING: answering pane questions from OpenBot is ON for these routes (…): <session/pane, …>`.
 - **Owner versus shared one-to-one chats.** The gateway cannot tell the Bot's owner from a person the
   Bot is shared with in their own one-to-one chat: OpenBot sends the same request shape and the same
   credential for both. That is why the route list exists: list only routes whose Bot is not shared
@@ -120,6 +125,22 @@ its own screen."
   ended by showing the question is a ledger row too (`marker=question`), so its retry gets the same reply
   and is never held or sent. Without a ledger, in-memory lists do the same.
 - Claude Code panes only. A message with attachments is never an answer.
+
+## Verified live
+
+Checked on Claude Code 2.1.346 and Herdr 0.9.5 in a throwaway pane on a separate Herdr server (its own
+config, runtime directory and socket; no OpenBot Bot), driving `question_answer.Driver` through the
+gateway's own `HerdrPane`:
+
+- a Bash approval ("Yes" once, `Enter` only; "always allow" and "switch to auto mode" refused);
+- an AskUserQuestion dialog answered by label, and another with own words via `answer:`
+  (`herdr pane send-text <pane> <words>`, then `Enter`).
+
+Each dialog parsed whole with a stable fingerprint, closed after the answer, and Claude carried on.
+The captured screens are `tests/fixtures/screens/claude-*-live.txt` (working-folder path replaced by a
+neutral one of the same length). The live run found that Herdr takes no `--` before the pane id, so
+none is passed and words starting with `-` are refused; a failed send now puts the cursor back on
+option 1.
 
 ## Audit
 

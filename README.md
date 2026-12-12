@@ -144,7 +144,9 @@ Without these options the install is exactly as above (loopback bind, one bridge
   text row) is typed into that dialog, after checking that the pane is still blocked on the same question
   with no draft. The question and every option are shown in full; a dialog that can't be (its top off the
 screen, or too long) is refused, never cut. Never from group chats or client keys, and never an option that keeps a permission ("don't
-  ask again", "always allow"). Anything else stays an ordinary held message. See `docs/answer-questions.md`.
+  ask again", "always allow"). Anything else stays an ordinary held message. If a Bot is ever published or shared, take its route off
+  `OPENBOT_BRIDGE_ANSWER_ROUTES` first: the gateway cannot see share state. The startup journal lists the
+  opted-in routes (or `answering off`). See `docs/answer-questions.md`.
 - A Claude Code agent that is signed out ("Login expired · Please run /login" as the last thing on its
   screen) is not prompted. The run fails at once with "<agent> is signed out". If the CLI signs out
   after the message was submitted, the run fails as soon as that shows, without waiting out the
