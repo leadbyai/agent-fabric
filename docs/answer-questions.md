@@ -95,8 +95,14 @@ that run holds (progress line only) and keeps OpenBot's thread lock, so nothing 
   OpenBot only where a separate live-session sync is set up for that Bot. The ending reply says so: "If
   you answer on its own screen instead, that reply won't come to this chat: it stays on <agent>'s own
   screen, and in its live session where one is set up."
-- Files the agent attaches to that reply are not carried by the answering run (text only, for now), and
-  the OpenBot browser opened for that request closes when its run ends.
+- **Files come back with the answer.** The offer also records the original request's outbox, exactly
+  as it was prepared (marker, working folder, dynamic route). The answering run attaches the files the
+  agent saved there the way the original run would have: `send_file` calls on OpenBot 1.2+ when the
+  answering request offers that tool, otherwise inline pictures plus OpenBot's file hand-back (the
+  client-key branch is unchanged, and client keys can't answer anyway). Only that marker's own folder
+  is read (a real directory, no symlink); no other marker's outbox, the answering run's included, is
+  ever opened. A chained question carries the outbox forward with the marker.
+- Follow-up: the OpenBot browser opened for the original request closes when that request's run ends.
 
 ## Shown in full, or not answerable
 

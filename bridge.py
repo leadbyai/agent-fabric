@@ -1007,6 +1007,21 @@ def prepare_outbox(marker_id: str, workdir: str, *, dynamic: bool = False) -> Pa
     return private_marker_directory(root, ".openbot-outbox", marker_id)
 
 
+def existing_outbox(marker_id: str, workdir: str, *, dynamic: bool = False) -> Path | None:
+    """The outbox prepare_outbox() made for `marker_id`, found again without creating anything: a real
+    directory (no symlink) named exactly for that marker, or None."""
+    if not re.fullmatch(r"[A-F0-9]{16}", marker_id or ""):
+        return None
+    try:
+        parent = agent_workdir(workdir, dynamic=dynamic) / ".openbot-outbox"
+    except (ValueError, OSError):
+        return None
+    folder = parent / marker_id
+    if parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        return None
+    return folder
+
+
 def route_media_directory(route: str) -> Path:
     root = agent_workdir(MEDIA_ROOT, dynamic=True).resolve(strict=True)
     route_id = hashlib.sha256(route.encode("utf-8")).hexdigest()
@@ -1394,6 +1409,11 @@ class Handler(BaseHTTPRequestHandler):
     client_deadline: float | None = None  # monotonic end of a client key's run
     # Set by post() on routes where questions may be answered: {"thread", "eligible", "why"}.
     answer_ctx: dict | None = None
+    # The submitted request's outbox as passed to prepare_outbox ({"workdir", "dynamic"}), or None.
+    outbox_origin: dict | None = None
+    answer_body: dict | None = None         # the answering request's body (its send_file offer)
+    answer_request_key: str | None = None   # the answering request's ledger key
+    answer_outgoing: list = []              # files its reply carries (send_file)
 
     def client_capped(self, deadline: float) -> float:
         return deadline if self.client_deadline is None else min(deadline, self.client_deadline)
@@ -1840,6 +1860,40 @@ class Handler(BaseHTTPRequestHandler):
                                 terminal_id=terminal_id, session_id=session_id,
                                 extend_working=extend_working, active_deadline=active_deadline)
 
+    def attach_outbox(self, response: str, outbox: Path | None, body: dict, request_key: str) -> tuple[str, list]:
+        """The reply with the files the agent left in `outbox` (one request's own folder): send_file calls
+        on OpenBot 1.2+ when this request offers it, pictures inline for a client key, else inline
+        pictures plus OpenBot's file hand-back. (reply, files for send_file)."""
+        outgoing: list = []
+        if outbox is not None and self.offers_send_file(body):
+            # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
+            # A folder the agent removed or replaced is said in the reply, never raised: the reply
+            # itself must still reach the person and the ledger.
+            try:
+                response, outgoing = agent_files.collect_for_send_file(
+                    response, outbox,
+                    log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.log_message("Reply files failed: %s", type(exc).__name__)
+                response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
+        elif outbox is not None and self.client is not None:
+            # A client key's reply: pictures inline only; files never go to OpenBot with its key.
+            response = persist_reply_images(response, outbox)
+        elif outbox is not None:
+            response = persist_reply_images(response, outbox)
+            forwarded = body.get("forwardedProps")
+            response = agent_files.deliver_files(
+                response, outbox,
+                url=agent_files.files_url(herdr_browser.callback_url()),
+                credential=self.headers.get("Authorization"),
+                assertion=forwarded.get("openbotRun") if isinstance(forwarded, dict) else None,
+                log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"),
+                record=(lambda file: LEDGER.record_file(request_key, file.name, file.size, file.mime_type,
+                                                        file.sha256, file.attachment_id))
+                if LEDGER and request_key else None,
+            )
+        return response, outgoing
+
     def await_reply(self, session: str, pane_id: str, marker_id: str, *, initial_agent: dict,
                     terminal_id, session_id, extend_working: bool, active_deadline: float) -> str:
         """The reply to the request marked `marker_id`, once its turn has ended (marker first, then the
@@ -2043,7 +2097,8 @@ class Handler(BaseHTTPRequestHandler):
         if not any(option.answerable for option in question.options) and question.free_text_option is None:
             return None  # only options that keep a permission: it is answered on its own screen
         remember_offer(session, pane_id, ctx["thread"], question,
-                       {"marker": marker_id, "session_id": session_id, "terminal_id": terminal_id})
+                       {"marker": marker_id, "session_id": session_id, "terminal_id": terminal_id,
+                        "outbox": self.outbox_origin})
         title = agent_title(agent, pane_id)
         hint = question_answer.reply_hint(question)
         return (f"{title} needs an answer before it can finish your message.\n\n"
@@ -2137,6 +2192,7 @@ class Handler(BaseHTTPRequestHandler):
         ANSWERED_RUNS.append(replay)
         try:
             self.start_stream(thread_id, run_id)
+            self.answer_request_key, self.answer_outgoing = request_key, []
             reply = self.run_answer(session, pane_id, agent, title, user_text, offer)
         except (BrokenPipeError, ConnectionResetError):
             if LEDGER:
@@ -2146,10 +2202,12 @@ class Handler(BaseHTTPRequestHandler):
             if LEDGER:
                 LEDGER.uncertain(request_key)
             raise
+        outgoing = self.answer_outgoing
         if LEDGER:
-            LEDGER.finish(request_key, reply, "answer")
+            # As for any reply: a replay gets the text only, so the row says which files went with it.
+            LEDGER.finish(request_key, reply + agent_files.replay_note([item.name for item in outgoing]), "answer")
         try:
-            self.send_reply(msg_id, thread_id, run_id, reply)
+            self.send_reply(msg_id, thread_id, run_id, reply, outgoing)
         except (BrokenPipeError, ConnectionResetError):
             pass
         return True
@@ -2245,17 +2303,32 @@ class Handler(BaseHTTPRequestHandler):
         the same settle and "unknown means wait" rules). Another question on the way ends this run the
         same way, with the same request carried forward in the new offer."""
         extend_working = RECOVERY_SECONDS > 0 and ACTIVE_WAIT_SECONDS > 0
+        where = origin.get("outbox")
+        # A further question carries the same request (and its outbox) forward in the new offer.
+        self.outbox_origin = where
         try:
-            return self.await_reply(session, pane_id, origin["marker"], initial_agent=agent,
-                                    terminal_id=origin.get("terminal_id"), session_id=origin.get("session_id"),
-                                    extend_working=extend_working,
-                                    active_deadline=time.monotonic() + ACTIVE_WAIT_SECONDS)
+            reply = self.await_reply(session, pane_id, origin["marker"], initial_agent=agent,
+                                     terminal_id=origin.get("terminal_id"), session_id=origin.get("session_id"),
+                                     extend_working=extend_working,
+                                     active_deadline=time.monotonic() + ACTIVE_WAIT_SECONDS)
         except MidTurnQuestion as asked:
             return str(asked)
         except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             self.log_message("answer run: original reply not fetched pane=%s/%s pilot=%s reason=%s", session,
                              pane_id, origin["marker"], type(exc).__name__)
             return f"{title}'s reply to your earlier message couldn't be fetched here: {exc}"
+        # That request's files, from that request's own outbox and no other, attached exactly as its own
+        # run would have (send_file when this request offers it, else inline pictures and hand-back).
+        outbox = existing_outbox(origin["marker"], where["workdir"], dynamic=where["dynamic"]) if where else None
+        if outbox is None:
+            return reply
+        try:
+            reply, self.answer_outgoing = self.attach_outbox(reply, outbox, self.answer_body or {},
+                                                             self.answer_request_key or "")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.log_message("answer run: reply files failed pilot=%s reason=%s", origin["marker"], type(exc).__name__)
+            reply = reply.rstrip() + "\n\nNot attached: the files could not be read."
+        return reply
 
     @staticmethod
     def answer_refusal(title: str, question, found) -> str | None:
@@ -2641,6 +2714,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.start_stream(thread_id, run_id)
                 self.send_reply(msg_id, thread_id, run_id, shown_before)
                 return
+            self.answer_body = body
             if self.try_answer(session, pane_id, agent, user_text, attachments, thread_id, run_id, msg_id,
                                request_key, input_digest):
                 return
@@ -2850,6 +2924,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 outbox = prepare_outbox(marker_id, workdir, dynamic=dynamic)
+                # Where this request's files go, exactly as prepared: a mid-turn question's answering run
+                # attaches the files from this folder, and no other (MidTurnQuestion).
+                self.outbox_origin = {"workdir": workdir, "dynamic": dynamic}
             except (ValueError, OSError) as exc:
                 # Reply images are optional, even when this agent cannot host files.
                 outbox = None
@@ -2935,34 +3012,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
-            outgoing: list = []
-            if outbox is not None and self.offers_send_file(body):
-                # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
-                # A folder the agent removed or replaced is said in the reply, never raised: the reply
-                # itself must still reach the person and the ledger.
-                try:
-                    response, outgoing = agent_files.collect_for_send_file(
-                        response, outbox,
-                        log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
-                except (OSError, RuntimeError, ValueError) as exc:
-                    self.log_message("Reply files failed: %s", type(exc).__name__)
-                    response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
-            elif outbox is not None and self.client is not None:
-                # A client key's reply: pictures inline only; files never go to OpenBot with its key.
-                response = persist_reply_images(response, outbox)
-            elif outbox is not None:
-                response = persist_reply_images(response, outbox)
-                forwarded = body.get("forwardedProps")
-                response = agent_files.deliver_files(
-                    response, outbox,
-                    url=agent_files.files_url(herdr_browser.callback_url()),
-                    credential=self.headers.get("Authorization"),
-                    assertion=forwarded.get("openbotRun") if isinstance(forwarded, dict) else None,
-                    log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"),
-                    record=(lambda file: LEDGER.record_file(request_key, file.name, file.size, file.mime_type,
-                                                            file.sha256, file.attachment_id))
-                    if LEDGER and request_key else None,
-                )
+            response, outgoing = self.attach_outbox(response, outbox, body, request_key)
             source = getattr(self, "reply_source", "marker")
             if source != "marker":
                 self.log_message("reply_source=%s request=%s pilot=%s", source, request_key[:12], marker_id)

@@ -2993,6 +2993,99 @@ class AnswerQuestionTests(BridgeTests):
         self.assertTrue(asked)
         self.assertEqual(set(asked), {original})   # scoped to the ORIGINAL request's turn
 
+    SEND_FILE = {"name": "send_file", "description": "Send a file", "parameters": {"type": "object"}}
+    PDF = b"%PDF-1.4\n" + b"0" * 2048
+
+    def original_outbox(self):
+        return Path(self.tmp.name) / "demo" / ".openbot-outbox" / self.marker()
+
+    def save_files_and_decoys(self):
+        """The agent saves its answer files in the ORIGINAL request's outbox; other markers' folders hold
+        decoys that must never be read."""
+        outbox = self.original_outbox()
+        self.assertTrue(outbox.is_dir())
+        (outbox / "report.pdf").write_bytes(self.PDF)
+        (outbox / "chart.png").write_bytes(ONE_PIXEL_PNG)
+        other = outbox.parent / "0123456789ABCDEF"
+        other.mkdir(mode=0o700)
+        (other / "decoy.pdf").write_bytes(b"%PDF-1.4\ndecoy")
+        (other / "decoy.png").write_bytes(ONE_PIXEL_PNG)
+        return sorted(p.name for p in outbox.parent.iterdir())
+
+    def test_mid_turn_files_come_back_with_the_answer_via_send_file(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "files.sqlite3"))
+        self.asks_mid_turn()
+        self.post(self.chat("Make the report, and ask me PDF or Word", "r-orig"))
+        folders = self.save_files_and_decoys()
+        answer = {**self.chat("2", "r-answer"), "tools": [self.SEND_FILE]}
+        status, body = self.post(answer)
+        events = self.sse_events(body)
+        names = sorted(json.loads(e["delta"])["name"] for e in events if e["type"] == "TOOL_CALL_ARGS")
+        self.assertEqual(names, ["chart.png", "report.pdf"])           # the original request's files only
+        self.assertNotIn("decoy", body)
+        self.assertTrue(self.reply_text(body).startswith("Answered: All at once.\n\nReply from Main/wA:p1"))
+        self.assertEqual(sorted(p.name for p in self.original_outbox().parent.iterdir()), folders)  # no new outbox
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "files.sqlite3")) as db:
+            (row,) = db.execute("SELECT reply FROM requests WHERE reply_source='answer'").fetchall()
+        self.assertIn("report.pdf", row[0])                            # the replay note names the files
+
+    def test_mid_turn_files_come_back_with_the_answer_on_the_legacy_path(self):
+        sent = []
+
+        def fake_upload(url, credential, assertion, name, data):
+            sent.append((assertion, name, len(data)))
+            return {"id": "0b0f8a6e-3c1d-4e2f-9a8b-7c6d5e4f3a2b", "mimeType": "application/pdf"}
+
+        self.asks_mid_turn()
+        self.post(self.chat("Make the report, and ask me PDF or Word", "r-orig"))
+        self.save_files_and_decoys()
+        answer = {**self.chat("2", "r-answer"), "forwardedProps": {"openbotRun": "answer-run"}}
+        with patch.object(self.bridge.agent_files, "upload", fake_upload), \
+                patch.object(self.bridge.herdr_browser, "callback_url",
+                             lambda: "http://127.0.0.1:3001/api/agent-fabric/browser"):
+            status, body = self.post(answer)
+        self.assertEqual(sent, [("answer-run", "report.pdf", len(self.PDF))])   # the answer request's run
+        self.assertIn("data:image/png;base64,", body)                   # chart.png inline, as before
+        self.assertIn("[report.pdf](/api/attachments/0b0f8a6e-3c1d-4e2f-9a8b-7c6d5e4f3a2b", body)
+        self.assertNotIn("decoy", body)
+        self.assertEqual(self.sse_events(body)[-1]["type"], "RUN_FINISHED")
+
+    def test_no_other_outbox_is_ever_read(self):
+        # Without files in its own outbox, the answer run attaches nothing, whatever other folders hold.
+        self.asks_mid_turn()
+        self.post(self.chat("Make the report", "r-orig"))
+        outbox = self.original_outbox()
+        other = outbox.parent / "FEDCBA9876543210"
+        other.mkdir(mode=0o700)
+        (other / "decoy.pdf").write_bytes(b"%PDF-1.4\ndecoy")
+        (other / "decoy.png").write_bytes(ONE_PIXEL_PNG)
+        opened = []
+        real = self.bridge.existing_outbox
+
+        def watched(marker_id, workdir, *, dynamic=False):
+            opened.append(marker_id)
+            return real(marker_id, workdir, dynamic=dynamic)
+
+        with patch.object(self.bridge, "existing_outbox", watched):
+            status, body = self.post({**self.chat("2", "r-answer"), "tools": [self.SEND_FILE]})
+        self.assertEqual(opened, [self.marker()])
+        self.assertEqual(self.reply_text(body), "Answered: All at once.\n\nReply from Main/wA:p1")
+        self.assertNotIn("TOOL_CALL_ARGS", body)
+        self.assertNotIn("decoy", body)
+        self.assertNotIn("data:image", body)
+
+    def test_existing_outbox_finds_only_that_markers_real_folder(self):
+        root = Path(self.tmp.name) / "demo"
+        (root / ".openbot-outbox" / "AAAAAAAAAAAAAAAA").mkdir(parents=True)
+        (root / ".openbot-outbox" / "BBBBBBBBBBBBBBBB").symlink_to(root / ".openbot-outbox" / "AAAAAAAAAAAAAAAA")
+        found = self.bridge.existing_outbox("AAAAAAAAAAAAAAAA", str(root), dynamic=True)
+        self.assertEqual(found, root / ".openbot-outbox" / "AAAAAAAAAAAAAAAA")
+        for marker in ("BBBBBBBBBBBBBBBB", "CCCCCCCCCCCCCCCC", "../demo", "", "aaaaaaaaaaaaaaaa"):
+            with self.subTest(marker=marker):
+                self.assertIsNone(self.bridge.existing_outbox(marker, str(root), dynamic=True))
+
     def test_mid_turn_own_words_return_the_original_reply(self):
         self.asks_mid_turn()
         self.post(self.chat("Please roll out the reply checks", "r-orig"))
@@ -3010,9 +3103,14 @@ class AnswerQuestionTests(BridgeTests):
         self.assertTrue(reply.startswith("Answered: All at once.\n\n" + self.MID_TURN), reply)
         self.assertIn("Do you want to proceed?", reply)
         self.assertIn("(reply 1 or 3 to answer)", reply)
-        self.assertEqual(self.bridge.offer_origin("Main", "wA:p1", "t1")["marker"], marker)  # carried forward
-        status, body = self.post(self.chat("1", "r-answer-2"))
+        origin = self.bridge.offer_origin("Main", "wA:p1", "t1")
+        self.assertEqual(origin["marker"], marker)                              # carried forward
+        self.assertEqual(origin["outbox"], {"workdir": str(Path(self.tmp.name) / "demo"), "dynamic": True})
+        (Path(self.tmp.name) / "demo" / ".openbot-outbox" / marker / "report.pdf").write_bytes(self.PDF)
+        status, body = self.post({**self.chat("1", "r-answer-2"), "tools": [self.SEND_FILE]})
         self.assertEqual(self.reply_text(body), "Answered: Yes.\n\nReply from Main/wA:p1")
+        names = [json.loads(e["delta"])["name"] for e in self.sse_events(body) if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual(names, ["report.pdf"])                                 # the outbox came forward too
         self.assertEqual(len(self.prompts), 1)
 
     def test_a_non_matching_message_after_a_mid_turn_question_is_held(self):
