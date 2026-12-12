@@ -1612,7 +1612,7 @@ class Handler(BaseHTTPRequestHandler):
     def turn_still_running(self, session: str, pane_id: str, marker_id: str,
                            herdr_session_id: str | None) -> bool | None:
         """Whether this request's own turn is still going on, from the agent's transcript; None when
-        that cannot be read (not Claude, no transcript, fallback off)."""
+        unknown (not Claude, no transcript, a read error, fallback off, the request not in it)."""
         return self.read_transcript(session, pane_id, marker_id, herdr_session_id,
                                     lambda path: transcript_reply.turn_running(path, marker_id))
 
@@ -1692,9 +1692,10 @@ class Handler(BaseHTTPRequestHandler):
         next_busy_check = time.monotonic() + BUSY_TRANSCRIPT_SECONDS
         # The turn's end as the pane shows it: idle (or done) on consecutive polls after the submission.
         # A single idle poll may be a blip between two tool calls of a running turn, so it never counts.
-        # From then on, working again is background activity (a subagent, a monitor, a new message),
-        # not this request's turn, unless the transcript shows this turn still running. It no longer
-        # restarts the correlation window: the run ends at most RECOVERY_SECONDS after this point.
+        # From then on, working again no longer restarts the correlation window. RECOVERY_SECONDS after
+        # this point a working pane ends the run only when the transcript says this request's turn has
+        # ended (background activity: a subagent, a monitor, a new message). When it says the turn is
+        # still running, or cannot tell, the settle is dropped and the run waits as before.
         idle_polls = 0
         settled_at: float | None = None
         busy_since_settled = False
@@ -1759,13 +1760,14 @@ class Handler(BaseHTTPRequestHandler):
                 correlation_deadline = None
                 if settled_at is not None and now >= settled_at + RECOVERY_SECONDS:
                     # The pane settled idle after this turn and the window since has run out. Never cut
-                    # this request's own turn short: the transcript decides when it can be read.
+                    # this request's own turn short: a working pane ends the run only when the transcript
+                    # says this turn has ended (False). Unknown (None) waits, up to the active wait limit.
                     finished = self.transcript_fallback(session, pane_id, marker_id, session_id,
                                                         idle=False, settled=True)
                     if finished:
                         reply, self.reply_source = finished
                         return reply
-                    if self.turn_still_running(session, pane_id, marker_id, session_id):
+                    if self.turn_still_running(session, pane_id, marker_id, session_id) is not False:
                         settled_at, busy_since_settled = None, False
                     else:
                         self.check_client_run_limit()

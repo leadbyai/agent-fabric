@@ -223,7 +223,7 @@ class SettledTurnEnd(unittest.TestCase):
         # Another request's turn is not this one's either.
         self.write(prompt(OTHER), self.ends("Answer for the other request."))
         self.assertIsNone(tr.reply_and_source(self.path, ID, pane_idle=True, settled=True))
-        self.assertFalse(tr.turn_running(self.path, ID))
+        self.assertIsNone(tr.turn_running(self.path, ID))  # not found: unknown, never "ended"
 
     def test_an_ended_turn_is_not_running(self):
         self.write(prompt(), says("Working."), calls("Bash"), result(), END)

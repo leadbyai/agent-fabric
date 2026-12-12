@@ -2388,13 +2388,15 @@ class TurnEndTests(BridgeTests):
         self.started = None
         self.entered = set()
         self.marker = None
+        self.prompt_in_transcript = True
         base = self.fake_command
 
         def agent(*args, **kwargs):
             if args[:2] == ("agent", "prompt"):
                 self.prompts.append((kwargs.get("session"), args[2], args[3]))
                 self.marker = re.search(r"OPENBOT_BEGIN_([A-F0-9]{16})", args[3]).group(1)
-                self.write(*self.before, {"type": "user", "message": {"content": args[3]}})
+                prompt = [{"type": "user", "message": {"content": args[3]}}] if self.prompt_in_transcript else []
+                self.write(*self.before, *prompt)
                 self.started = time.monotonic()
                 self.advance()
                 return '{"result":{"agent_status":"done"}}'
@@ -2462,11 +2464,10 @@ class TurnEndTests(BridgeTests):
         self.assertEqual(len(self.prompts), 1)
 
     def test_background_flips_cannot_hold_the_run_past_the_recovery_window(self):
-        # Nothing readable anywhere (no transcript): the window runs from the first settled idle and
-        # working spells after it do not restart it.
-        self.bridge.transcript_reply.transcript_path = (
-            lambda info, sid=None: (_ for _ in ()).throw(self.bridge.transcript_reply.Unavailable("none")))
-        self.phases = [(0.1, "idle", None, None), *self.background_flips()]
+        # The turn ended (its record is there) with no text to deliver: the window runs from the first
+        # settled idle and working spells after it do not restart it.
+        self.phases = [(0.1, "idle", lambda m: [self.tool_call(), {"type": "system", "subtype": "turn_duration"}],
+                        None), *self.background_flips()]
         events, reply, took = self.run_request()
         self.assertEqual(events[-1]["type"], "RUN_ERROR")
         self.assertIn("finished, but its reply couldn't be matched", events[-1]["message"])
@@ -2474,6 +2475,35 @@ class TurnEndTests(BridgeTests):
         self.assertEqual(self.ledger()["state"], "uncertain")
         self.assertLess(took, 3)  # the old behaviour waited out every working spell (6 s active limit)
         self.assertEqual(len(self.prompts), 1)
+
+    def unreadable_transcript(self):
+        self.bridge.transcript_reply.transcript_path = (
+            lambda info, sid=None: (_ for _ in ()).throw(self.bridge.transcript_reply.Unavailable("none")))
+
+    def marked_after_long_work(self, text):
+        return [(0.1, "idle", None, None),  # a two-poll idle blip
+                (1.5, "working", None, None),  # five recovery windows of work
+                (5, "done", None, lambda m: f"OPENBOT_BEGIN_{m}\n{text}\nOPENBOT_END_{m}")]
+
+    def test_an_unreadable_transcript_never_ends_a_working_pane(self):
+        # Unknown means wait: with no transcript to say the turn ended, a working pane is never cut off.
+        self.unreadable_transcript()
+        self.phases = self.marked_after_long_work("Migration done.")
+        events, reply, took = self.run_request("Run the migration")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "Migration done.")
+        self.assertGreater(took, 1.5)
+
+    def test_a_transcript_without_the_request_never_ends_a_working_pane(self):
+        self.prompt_in_transcript = False
+        self.before = [{"type": "user", "message": {"content": "Some other conversation"}},
+                       self.says("Another answer."), {"type": "system", "subtype": "turn_duration"}]
+        self.phases = self.marked_after_long_work("Report sent.")
+        events, reply, took = self.run_request("Send the report")
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(reply, "Report sent.")
+        self.assertNotIn("Another answer", reply)
+        self.assertGreater(took, 1.5)
 
     def test_a_long_foreground_tool_run_is_never_ended(self):
         # Working without a break for many recovery windows, then the marked reply.
@@ -2534,10 +2564,12 @@ class TurnEndTests(BridgeTests):
 
     def test_text_from_before_the_prompt_is_never_returned(self):
         # The previous turn ended with a final answer; this request's turn has no text yet.
+        # It ends without text of its own; the earlier answer must still not be taken.
         self.before = [{"type": "user", "message": {"content": "An earlier question"}},
                        self.says("The earlier answer, not for this request."),
                        {"type": "system", "subtype": "turn_duration"}]
-        self.phases = [(0.1, "idle", None, None), *self.background_flips()]
+        self.phases = [(0.1, "idle", lambda m: [self.tool_call(), {"type": "system", "subtype": "turn_duration"}],
+                        None), *self.background_flips()]
         events, reply, _ = self.run_request()
         self.assertEqual(events[-1]["type"], "RUN_ERROR")
         self.assertIn("couldn't be matched", events[-1]["message"])

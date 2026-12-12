@@ -247,16 +247,18 @@ def reply_and_source(path: Path, marker_id: str, pane_idle: bool,
     return reply, source
 
 
-def turn_running(path: Path, marker_id: str) -> bool:
+def turn_running(path: Path, marker_id: str) -> bool | None:
     """Is request `marker_id`'s own turn still going on (foreground work the gateway must wait for)?
 
     True when the request is in the transcript, its turn has not ended and its last entry is not the
-    model's end of turn (a tool call or its result is the latest thing, or nothing yet). False when
-    the turn ended or its final text is written; activity after that is not this request's turn
-    (a background task, a monitor, a new message). False also when the request is not found.
-    Raises Unavailable when the file cannot be read."""
+    model's end of turn (a tool call or its result is the latest thing, or nothing yet). False only
+    when the turn ended or its final text is written; activity after that is not this request's turn
+    (a background task, a monitor, a new message). None when the request is not in the transcript:
+    unknown, which the caller treats as still running. Raises Unavailable when the file cannot be read."""
     turn = _turn(_entries(path), marker_id)
-    return bool(turn is not None and not turn["ended"] and not turn["final"])
+    if turn is None:
+        return None
+    return not turn["ended"] and not turn["final"]
 
 
 def reply_for(path: Path, marker_id: str, pane_idle: bool) -> str | None:
