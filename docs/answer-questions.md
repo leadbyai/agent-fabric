@@ -17,19 +17,29 @@ Environment=OPENBOT_BRIDGE_ANSWER_ROUTES=main/w1:p2,ops/*
 - `OPENBOT_BRIDGE_ANSWER_ROUTES` lists the routes where it applies: `session/pane` or `session/*`,
   comma-separated. There is no gateway-wide `*`. The gateway refuses to start when the switch is on and
   the list is empty or malformed, or when `question_answer.py` is missing.
-- The bounded queue must be on (`OPENBOT_BRIDGE_BUSY_WAIT_SECONDS` > 0) for messages to be held.
-  A question asked during a turn that is already running is shown either way.
+- Works with or without the bounded queue (`OPENBOT_BRIDGE_BUSY_WAIT_SECONDS`): without it, the
+  question reply replaces the old "Agent is blocked" refusal.
 
 With the switch off, or on a route that is not listed, the gateway behaves exactly as before.
 
 ## What the person sees and sends
 
-While a message is held, the progress line (in place of "Thinking") shows the question and every
-option, with the key words first:
+OpenBot keeps a chat's next message out while a run in that chat is open (a per-thread lock, in 1.0.x
+and 1.2). So the gateway does **not** hold a message for a blocked pane in an answering chat: the run
+ends at once, the message is **not** sent to the agent, and the reply shows the question:
 
+> Your message wasn't sent to Demo because it's waiting on this question.
+>
 > Demo is asking (reply 1, 2, 3 or 5 to answer or "answer: &lt;your words&gt;"): Rollout: Which rollout
 > should we use…? 1) Staged rollout (Recommended) · 2) All at once · 3) Not yet · 4) Type something.
 > [send "answer: &lt;your words&gt;"] · 5) Chat about this
+
+The gateway remembers, for that chat, the fingerprint of the question it showed, for
+`OPENBOT_BRIDGE_QUESTION_HOLD_SECONDS` (at least a minute). A later message in that chat that is not an
+answer is held as before (that chat has already seen the question); a later message while a different
+question is open ends its run with that question in the same way. A retried run gets the same reply.
+Group chats, client keys and unlisted routes keep today's behaviour (held, generic line). A question asked
+during a turn that is already running is shown in the progress line, as before.
 
 The person's next message answers the question **only** if it is exactly:
 
@@ -46,13 +56,14 @@ The person's next message answers the question **only** if it is exactly:
 Anything else (`go with 2`, `yes`, `2.`, a sentence) is an ordinary message: it stays held and goes to
 the agent as a prompt once the question is answered, as before. It is never typed into a dialog.
 
-The run's reply says what happened: `Answered: All at once`, `Answered with your own words (29
-characters).`, or `Not answered: <reason>. Nothing was typed.` The message itself is never sent to the
-agent as a prompt when it was handled as an answer.
+The run's reply says what happened: `Answered: All at once` (or `Answered with your own words (29
+characters).`), followed by "Send your earlier message again if it still applies.", or
+`Not answered: <reason>. Nothing was typed.` A message handled as an answer is never sent to the agent
+as a prompt.
 
 ## Safety rules
 
-- **Only a question this chat was shown.** The held line records, per chat (OpenBot thread), the
+- **Only a question this chat was shown.** The question reply records, per chat (OpenBot thread), the
   fingerprint of the question it showed: sha256 of the parsed question text and options (labels and
   descriptions, not the cursor). An answer counts only while that fingerprint is unchanged. `answer:`
   sent before the chat has seen the question shows it first and types nothing.
@@ -69,7 +80,7 @@ agent as a prompt when it was handled as an answer.
 - **Never from OpenBot**: options that keep a permission past this one request ("Yes, and don't ask
   again…", "always allow", "for this session", auto mode, "remember…", and the like, matched on the
   label and its wrapped detail lines). They are refused with a plain message and marked
-  `[only on its screen]` in the held line.
+  `[only on its screen]` where the question is shown.
 - **Never from group chats.** OpenBot 1.2.14 sends a one-to-one chat's user message with a bare UUID
   `id` and a group chat's with `group-user:<id>:<agent>`. Only the bare-UUID shape may answer; any other
   shape, or none, never does. A group's held line stays the generic one.
@@ -81,8 +92,9 @@ agent as a prompt when it was handled as an answer.
   one-to-one with anyone who should not answer the operator's questions (the same judgement as
   `OPENBOT_BRIDGE_SHOW_QUESTION_TEXT`).
 - **Retries never type twice.** With the ledger on, the attempt is reserved as a ledger row before any
-  key and finished with its reply (`reply_source=answer`); a retried run replays that reply. Without a
-  ledger, an in-memory list of answered runs does the same.
+  key and finished with its reply (`reply_source=answer`); a retried run replays that reply. A run that
+  ended by showing the question is a ledger row too (`marker=question`), so its retry gets the same reply
+  and is never held or sent. Without a ledger, in-memory lists do the same.
 - Claude Code panes only. A message with attachments is never an answer.
 
 ## Audit

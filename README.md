@@ -136,8 +136,10 @@ Without these options the install is exactly as above (loopback bind, one bridge
   refused with a reason and is not submitted. A question asked mid-turn is shown the same way, and the
   reply still arrives once it is answered, within the same hold limit.
 - **Answering from OpenBot (off by default).** With `OPENBOT_BRIDGE_ANSWER_QUESTIONS=1` and the route listed
-  in `OPENBOT_BRIDGE_ANSWER_ROUTES` (`session/pane` or `session/*`), the held line in the Bot owner's
-  one-to-one chat shows a Claude Code agent's question with its numbered options, and a next message that
+  in `OPENBOT_BRIDGE_ANSWER_ROUTES` (`session/pane` or `session/*`), a message from the Bot owner's
+  one-to-one chat to a Claude Code agent waiting on a question is not held or sent: its run ends at once
+  with the question and its numbered options (OpenBot keeps the chat's next message out while a run is
+  open). A next message that
   is exactly an option number or label (or `answer: <your words>`, only where the dialog offers its own
   text row) is typed into that dialog, after checking that the pane is still blocked on the same question
   with no draft. Never from group chats or client keys, and never an option that keeps a permission ("don't

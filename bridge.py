@@ -467,6 +467,11 @@ class WaitExpired(RuntimeError):
     """A queued message that was never submitted: the chat says so plainly, as a message."""
 
 
+class QuestionShown(WaitExpired):
+    """Answering is on and the pane waits on a question: the run ends at once with the question instead
+    of holding (OpenBot keeps a chat's next message out until this run ends). Nothing was submitted."""
+
+
 def queued_line(title: str, position: int) -> str:
     """What OpenBot shows in place of "Thinking" while a message waits for a busy agent."""
     # Key words first: OpenBot cuts this line to one row, and on a phone only the start shows.
@@ -543,10 +548,13 @@ OFFERS_GUARD = threading.Lock()
 ANSWER_LOCKS: dict[tuple[str, str], threading.Lock] = {}
 # Runs already answered, for gateways without a ledger: a retried run never types twice.
 ANSWERED_RUNS: deque[tuple[str, str, str, str]] = deque(maxlen=512)
+# Runs that ended by showing the question, for gateways without a ledger: a retry gets the same reply.
+SHOWN_RUNS: dict[tuple[str, str, str, str], str] = {}
 
 
 def offer_seconds() -> float:
-    return float(max(QUESTION_HOLD_SECONDS, 300))
+    # As long as a message would have been held for the question (a floor of a minute when holds are off).
+    return float(max(QUESTION_HOLD_SECONDS, 60))
 
 
 def remember_offer(session: str, pane_id: str, thread: str, question) -> None:
@@ -1941,6 +1949,43 @@ class Handler(BaseHTTPRequestHandler):
                 return question_answer.held_line(title, question)
         return held_line(title, held_question(session, pane_id))
 
+    def question_instead(self, session: str, pane_id: str, agent: dict) -> str | None:
+        """When this chat may answer and has not yet been shown the pane's current question: remember
+        that it is shown now and return the reply that ends the run with it (nothing is submitted).
+        None keeps today's behaviour (the message is held): not an answering chat, no readable
+        question, or this chat was already shown this exact question."""
+        ctx = self.answer_ctx
+        if not (ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude"):
+            return None
+        screen = pane_screen(session, pane_id)
+        question = question_answer.parse(screen) if screen else None
+        if question is None:
+            return None
+        already = current_offer(session, pane_id, ctx["thread"])
+        if already is not None and already.fingerprint == question.fingerprint:
+            return None
+        remember_offer(session, pane_id, ctx["thread"], question)
+        title = agent_title(agent, pane_id)
+        return (f"Your message wasn't sent to {title} because it's waiting on this question.\n\n"
+                + question_answer.held_line(title, question))
+
+    def remember_shown(self, session: str, pane_id: str, run_id: str, request_key: str,
+                       input_digest: str, reply: str) -> None:
+        """A retried run that ended with the question gets the same reply: a ledger row when there is a
+        ledger (finished, reply_source=answer), else an in-memory entry."""
+        if LEDGER and request_key:
+            try:
+                reserved = LEDGER.reserve(request_key, session, pane_id, input_digest, "question")
+                if reserved["created"]:
+                    LEDGER.finish(request_key, reply, "answer")
+            except (ValueError, OSError):
+                pass
+            return
+        ctx = self.answer_ctx or {}
+        SHOWN_RUNS[(session, pane_id, ctx.get("thread", ""), run_id)] = reply
+        while len(SHOWN_RUNS) > 512:
+            SHOWN_RUNS.pop(next(iter(SHOWN_RUNS)))
+
     def audit_answer(self, session: str, pane_id: str, question, option, result: str,
                      words: str | None = None) -> None:
         """One journal line per answer attempt: pane, question fingerprint, option label, time, result.
@@ -2082,6 +2127,7 @@ class Handler(BaseHTTPRequestHandler):
                 reply = f"Answered with your own words ({len(words)} characters)."
             else:
                 reply = f"Answered: {question_answer.display_label(option)}"
+            reply += "\n\nSend your earlier message again if it still applies."
             if after is not None:
                 remember_offer(session, pane_id, ctx["thread"], after)
                 reply += f"\n\n{title} has another question: " + question_answer.held_line(title, after)
@@ -2467,6 +2513,12 @@ class Handler(BaseHTTPRequestHandler):
         if answer_route(session, pane_id):
             eligible, why = self.answer_eligibility(body, agent)
             self.answer_ctx = {"thread": ledger_thread, "eligible": eligible, "why": why}
+            shown_before = SHOWN_RUNS.get((session, pane_id, ledger_thread, run_id))
+            if shown_before is not None:
+                # A retry of a run that ended with the question: the same reply, nothing else.
+                self.start_stream(thread_id, run_id)
+                self.send_reply(msg_id, thread_id, run_id, shown_before)
+                return
             if self.try_answer(session, pane_id, agent, user_text, attachments, thread_id, run_id, msg_id,
                                request_key, input_digest):
                 return
@@ -2583,6 +2635,9 @@ class Handler(BaseHTTPRequestHandler):
                                     (state == "blocked" and QUESTION_HOLD_SECONDS > 0)):
                 self.check_client_run_limit()  # every pass: a held question never stretches a client's run
                 if state == "blocked":
+                    shown_instead = self.question_instead(session, pane_id, current_agent)
+                    if shown_instead:
+                        raise QuestionShown(shown_instead)
                     hold = hold_for(hold_key)
                     if time.monotonic() >= hold["until"]:
                         raise WaitExpired(question_expired)
@@ -2609,6 +2664,12 @@ class Handler(BaseHTTPRequestHandler):
                 if original_ref and updated_ref and original_ref != updated_ref:
                     raise RuntimeError("Agent session changed while queued. No prompt submitted.")
                 state = normalized_state(current_agent)
+            if state == "blocked" and not wait_enabled:
+                shown_instead = self.question_instead(session, pane_id, current_agent)
+                if shown_instead:
+                    self.start_stream(thread_id, run_id)
+                    stream_started = True
+                    raise QuestionShown(shown_instead)
             if state not in ("idle", "done") and not wait_enabled:
                 self.json_response(409, {"error": f"Agent is {state}, no prompt submitted"})
                 return
@@ -2788,6 +2849,16 @@ class Handler(BaseHTTPRequestHandler):
                 LEDGER.finish(request_key, response + agent_files.replay_note([item.name for item in outgoing]), source)
                 ledger_reserved = False
             self.send_reply(msg_id, thread_id, run_id, response, outgoing)
+        except QuestionShown as exc:
+            # Not a failure: the run ends with the question, and the message was not submitted.
+            reply = str(exc)
+            self.log_message("question shown pane=%s/%s request=%s submitted=no", session, pane_id,
+                             request_key[:12] if request_key else "-")
+            self.remember_shown(session, pane_id, run_id, request_key, input_digest, reply)
+            try:
+                self.send_reply(msg_id, thread_id, run_id, reply)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             # A protocol run failure is not proof the Herdr prompt was not sent.
             if ledger_reserved and LEDGER:
