@@ -142,7 +142,8 @@ Without these options the install is exactly as above (loopback bind, one bridge
   open). A next message that
   is exactly an option number or label (or `answer: <your words>`, only where the dialog offers its own
   text row) is typed into that dialog, after checking that the pane is still blocked on the same question
-  with no draft. Never from group chats or client keys, and never an option that keeps a permission ("don't
+  with no draft. The question and every option are shown in full; a dialog that can't be (its top off the
+screen, or too long) is refused, never cut. Never from group chats or client keys, and never an option that keeps a permission ("don't
   ask again", "always allow"). Anything else stays an ordinary held message. See `docs/answer-questions.md`.
 - A Claude Code agent that is signed out ("Login expired · Please run /login" as the last thing on its
   screen) is not prompted. The run fails at once with "<agent> is signed out". If the CLI signs out

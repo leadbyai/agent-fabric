@@ -61,6 +61,22 @@ characters).`), followed by "Send your earlier message again if it still applies
 `Not answered: <reason>. Nothing was typed.` A message handled as an answer is never sent to the agent
 as a prompt.
 
+## Shown in full, or not answerable
+
+The person sees exactly what they approve: the whole question (on a tool approval, the whole command),
+whitespace collapsed and secrets redacted as in the activity line, up to 1,500 characters, and every
+option's whole label (up to 300 characters). Nothing is cut. The gateway refuses to offer a dialog,
+types nothing into it, and tells the chat to answer it on its own screen when:
+
+- the dialog's top (its rule or `☐` header) was not found within 60 lines above option 1, so the
+  dialog is not wholly on the screen (a long command can scroll its top away in a short pane);
+- the question would have to be cut to show it (over 1,500 characters after redaction); or
+- any option's label would have to be cut (over 300 characters).
+
+Such a dialog is never fingerprinted, so no later message can answer it. The message that ended the
+run says: "<agent> is waiting on a question that can't be answered from here: <reason>. Answer it on
+its own screen."
+
 ## Safety rules
 
 - **Only a question this chat was shown.** The question reply records, per chat (OpenBot thread), the

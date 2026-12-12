@@ -1969,9 +1969,18 @@ class Handler(BaseHTTPRequestHandler):
             screen = pane_screen(session, pane_id)
             question = question_answer.parse(screen) if screen else None
             if question is not None:
-                remember_offer(session, pane_id, ctx["thread"], question)
-                return question_answer.held_line(title, question)
+                return self.show_question(session, pane_id, title, question)
         return held_line(title, held_question(session, pane_id))
+
+    def show_question(self, session: str, pane_id: str, title: str, question) -> str:
+        """The question in full, remembered as shown to this chat so it may be answered from it. A
+        dialog the person could not see all of (its top is off the screen, or its question or an
+        option is too long to show in full) is never offered: the text says to answer it on its own
+        screen, and nothing is remembered, so no later message is typed into it."""
+        if question_answer.problem(question):
+            return question_answer.cannot_answer_line(title, question)
+        remember_offer(session, pane_id, self.answer_ctx["thread"], question)
+        return question_answer.held_line(title, question)
 
     def question_instead(self, session: str, pane_id: str, agent: dict) -> str | None:
         """When this chat may answer and has not yet been shown the pane's current question: remember
@@ -1988,10 +1997,9 @@ class Handler(BaseHTTPRequestHandler):
         already = current_offer(session, pane_id, ctx["thread"])
         if already is not None and already.fingerprint == question.fingerprint:
             return None
-        remember_offer(session, pane_id, ctx["thread"], question)
         title = agent_title(agent, pane_id)
         return (f"Your message wasn't sent to {title} because it's waiting on this question.\n\n"
-                + question_answer.held_line(title, question))
+                + self.show_question(session, pane_id, title, question))
 
     def remember_shown(self, session: str, pane_id: str, run_id: str, request_key: str,
                        input_digest: str, reply: str) -> None:
@@ -2020,7 +2028,7 @@ class Handler(BaseHTTPRequestHandler):
             extra = f" free_text_chars={kept['chars']} free_text_sha256={kept['sha256']}"
         label = question_answer.display_label(option) if option is not None else "-"
         self.log_message("question answer pane=%s fingerprint=%s option=%s result=%s at=%s%s",
-                         f"{session}/{pane_id}", question.fingerprint if question is not None else "-",
+                         f"{session}/{pane_id}", (question.fingerprint or "-") if question is not None else "-",
                          json.dumps(label, ensure_ascii=True), result,
                          time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), extra)
 
@@ -2112,9 +2120,8 @@ class Handler(BaseHTTPRequestHandler):
                 if shown is None:
                     return (f"Not answered: {title}'s question can't be read from here. Nothing was typed. "
                             "Answer it on its own screen.")
-                remember_offer(session, pane_id, ctx["thread"], shown)
                 return ("Not answered yet: check the question first. Nothing was typed.\n\n"
-                        + question_answer.held_line(title, shown))
+                        + self.show_question(session, pane_id, title, shown))
             found = question_answer.match(offer, user_text)
             refusal = self.answer_refusal(title, offer, found)
             if refusal is not None:
@@ -2129,9 +2136,8 @@ class Handler(BaseHTTPRequestHandler):
                 if exc.question is None:
                     drop_offers(session, pane_id)
                     return (f"Not answered: {title}'s question is no longer on its screen. Nothing was typed.")
-                remember_offer(session, pane_id, ctx["thread"], exc.question)
                 return (f"Not answered: {title}'s question changed before your answer. Nothing was typed.\n\n"
-                        + question_answer.held_line(title, exc.question))
+                        + self.show_question(session, pane_id, title, exc.question))
             except question_answer.Busy as exc:
                 self.audit_answer(session, pane_id, offer, option, "busy", words)
                 return f"Not answered: {exc} on {title}'s own screen. Nothing was typed."
@@ -2153,8 +2159,7 @@ class Handler(BaseHTTPRequestHandler):
                 reply = f"Answered: {question_answer.display_label(option)}"
             reply += "\n\nSend your earlier message again if it still applies."
             if after is not None:
-                remember_offer(session, pane_id, ctx["thread"], after)
-                reply += f"\n\n{title} has another question: " + question_answer.held_line(title, after)
+                reply += f"\n\n{title} has another question: " + self.show_question(session, pane_id, title, after)
             return reply
         finally:
             lock.release()

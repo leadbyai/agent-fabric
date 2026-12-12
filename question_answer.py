@@ -17,6 +17,11 @@ Never chosen from here: an option that keeps a permission beyond this one reques
 ask again…", "always allow", "for this session", auto mode, remember…). Those are refused by label
 (and by the option's wrapped detail lines, so a label cut by the pane's width is still caught).
 
+Shown in full or not at all: the person sees the whole question (redacted, up to MAX_QUESTION
+characters) and every option's whole label. A dialog whose top is not on the screen, or whose question
+or any label would have to be cut, is never fingerprinted or offered: the chat is told to answer it on
+the agent's own screen, and nothing is typed into it.
+
 Fail closed: keys are sent only while the dialog's cursor still rests on option 1 (nobody is using it
 on the agent's own screen), its fingerprint (question + options) is unchanged since it was shown, and
 the prompt below has no unsent draft. Every move is re-read and checked; a changed screen ends the
@@ -37,9 +42,14 @@ import activity_line
 import model_control
 
 MAX_FREE_TEXT = 500
-MAX_QUESTION = 240
-MAX_LABEL = 70
-MAX_CONTEXT_LINES = 14
+# What the person approves must be shown to them in full. A dialog whose question or any option label is
+# longer than these (after redaction), or whose top was not found on screen, is never answerable from
+# the chat: it is refused with "answer it on its own screen", never cut and offered.
+MAX_QUESTION = 1500
+MAX_LABEL = 300
+# How far above option 1 the dialog's top (its rule or "☐ header") is looked for. Running out first means
+# the dialog is not wholly on screen (a long command scrolled its top away): never fingerprinted.
+MAX_CONTEXT_LINES = 60
 MAX_MOVES = 24
 POLL_SECONDS = 0.2
 SETTLE_SECONDS = 6.0
@@ -84,7 +94,8 @@ class Question:
     text: str                    # the question as drawn (unredacted; used for the fingerprint)
     options: tuple[Option, ...]
     cursor: int                  # index of the row the dialog's cursor is on
-    fingerprint: str             # sha256 of question + options (not the cursor)
+    fingerprint: str             # sha256 of question + options (not the cursor); "" when not complete
+    complete: bool = True        # the dialog's top (rule or header) was found above the question
 
     @property
     def free_text_option(self) -> Option | None:
@@ -171,13 +182,15 @@ def parse(screen: str) -> Question | None:
     cursors = [i for i, row in enumerate(rows) if row["cursor"]]
     if len(rows) < 2 or len(cursors) != 1:
         return None
-    header, prose, paragraph = None, [], []
+    header, prose, paragraph, complete = None, [], [], False
     for line in reversed(lines[max(0, start - MAX_CONTEXT_LINES):start]):
         if CHROME.match(line):
+            complete = True
             break
         found = HEADER.match(line)
         if found:
             header = found.group(1).strip()
+            complete = True
             break
         stripped = _strip_frame(line)
         if stripped:
@@ -200,15 +213,28 @@ def parse(screen: str) -> Question | None:
             persistent=bool(PERSISTENT.search(f"{label} {detail}")),
             free_text=bool(FREE_TEXT_LABEL.match(label))))
     return Question(text=_collapse(text), options=tuple(options), cursor=cursors[0],
-                    fingerprint=fingerprint(text, [(o.label, o.detail) for o in options]))
+                    fingerprint=fingerprint(text, [(o.label, o.detail) for o in options]) if complete else "",
+                    complete=complete)
 
 
 # ---------------------------------------------------------------- what the person sees
 
 
-def _short(text: str, limit: int) -> str:
-    text = activity_line.redact(_collapse(text))
-    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+def shown_text(text: str) -> str:
+    """Text as the person sees it: whitespace collapsed and secrets redacted. Never cut: a dialog whose
+    text would not fit is refused instead (problem())."""
+    return activity_line.redact(_collapse(text))
+
+
+def problem(question: Question) -> str | None:
+    """Why this dialog can't be answered from the chat (the person could not see all of it), or None."""
+    if not question.complete or not question.fingerprint:
+        return "the whole question isn't on its screen"
+    if len(shown_text(question.text)) > MAX_QUESTION:
+        return "the question is too long to show here in full"
+    if any(len(shown_text(option.label)) > MAX_LABEL for option in question.options):
+        return "an option is too long to show here in full"
+    return None
 
 
 def numbers_phrase(numbers: list[int]) -> str:
@@ -230,22 +256,30 @@ def reply_hint(question: Question) -> str:
 
 
 def held_line(title: str, question: Question) -> str:
-    """The held-progress line: key words first (OpenBot may cut it to one row), then the question and
-    every option, marked where it can't be chosen from the chat."""
+    """The question in full: key words first (a progress line may be cut to one row), then the whole
+    question and every option's whole label, marked where it can't be chosen from the chat. Only for a
+    dialog with no problem(); callers show cannot_answer_line() otherwise."""
+    if problem(question):
+        raise ValueError("A dialog that can't be shown in full is never offered")
     rows = []
     for option in question.options:
-        row = f"{option.number}) {_short(option.label, MAX_LABEL)}"
+        row = f"{option.number}) {shown_text(option.label)}"
         if option.persistent:
             row += " [only on its screen]"
         elif option.free_text:
             row += ' [send "answer: <your words>"]'
         rows.append(row)
-    return (f"{title} is asking ({reply_hint(question)}): {_short(question.text, MAX_QUESTION)} "
+    return (f"{title} is asking ({reply_hint(question)}): {shown_text(question.text)} "
             + " · ".join(rows))
 
 
+def cannot_answer_line(title: str, question: Question) -> str:
+    return (f"{title} is waiting on a question that can't be answered from here: {problem(question)}. "
+            "Answer it on its own screen.")
+
+
 def display_label(option: Option) -> str:
-    return _short(option.label, MAX_LABEL)
+    return shown_text(option.label)
 
 
 # ---------------------------------------------------------------- matching a message
@@ -396,6 +430,8 @@ class Driver:
 
         Returns the next dialog when the agent asks another question, else None. Raises Changed or
         Busy before any key, Failed after."""
+        if problem(expected):
+            raise ValueError("A dialog that can't be shown in full is never answered from here")
         if option.persistent:
             raise ValueError("A persistent-permission option is never chosen from here")
         if option.free_text != (words is not None):

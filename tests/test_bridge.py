@@ -2838,6 +2838,58 @@ class AnswerQuestionTests(BridgeTests):
         self.assertEqual(self.typed, [])
         self.assertEqual(self.bridge.OFFERS, {})
 
+    # ---------------------------------------------------------------- shown in full or not at all
+
+    def test_long_command_is_shown_in_full_and_can_be_answered(self):
+        from test_question_answer import long_command_dialog
+        self.dialog = self.FakeDialog(long_command_dialog())
+        worker, first = self.hold_first()
+        reply = self.reply_text(first["r"][1])
+        self.assertTrue(reply.startswith(self.NOT_SENT))
+        self.assertIn("cd /srv/project && git fetch --all --prune", reply)
+        self.assertIn("rm -rf /srv/project/data/archive", reply)   # the risky end reached the owner
+        self.assertIn("(reply 1 or 3 to answer)", reply)
+        self.assertNotIn("…", reply)
+        status, body = self.post(self.chat("1", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Yes" + self.SENT_AGAIN)
+        self.assertEqual(self.dialog.chosen, 1)
+
+    def assert_refused_whole(self, screen, reason):
+        self.dialog = self.FakeDialog(screen)
+        worker, first = self.hold_first()
+        reply = self.reply_text(first["r"][1])
+        self.assertEqual(reply, f"{self.NOT_SENT}\n\nDemo is waiting on a question that can't be answered from "
+                                f"here: {reason}. Answer it on its own screen.")
+        self.assertEqual(self.bridge.OFFERS, {})        # never offered, never fingerprinted as shown
+        for text in ("1", "answer: 1", "Yes"):
+            status, body = self.post(self.chat(text, f"r-{text}"))
+            self.assertIn("Answer it on its own screen", self.reply_text(body))
+        self.assertEqual((self.typed, self.prompts), ([], []))
+
+    def test_dialog_whose_top_is_off_screen_is_refused(self):
+        from test_question_answer import long_command_dialog
+        self.assert_refused_whole(long_command_dialog(top_on_screen=False), "the whole question isn't on its screen")
+
+    def test_question_too_long_to_show_is_refused(self):
+        words = " ".join(f"step{n}" for n in range(400))
+        self.assert_refused_whole(self.PERMISSION_SCREEN.replace("Remove the old build output", words),
+                                  "the question is too long to show here in full")
+
+    def test_option_too_long_to_show_is_refused(self):
+        self.assert_refused_whole(self.QUESTION_SCREEN.replace("All at once", "All at once " + "and more " * 40),
+                                  "an option is too long to show here in full")
+
+    def test_offered_dialog_that_grows_past_the_screen_types_nothing(self):
+        from test_question_answer import long_command_dialog
+        self.dialog = self.FakeDialog(long_command_dialog())
+        worker, first = self.hold_first()
+        self.dialog = self.FakeDialog(long_command_dialog(top_on_screen=False))   # its top scrolled away
+        status, body = self.post(self.chat("1", "r-answer"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Not answered: Demo's question changed before your answer. Nothing was typed."))
+        self.assertIn("Answer it on its own screen", reply)
+        self.assertEqual(self.typed, [])
+
     # ---------------------------------------------------------------- own words
 
     def test_own_words_only_with_the_explicit_form_and_never_in_the_journal(self):

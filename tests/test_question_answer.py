@@ -16,6 +16,24 @@ SCREENS = ROOT / "tests" / "fixtures" / "screens"
 QUESTION = (SCREENS / "claude-question.txt").read_text()
 PERMISSION = (SCREENS / "claude-permission.txt").read_text()
 RULE = "─" * 119
+# A long multi-line Bash command (over 240 characters) whose risky part comes last.
+LONG_COMMAND = [
+    "   cd /srv/project && git fetch --all --prune && git checkout release-candidate && \\",
+    "     python3 -m pip install --quiet --requirement requirements.txt && \\",
+    "     python3 manage.py collectstatic --noinput --clear && python3 manage.py migrate && \\",
+    "     rm -rf /srv/project/data/archive",
+]
+
+
+def long_command_dialog(*, top_on_screen: bool = True) -> str:
+    """The permission fixture with LONG_COMMAND. Without its top (a short pane scrolled it away), the
+    screen starts part-way through the command, as Herdr's visible read does."""
+    lines = PERMISSION.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.strip() == "rm -rf build/")
+    lines[at:at + 1] = LONG_COMMAND
+    if not top_on_screen:
+        lines = lines[next(i for i, line in enumerate(lines) if "python3 -m pip" in line):]
+    return "\n".join(lines) + "\n"
 
 
 class FakeDialog:
@@ -142,6 +160,54 @@ class ParseTests(unittest.TestCase):
     def test_held_line_redacts_secrets_in_the_question(self):
         screen = PERMISSION.replace("rm -rf build/", "curl -H 'Authorization: Bearer abcdefghijklmnop123' x")
         self.assertNotIn("abcdefghijklmnop123", qa.held_line("Demo", qa.parse(screen)))
+
+
+class ShownInFullTests(unittest.TestCase):
+    def test_long_command_is_shown_whole(self):
+        q = qa.parse(long_command_dialog())
+        self.assertIsNone(qa.problem(q))
+        self.assertGreater(len(q.text), 240)
+        line = qa.held_line("Demo", q)
+        self.assertIn("rm -rf /srv/project/data/archive", line)   # the risky end is not cut
+        self.assertIn("cd /srv/project && git fetch", line)
+        self.assertNotIn("…", line)
+
+    def test_dialog_without_its_top_is_never_fingerprinted_or_offered(self):
+        q = qa.parse(long_command_dialog(top_on_screen=False))
+        self.assertFalse(q.complete)
+        self.assertEqual(q.fingerprint, "")
+        self.assertEqual(qa.problem(q), "the whole question isn't on its screen")
+        with self.assertRaises(ValueError):
+            qa.held_line("Demo", q)
+        self.assertIn("Answer it on its own screen", qa.cannot_answer_line("Demo", q))
+
+    def test_context_scan_running_out_is_incomplete(self):
+        filler = ["   echo step %d && \\" % n for n in range(qa.MAX_CONTEXT_LINES + 5)]
+        lines = PERMISSION.splitlines()
+        at = next(i for i, line in enumerate(lines) if line.strip() == "rm -rf build/")
+        lines[at:at + 1] = filler
+        q = qa.parse("\n".join(lines))
+        self.assertFalse(q.complete)
+        self.assertTrue(qa.problem(q))
+
+    def test_question_too_long_to_show_in_full(self):
+        words = " ".join(f"step{n}" for n in range(400))  # over MAX_QUESTION once joined
+        screen = PERMISSION.replace("Remove the old build output", words)
+        q = qa.parse(screen)
+        self.assertTrue(q.complete)
+        self.assertEqual(qa.problem(q), "the question is too long to show here in full")
+
+    def test_label_too_long_to_show_in_full(self):
+        screen = QUESTION.replace("All at once", "All at once " + "and then some more " * 20)
+        q = qa.parse(screen)
+        self.assertEqual(qa.problem(q), "an option is too long to show here in full")
+
+    def test_driver_refuses_a_dialog_it_could_not_show(self):
+        pane = FakeDialog(long_command_dialog(top_on_screen=False))
+        q = qa.parse(pane.screen())
+        with self.assertRaises(ValueError):
+            driver().answer(pane, q, q.options[0])
+        self.assertEqual(pane.keys_sent, [])
 
 
 class MatchTests(unittest.TestCase):
