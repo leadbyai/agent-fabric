@@ -468,6 +468,12 @@ class WaitExpired(RuntimeError):
     """A queued message that was never submitted: the chat says so plainly, as a message."""
 
 
+class MidTurnQuestion(Exception):
+    """The agent asked a question during a submitted request's turn, in a chat that may answer it: the
+    run ends with the question (OpenBot keeps the chat's next message out until it ends). The request was
+    submitted once; its reply comes back with the answer (docs/answer-questions.md)."""
+
+
 class QuestionShown(WaitExpired):
     """Answering is on and the pane waits on a question: the run ends at once with the question instead
     of holding (OpenBot keeps a chat's next message out until this run ends). Nothing was submitted."""
@@ -567,10 +573,12 @@ def offer_seconds() -> float:
     return float(max(QUESTION_HOLD_SECONDS, 60))
 
 
-def remember_offer(session: str, pane_id: str, thread: str, question) -> None:
+def remember_offer(session: str, pane_id: str, thread: str, question, origin: dict | None = None) -> None:
+    """`origin`: for a question asked during a submitted request's turn, that request's marker id and the
+    agent session it went to, so the answering run can return that request's reply."""
     with OFFERS_GUARD:
         offers = OFFERS.setdefault((session, pane_id), {})
-        offers[thread] = {"question": question, "until": time.monotonic() + offer_seconds()}
+        offers[thread] = {"question": question, "until": time.monotonic() + offer_seconds(), "origin": origin}
         while len(offers) > 32:
             offers.pop(next(iter(offers)))
 
@@ -584,6 +592,12 @@ def current_offer(session: str, pane_id: str, thread: str):
             OFFERS[(session, pane_id)].pop(thread, None)
             return None
         return offer["question"]
+
+
+def offer_origin(session: str, pane_id: str, thread: str) -> dict | None:
+    with OFFERS_GUARD:
+        offer = OFFERS.get((session, pane_id), {}).get(thread)
+        return offer.get("origin") if offer and time.monotonic() < offer["until"] else None
 
 
 def drop_offers(session: str, pane_id: str) -> None:
@@ -1822,6 +1836,22 @@ class Handler(BaseHTTPRequestHandler):
                     not ("timed out waiting for agent status" in message or
                          isinstance(timeout_error, subprocess.TimeoutExpired))):
                 raise timeout_error
+        return self.await_reply(session, pane_id, marker_id, initial_agent=initial_agent,
+                                terminal_id=terminal_id, session_id=session_id,
+                                extend_working=extend_working, active_deadline=active_deadline)
+
+    def await_reply(self, session: str, pane_id: str, marker_id: str, *, initial_agent: dict,
+                    terminal_id, session_id, extend_working: bool, active_deadline: float) -> str:
+        """The reply to the request marked `marker_id`, once its turn has ended (marker first, then the
+        agent's transcript, scoped to that request's turn). Used right after a submission, and by a run
+        that answered a question the agent asked during that request's turn (MidTurnQuestion).
+
+        Sets self.reply_source to "marker", "transcript" or "transcript_unmarked" for the reply it returns."""
+        self.reply_source = "marker"
+
+        def native_session(agent: dict):
+            identity = agent.get("agent_session")
+            return identity.get("value") if isinstance(identity, dict) else None
 
         # Herdr cannot read recent history from an active Claude pane. A CLI
         # wait timeout does not mean the turn stopped. Only start the shorter
@@ -1869,7 +1899,12 @@ class Handler(BaseHTTPRequestHandler):
                     reply, self.reply_source = finished
                     return reply
             if state == "blocked":
-                # A question mid-turn: the turn resumes once it is answered on the agent's own screen.
+                # A question mid-turn. Where this chat may answer it (and it can be shown whole), the run
+                # ends with the question, so the chat's answer can come in; else it holds as before and
+                # resumes once the question is answered on the agent's own screen.
+                asked = self.mid_turn_question(session, pane_id, agent, marker_id, session_id, terminal_id)
+                if asked:
+                    raise MidTurnQuestion(asked)
                 if QUESTION_HOLD_SECONDS <= 0:
                     raise RuntimeError(f"Agent {pane_id} needs an approval or answer in Herdr")
                 now = time.monotonic()
@@ -1991,6 +2026,31 @@ class Handler(BaseHTTPRequestHandler):
             return question_answer.cannot_answer_line(title, question)
         remember_offer(session, pane_id, self.answer_ctx["thread"], question)
         return question_answer.held_line(title, question)
+
+    def mid_turn_question(self, session: str, pane_id: str, agent: dict, marker_id: str,
+                          session_id, terminal_id) -> str | None:
+        """The reply that ends a submitted run whose agent is asking a question mid-turn, or None to hold
+        as before. Only in a chat that may answer, and only for a dialog it can answer: shown whole (no
+        problem()) with at least one option the chat may choose. The offer remembers the request's
+        marker, so the answering run returns this request's reply."""
+        ctx = self.answer_ctx
+        if not (ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude"):
+            return None
+        screen = pane_screen(session, pane_id)
+        question = question_answer.parse(screen) if screen else None
+        if question is None or question_answer.problem(question):
+            return None
+        if not any(option.answerable for option in question.options) and question.free_text_option is None:
+            return None  # only options that keep a permission: it is answered on its own screen
+        remember_offer(session, pane_id, ctx["thread"], question,
+                       {"marker": marker_id, "session_id": session_id, "terminal_id": terminal_id})
+        title = agent_title(agent, pane_id)
+        hint = question_answer.reply_hint(question)
+        return (f"{title} needs an answer before it can finish your message.\n\n"
+                + question_answer.held_line(title, question)
+                + f"\n\n{hint[0].upper()}{hint[1:]}. Its reply to your message comes back with your answer. "
+                f"If you answer on its own screen instead, that reply won't come to this chat: it stays on "
+                f"{title}'s own screen, and in its live session where one is set up.")
 
     def question_instead(self, session: str, pane_id: str, agent: dict) -> str | None:
         """When this chat may answer and has not yet been shown the pane's current question: remember
@@ -2132,6 +2192,7 @@ class Handler(BaseHTTPRequestHandler):
                             "Answer it on its own screen.")
                 return ("Not answered yet: check the question first. Nothing was typed.\n\n"
                         + self.show_question(session, pane_id, title, shown))
+            origin = offer_origin(session, pane_id, ctx["thread"])  # a question asked mid-turn, or None
             found = question_answer.match(offer, user_text)
             refusal = self.answer_refusal(title, offer, found)
             if refusal is not None:
@@ -2167,12 +2228,34 @@ class Handler(BaseHTTPRequestHandler):
                 reply = f"Answered with your own words ({len(words)} characters)."
             else:
                 reply = f"Answered: {question_answer.display_label(option)}"
+            if origin:
+                # The question came during an earlier request's turn: its reply is this run's reply.
+                return (reply.rstrip(".") + ".\n\n"
+                        + self.original_reply(session, pane_id, current, origin, title))
             reply += "\n\nSend your earlier message again if it still applies."
             if after is not None:
                 reply += f"\n\n{title} has another question: " + self.show_question(session, pane_id, title, after)
             return reply
         finally:
             lock.release()
+
+    def original_reply(self, session: str, pane_id: str, agent: dict, origin: dict, title: str) -> str:
+        """After answering a question asked mid-turn: the reply to the request that turn belongs to, read
+        as that request's own run would (its marker first, then its turn in the agent's transcript, with
+        the same settle and "unknown means wait" rules). Another question on the way ends this run the
+        same way, with the same request carried forward in the new offer."""
+        extend_working = RECOVERY_SECONDS > 0 and ACTIVE_WAIT_SECONDS > 0
+        try:
+            return self.await_reply(session, pane_id, origin["marker"], initial_agent=agent,
+                                    terminal_id=origin.get("terminal_id"), session_id=origin.get("session_id"),
+                                    extend_working=extend_working,
+                                    active_deadline=time.monotonic() + ACTIVE_WAIT_SECONDS)
+        except MidTurnQuestion as asked:
+            return str(asked)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            self.log_message("answer run: original reply not fetched pane=%s/%s pilot=%s reason=%s", session,
+                             pane_id, origin["marker"], type(exc).__name__)
+            return f"{title}'s reply to your earlier message couldn't be fetched here: {exc}"
 
     @staticmethod
     def answer_refusal(title: str, question, found) -> str | None:
@@ -2888,6 +2971,21 @@ class Handler(BaseHTTPRequestHandler):
                 LEDGER.finish(request_key, response + agent_files.replay_note([item.name for item in outgoing]), source)
                 ledger_reserved = False
             self.send_reply(msg_id, thread_id, run_id, response, outgoing)
+        except MidTurnQuestion as exc:
+            # Submitted once; the run ends with the question so the chat's answer can come in. The row is
+            # finished with this reply (source "question"): a retried run replays it, nothing is resent.
+            reply = str(exc)
+            if ledger_reserved and LEDGER:
+                LEDGER.finish(request_key, reply, "question")
+                ledger_reserved = False
+            elif not LEDGER and self.answer_ctx:
+                SHOWN_RUNS[(session, pane_id, self.answer_ctx["thread"], run_id)] = reply
+            self.log_message("question mid-turn pane=%s/%s request=%s pilot=%s submitted=yes", session, pane_id,
+                             request_key[:12] if request_key else "-", marker_id)
+            try:
+                self.send_reply(msg_id, thread_id, run_id, reply)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         except QuestionShown as exc:
             # Not a failure: the run ends with the question, and the message was not submitted.
             reply = str(exc)

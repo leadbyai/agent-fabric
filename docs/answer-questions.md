@@ -69,6 +69,35 @@ characters).`), followed by "Send your earlier message again if it still applies
 `Not answered: <reason>. Nothing was typed.` A message handled as an answer is never sent to the agent
 as a prompt.
 
+## Questions asked during a running request
+
+The common case: the agent asks while it works on a message that was already submitted. Without this,
+that run holds (progress line only) and keeps OpenBot's thread lock, so nothing can answer it.
+
+- In a chat that may answer (switch on, route listed, one-to-one, OpenBot's own credentials, Claude
+  Code), and only for a dialog that is shown whole (no `problem()`) with at least one option the chat
+  may choose, the run ends at once with: "<agent> needs an answer before it can finish your message.",
+  then the full question with every option and description, then "Reply 1–N to answer" (and the
+  `answer:` form when offered). Otherwise (switch off, route not listed, a group chat, a client key, a
+  dialog that is cut, or one whose only options keep a permission) the run holds exactly as before.
+- The message was submitted once. Its ledger row is finished with that reply and
+  `reply_source=question`, so a retried run replays it and nothing is sent again. The offer for that
+  chat remembers the request's marker and agent session along with the fingerprint.
+- A later matching message answers through the same guarded path, then waits for the **original**
+  request's reply (its marker first, then its own turn in the agent's transcript, with the same settle
+  and "unknown means wait" rules) and returns it: `Answered: <label>.` followed by that reply. The
+  answering run's own row records `reply_source=answer`; the original row is never finished again.
+- If the agent asks again while that run waits, the run ends the same way with the new question, and
+  the new offer carries the same original request forward.
+- **Answered on the agent's own screen instead, or the offer expired:** the gateway sends nothing more
+  for that request. Its run already ended, the next message's run correlates only its own request, and
+  this repository has no live-session import. The reply stays on the agent's own screen, and reaches
+  OpenBot only where a separate live-session sync is set up for that Bot. The ending reply says so: "If
+  you answer on its own screen instead, that reply won't come to this chat: it stays on <agent>'s own
+  screen, and in its live session where one is set up."
+- Files the agent attaches to that reply are not carried by the answering run (text only, for now), and
+  the OpenBot browser opened for that request closes when its run ends.
+
 ## Shown in full, or not answerable
 
 The person sees exactly what they approve: the whole question (on a tool approval, the whole command),

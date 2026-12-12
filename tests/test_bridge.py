@@ -2617,6 +2617,8 @@ class AnswerQuestionTests(BridgeTests):
         self.agent["agent_status"] = "blocked"
         self.dialog = FakeDialog(self.QUESTION_SCREEN)
         self.typed = []
+        self.next_dialogs = []
+        self.pending_reply = None
         base = self.fake_command
 
         def herdr(*args, session=None, **kwargs):
@@ -2628,7 +2630,12 @@ class AnswerQuestionTests(BridgeTests):
                 self.typed.append(args)
                 self.dialog.keys(*args[3:])
                 if self.dialog.closed:
-                    self.agent["agent_status"] = "idle"  # the agent carries on (and settles, for the test)
+                    if self.next_dialogs:
+                        self.dialog = self.FakeDialog(self.next_dialogs.pop(0))  # it asks again
+                    else:
+                        self.agent["agent_status"] = "idle"  # the agent carries on (and settles, for the test)
+                        if self.pending_reply is not None:   # the turn the question interrupted ends now
+                            self.replies[("Main", "wA:p1")], self.pending_reply = self.pending_reply, None
                 return "{}"
             if args[:2] == ("pane", "send-text"):
                 self.typed.append(args)
@@ -2901,6 +2908,187 @@ class AnswerQuestionTests(BridgeTests):
         self.assertTrue(reply.startswith("Not answered: Demo's question changed before your answer. Nothing was typed."))
         self.assertIn("Answer it on its own screen", reply)
         self.assertEqual(self.typed, [])
+
+    # ---------------------------------------------------------------- questions asked mid-turn
+
+    def asks_mid_turn(self, screen=None):
+        """The next prompt starts a turn that stops on a question: its marked reply comes only once the
+        question is answered (on the pane, by the keys the gateway sends, or by the test)."""
+        self.agent["agent_status"] = "idle"
+        self.dialog.closed = True
+        screen = screen or self.QUESTION_SCREEN
+        base = self.bridge.command
+
+        def herdr(*args, **kwargs):
+            out = base(*args, **kwargs)
+            if args[:2] == ("agent", "prompt"):
+                self.pending_reply = self.replies.pop(("Main", "wA:p1"))
+                self.dialog = self.FakeDialog(screen)
+                self.agent["agent_status"] = "blocked"
+            return out
+
+        self.bridge.command = herdr
+
+    def marker(self):
+        return re.search(r"OPENBOT_BEGIN_([A-F0-9]{16})", self.prompts[-1][2]).group(1)
+
+    MID_TURN = "Demo needs an answer before it can finish your message."
+
+    def test_mid_turn_question_ends_the_run_with_the_question(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "midturn.sqlite3"))
+        self.asks_mid_turn()
+        started = time.monotonic()
+        status, body = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        self.assertLess(time.monotonic() - started, 2.0)
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith(self.MID_TURN + "\n\nDemo is asking (reply 1, 2, 3 or 5"), reply)
+        self.assertIn("\n2) All at once\n   Every assistant gets it today.\n", reply)
+        self.assertIn('\n\nReply 1, 2, 3 or 5 to answer or "answer: <your words>". ', reply)
+        self.assertIn("If you answer on its own screen instead, that reply won't come to this chat", reply)
+        self.assertEqual(len(self.prompts), 1)   # submitted once
+        self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
+        origin = self.bridge.offer_origin("Main", "wA:p1", "t1")
+        self.assertEqual(origin["marker"], self.marker())
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "midturn.sqlite3")) as db:
+            rows = db.execute("SELECT state, reply, reply_source FROM requests").fetchall()
+        self.assertEqual(rows, [("finished", reply, "question")])
+        # A retried original run replays that reply; nothing is sent again.
+        status, body = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        self.assertEqual(self.reply_text(body), reply)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_mid_turn_answer_returns_the_original_reply(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "midturn2.sqlite3"))
+        self.asks_mid_turn()
+        status, first = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        original = self.reply_text(first)
+        status, body = self.post(self.chat("2", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: All at once.\n\nReply from Main/wA:p1")
+        self.assertEqual([a[3:] for a in self.typed], [("Down",), ("Enter",)])
+        self.assertEqual(len(self.prompts), 1)   # the answer was typed into the dialog, never prompted
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "midturn2.sqlite3")) as db:
+            rows = sorted(db.execute("SELECT marker, reply, reply_source FROM requests").fetchall())
+        self.assertIn(("answer", "Answered: All at once.\n\nReply from Main/wA:p1", "answer"), rows)
+        self.assertIn((self.marker(), original, "question"), rows)   # the original row is never re-finished
+
+    def test_mid_turn_answer_falls_back_to_the_original_turn_in_the_transcript(self):
+        self.bridge.RECOVERY_SECONDS = 1
+        self.asks_mid_turn()
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        original = self.marker()
+        asked = []
+
+        def from_transcript(handler, session, pane_id, marker_id, herdr_session_id, idle, settled=False):
+            asked.append(marker_id)
+            return ("Reply from the transcript", "transcript") if idle else None
+
+        self.pending_reply = "no marker on screen"   # the screen never shows the marked reply
+        with patch.object(self.bridge.Handler, "transcript_fallback", from_transcript):
+            status, body = self.post(self.chat("3", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Not yet.\n\nReply from the transcript")
+        self.assertTrue(asked)
+        self.assertEqual(set(asked), {original})   # scoped to the ORIGINAL request's turn
+
+    def test_mid_turn_own_words_return_the_original_reply(self):
+        self.asks_mid_turn()
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        status, body = self.post(self.chat("answer: start with the test assistant", "r-words"))
+        self.assertEqual(self.reply_text(body),
+                         "Answered with your own words (29 characters).\n\nReply from Main/wA:p1")
+
+    def test_chained_question_ends_the_answer_run_the_same_way(self):
+        self.asks_mid_turn()
+        self.next_dialogs = [self.PERMISSION_SCREEN]
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        marker = self.marker()
+        status, body = self.post(self.chat("2", "r-answer"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Answered: All at once.\n\n" + self.MID_TURN), reply)
+        self.assertIn("Do you want to proceed?", reply)
+        self.assertIn("(reply 1 or 3 to answer)", reply)
+        self.assertEqual(self.bridge.offer_origin("Main", "wA:p1", "t1")["marker"], marker)  # carried forward
+        status, body = self.post(self.chat("1", "r-answer-2"))
+        self.assertEqual(self.reply_text(body), "Answered: Yes.\n\nReply from Main/wA:p1")
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_a_non_matching_message_after_a_mid_turn_question_is_held(self):
+        self.asks_mid_turn()
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        later, result = self.in_background(self.chat("and the logs too", "r-later"))
+        time.sleep(0.3)
+        self.assertTrue(later.is_alive())
+        self.assertEqual(self.typed, [])
+        self.dialog.closed = True                     # answered on its own screen
+        self.agent["agent_status"] = "idle"
+        self.replies.pop(("Main", "wA:p1"), None)
+        later.join(timeout=8)
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_answered_on_its_own_screen_instead(self):
+        # The original run already ended with the question; the gateway sends nothing more for it. A later
+        # matching reply finds no question and types nothing.
+        self.asks_mid_turn()
+        status, first = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        self.assertIn("If you answer on its own screen instead", self.reply_text(first))
+        self.dialog.closed = True
+        self.agent["agent_status"] = "idle"
+        self.replies[("Main", "wA:p1")], self.pending_reply = self.pending_reply, None
+        status, body = self.post(self.chat("2", "r-late"))
+        self.assertEqual(self.reply_text(body), "Not answered: Demo is no longer waiting on a question. Nothing was typed.")
+        self.assertEqual(self.typed, [])
+
+    def hold_mid_turn(self, screen=None, token=None, group=False):
+        """A mid-turn question that must be held as before: the run waits and gets the reply once it
+        is answered on the agent's own screen."""
+        self.asks_mid_turn(screen)
+
+        def answered_on_its_own_screen():
+            deadline = time.monotonic() + 3
+            while self.pending_reply is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.3)
+            self.dialog.closed = True
+            self.agent["agent_status"] = "idle"
+            self.replies[("Main", "wA:p1")], self.pending_reply = self.pending_reply, None
+
+        helper = threading.Thread(target=answered_on_its_own_screen)
+        helper.start()
+        try:
+            status, body = self.post(self.chat("Please roll out the reply checks", "r-held-mid", group=group), token)
+        finally:
+            helper.join(timeout=5)
+        self.assertEqual(self.reply_text(body), "Reply from Main/wA:p1")
+        self.assertTrue(any(e.get("name") == "agent-fabric.progress" and e["value"].get("state") == "held"
+                            for e in self.events(body)))
+        self.assertNotIn("needs an answer", body)
+        self.assertEqual(self.typed, [])
+
+    def test_mid_turn_hold_unchanged_when_switch_off(self):
+        self.bridge.ANSWER_QUESTIONS = False
+        self.hold_mid_turn()
+
+    def test_mid_turn_hold_unchanged_when_route_not_listed(self):
+        self.bridge.ANSWER_ROUTES = frozenset({("Main", "w3:p1")})
+        self.hold_mid_turn()
+
+    def test_mid_turn_hold_unchanged_in_a_group_chat(self):
+        self.hold_mid_turn(group=True)
+
+    def test_mid_turn_hold_unchanged_for_a_persist_only_dialog(self):
+        persist_only = (self.PERMISSION_SCREEN
+                        .replace("❯ 1. Yes", "❯ 1. Yes, and don't ask again for this tool in this project")
+                        .replace("3. No, and tell Claude what to do differently (esc)", "3. Yes, for this session"))
+        q = self.bridge.question_answer.parse(persist_only)
+        self.assertTrue(all(o.persistent for o in q.options))
+        self.hold_mid_turn(persist_only)
+
+    def test_mid_turn_hold_unchanged_for_a_cut_dialog(self):
+        from test_question_answer import long_command_dialog
+        self.hold_mid_turn(long_command_dialog(top_on_screen=False))
 
     # ---------------------------------------------------------------- live-captured dialogs
 
