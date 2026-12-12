@@ -2588,3 +2588,469 @@ for _name in [n for n in vars(BridgeTests) if n.startswith("test_")]:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnswerQuestionTests(BridgeTests):
+    """Answering a pane's question from the owner's one-to-one OpenBot chat (question_answer.py).
+
+    The pane is a fake Claude Code dialog drawn from the real-shaped fixtures; its keys and typed text
+    are recorded, never sent anywhere."""
+
+    PERMISSION_SCREEN = (PACKAGE_ROOT / "tests" / "fixtures" / "screens" / "claude-permission.txt").read_text()
+    WORDS = "start with the test assistant"
+
+    def setUp(self):
+        super().setUp()
+        sys.path.insert(0, str(PACKAGE_ROOT / "tests"))
+        from test_question_answer import FakeDialog
+        import question_answer
+        self.FakeDialog = FakeDialog
+        patcher = patch.object(question_answer, "POLL_SECONDS", 0.01)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.enable_bounded_queue(seconds=4)
+        self.bridge.QUESTION_HOLD_SECONDS = 6
+        self.bridge.ANSWER_QUESTIONS = True
+        self.bridge.ANSWER_ROUTES = frozenset({("Main", "wA:p1")})
+        self.agent = self.roster["Main"][0]
+        self.agent["agent"] = "claude"
+        self.agent["agent_status"] = "blocked"
+        self.dialog = FakeDialog(self.QUESTION_SCREEN)
+        self.typed = []
+        base = self.fake_command
+
+        def herdr(*args, session=None, **kwargs):
+            pane = args[2] if len(args) > 2 else None
+            if args[:2] == ("agent", "read") and (session, pane) == ("Main", "wA:p1") \
+                    and (session, pane) not in self.replies:
+                return self.dialog.styled() if "ansi" in args else self.dialog.screen()
+            if args[:2] == ("agent", "send-keys"):
+                self.typed.append(args)
+                self.dialog.keys(*args[3:])
+                if self.dialog.closed:
+                    self.agent["agent_status"] = "idle"  # the agent carries on (and settles, for the test)
+                return "{}"
+            if args[:2] == ("pane", "send-text"):
+                self.typed.append(args)
+                self.dialog.text(args[-1])
+                return "{}"
+            return base(*args, session=session, **kwargs)
+
+        self.bridge.command = herdr
+
+    @staticmethod
+    def chat(text, run, thread="t1", group=False):
+        import uuid
+        mid = f"group-user:{uuid.uuid4()}:agent_{uuid.uuid4()}" if group else str(uuid.uuid4())
+        return {"threadId": thread, "runId": run,
+                "messages": [{"id": mid, "role": "user", "content": [{"type": "text", "text": text}]}]}
+
+    def post(self, data, token=None):
+        return self.request("POST", "/sessions/Main/agents/wA:p1/ag-ui", data, token=token)
+
+    def reply_text(self, body):
+        return "".join(e["delta"] for e in self.events(body) if e.get("type") == "TEXT_MESSAGE_CONTENT")
+
+    def held_lines(self, body):
+        return [e["value"]["line"] for e in self.events(body)
+                if e.get("name") == "agent-fabric.progress" and e["value"].get("state") == "held"
+                and e["value"].get("line")]
+
+    def in_background(self, data, token=None):
+        result = {}
+        thread = threading.Thread(target=lambda: result.setdefault("r", self.post(data, token)))
+        thread.start()
+        return thread, result
+
+    SENT_AGAIN = "\n\nSend your earlier message again if it still applies."
+    NOT_SENT = "Your message wasn't sent to Demo because it's waiting on this question."
+
+    def hold_first(self, text="Please carry on after the question", thread="t1", group=False, token=None):
+        """A first message while the question is open. In an answering chat its run ends at once with the
+        question (OpenBot keeps the chat's next message out until a run ends); the message is not sent.
+        Returns (a finished worker, {"r": (status, body)}) so callers can join/release uniformly."""
+        result = {}
+        started = time.monotonic()
+        result["r"] = self.post(self.chat(text, "r-held", thread, group), token)
+        self.first_run_seconds = time.monotonic() - started
+        worker = threading.Thread(target=lambda: None)
+        worker.start()
+        return worker, result
+
+    def release(self, worker):
+        """The question gets answered on the agent's own screen; the held message goes in."""
+        self.dialog.closed = True
+        self.agent["agent_status"] = "idle"
+        worker.join(timeout=8)
+
+    # ---------------------------------------------------------------- answers that are typed
+
+    def test_held_run_ends_at_once_with_the_question(self):
+        worker, first = self.hold_first()
+        status, body = first["r"]
+        self.assertEqual(status, 200)
+        self.assertLess(self.first_run_seconds, 1.0)  # not held: the chat's next message can come in
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith(self.NOT_SENT + "\n\n"), reply)
+        line = reply.split("\n\n", 1)[1]
+        self.assertTrue(line.startswith("Demo is asking (reply 1, 2, 3 or 5 to answer"), line)
+        self.assertIn('or "answer: <your words>"', line)
+        self.assertIn("Which rollout should we use", line)
+        self.assertIn("2) All at once", line)
+        self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(self.held_lines(body), [])
+        self.assertEqual(self.prompts, [])           # the original message was not submitted
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.bridge.HOLDS, {})
+        offer = self.bridge.current_offer("Main", "wA:p1", "t1")
+        self.assertEqual(offer.fingerprint, self.bridge.question_answer.parse(self.QUESTION_SCREEN).fingerprint)
+
+    def test_exact_number_is_typed_and_reported(self):
+        worker, held = self.hold_first()
+        with patch.object(self.bridge.Handler, "log_message") as log:
+            status, body = self.post(self.chat("2", "r-answer"))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.reply_text(body), "Answered: All at once" + self.SENT_AGAIN)
+        self.assertEqual(self.dialog.chosen, 2)
+        self.assertEqual([a[3:] for a in self.typed], [("Down",), ("Enter",)])
+        self.assertTrue(all(a[2] == "wA:p1" for a in self.typed))  # only that pane
+        # Neither the earlier message nor the answer was ever sent as a prompt.
+        self.assertEqual(self.prompts, [])
+        self.assertEqual(self.bridge.OFFERS, {})
+        audit = [c.args for c in log.call_args_list if c.args and c.args[0].startswith("question answer")]
+        self.assertEqual(len(audit), 1)
+        self.assertEqual(audit[0][1], "Main/wA:p1")
+        self.assertEqual(audit[0][2], self.bridge.question_answer.parse(self.QUESTION_SCREEN).fingerprint)
+        self.assertEqual((audit[0][3], audit[0][4]), ('"All at once"', "answered"))
+        self.assertRegex(audit[0][5], r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
+
+    def test_exact_label_is_typed(self):
+        worker, _ = self.hold_first()
+        status, body = self.post(self.chat("  not YET ", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Not yet" + self.SENT_AGAIN)
+        self.assertEqual(self.dialog.chosen, 3)
+        worker.join(timeout=8)
+
+    def test_answer_with_a_route_token(self):
+        import hashlib
+        self.use_route_tokens()
+        token = "D" * 43
+        self.bridge.ROUTE_HASHES[("Main", "wA:p1")] = hashlib.sha256(token.encode()).hexdigest()
+        worker, first = self.hold_first(token=token)
+        self.assertTrue(self.reply_text(first["r"][1]).startswith(self.NOT_SENT))
+        status, body = self.post(self.chat("1", "r-answer"), token=token)
+        self.assertEqual(self.reply_text(body), "Answered: Staged rollout (Recommended)" + self.SENT_AGAIN)
+
+    # ---------------------------------------------------------------- messages that are not answers
+
+    def test_non_matching_message_stays_held_and_is_never_typed(self):
+        worker, _ = self.hold_first()
+        second, result = self.in_background(self.chat("go with the second one", "r-second"))
+        time.sleep(0.3)
+        self.assertEqual(self.typed, [])
+        self.assertIsNone(self.dialog.chosen)
+        self.release(worker)
+        second.join(timeout=8)
+        self.assertEqual(self.typed, [])
+        # Held as today, then delivered once the question was answered; the first message was never sent.
+        self.assertEqual([p[2].count("go with the second one") for p in self.prompts], [1])
+
+    def test_answer_counts_only_for_a_question_this_chat_was_shown(self):
+        # This chat has not been shown the question yet: a bare "2" is not typed; the run shows it.
+        status, body = self.post(self.chat("2", "r-bare"))
+        self.assertTrue(self.reply_text(body).startswith(self.NOT_SENT))
+        self.assertEqual((self.typed, self.prompts), ([], []))
+        # Another chat on the same Bot was not shown it either.
+        status, body = self.post(self.chat("2", "r-other", thread="t2"))
+        self.assertTrue(self.reply_text(body).startswith(self.NOT_SENT))
+        self.assertEqual(self.typed, [])
+
+    def test_changed_question_types_nothing_and_shows_the_new_one(self):
+        worker, _ = self.hold_first()
+        self.dialog = self.FakeDialog(self.PERMISSION_SCREEN)  # a different question took its place
+        status, body = self.post(self.chat("2", "r-answer"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Not answered: Demo's question changed before your answer. Nothing was typed."))
+        self.assertIn("Do you want to proceed?", reply)
+        self.assertIn("(reply 1 or 3 to answer)", reply)
+        self.assertEqual(self.typed, [])
+        # The new question was shown in the reply, so this chat may now answer it.
+        status, body = self.post(self.chat("1", "r-answer-2"))
+        self.assertEqual(self.reply_text(body), "Answered: Yes" + self.SENT_AGAIN)
+        self.assertEqual(self.dialog.chosen, 1)
+        worker.join(timeout=8)
+
+    def test_draft_at_the_prompt_types_nothing(self):
+        rule = "─" * 119
+        self.dialog.styled_extra = f"{rule}\n❯ half a sentence\n{rule}\n"
+        worker, _ = self.hold_first()
+        status, body = self.post(self.chat("2", "r-answer"))
+        self.assertEqual(self.reply_text(body),
+                         "Not answered: there is unsent text at the prompt on Demo's own screen. Nothing was typed.")
+        self.assertEqual(self.typed, [])
+        self.release(worker)
+
+    def test_dialog_in_use_on_its_own_screen_types_nothing(self):
+        worker, _ = self.hold_first()
+        self.dialog.cursor = 2  # someone is moving through the options at the agent's screen
+        status, body = self.post(self.chat("2", "r-answer"))
+        self.assertIn("someone is using the question on Demo's own screen", self.reply_text(body))
+        self.assertEqual(self.typed, [])
+        self.release(worker)
+
+    def test_persistent_permission_option_is_refused(self):
+        self.dialog = self.FakeDialog(self.PERMISSION_SCREEN)
+        worker, held = self.hold_first()
+        for text in ("2", "Yes, and don't ask again for rm commands in /srv/project", "answer: 2"):
+            with self.subTest(text=text):
+                status, body = self.post(self.chat(text, f"r-{text[:8]}"))
+                reply = self.reply_text(body)
+                self.assertTrue(reply.startswith("Not answered: option 2 (Yes, and don't ask again"), reply)
+                self.assertIn("can't be chosen from OpenBot", reply)
+        self.assertEqual(self.typed, [])
+        self.release(worker)
+        self.assertIn("[only on its screen]", self.reply_text(held["r"][1]))
+
+    def test_group_chat_never_answers(self):
+        worker, held = self.hold_first()  # the owner's one-to-one chat was shown the question (thread t1)
+        # The same thread id, but OpenBot's group message shape: not an answer.
+        second, result = self.in_background(self.chat("2", "r-group", thread="t1", group=True))
+        time.sleep(0.3)
+        self.assertEqual(self.typed, [])
+        status, body = self.post(self.chat(f"answer: {self.WORDS}", "r-group-words", thread="g1", group=True))
+        self.assertEqual(self.reply_text(body), "Not answered: Demo's question can only be answered from its "
+                                                "owner's own one-to-one OpenBot chat. Nothing was typed.")
+        self.release(worker)
+        second.join(timeout=8)
+        self.assertEqual(self.typed, [])
+        # A group's own held line stays the generic one.
+        self.assertNotIn("is asking", "".join(self.held_lines(result["r"][1])))
+
+    def test_client_key_never_answers(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/* {hashlib.sha256(web.encode()).hexdigest()}\n")
+        self.bridge.CLIENT_RUN_SECONDS = 0.6
+        status, body = self.post(self.chat(f"answer: {self.WORDS}", "r-client"), token=web)
+        self.assertIn("can only be answered from its owner's own one-to-one OpenBot chat", self.reply_text(body))
+        status, body = self.post(self.chat("2", "r-client-2"), token=web)  # held, then its run limit
+        self.assertNotIn("is asking", "".join(self.held_lines(body)))
+        self.assertEqual(self.typed, [])
+        self.assertEqual(self.bridge.OFFERS, {})
+
+    # ---------------------------------------------------------------- shown in full or not at all
+
+    def test_long_command_is_shown_in_full_and_can_be_answered(self):
+        from test_question_answer import long_command_dialog
+        self.dialog = self.FakeDialog(long_command_dialog())
+        worker, first = self.hold_first()
+        reply = self.reply_text(first["r"][1])
+        self.assertTrue(reply.startswith(self.NOT_SENT))
+        self.assertIn("cd /srv/project && git fetch --all --prune", reply)
+        self.assertIn("rm -rf /srv/project/data/archive", reply)   # the risky end reached the owner
+        self.assertIn("(reply 1 or 3 to answer)", reply)
+        self.assertNotIn("…", reply)
+        status, body = self.post(self.chat("1", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Yes" + self.SENT_AGAIN)
+        self.assertEqual(self.dialog.chosen, 1)
+
+    def assert_refused_whole(self, screen, reason):
+        self.dialog = self.FakeDialog(screen)
+        worker, first = self.hold_first()
+        reply = self.reply_text(first["r"][1])
+        self.assertEqual(reply, f"{self.NOT_SENT}\n\nDemo is waiting on a question that can't be answered from "
+                                f"here: {reason}. Answer it on its own screen.")
+        self.assertEqual(self.bridge.OFFERS, {})        # never offered, never fingerprinted as shown
+        for text in ("1", "answer: 1", "Yes"):
+            status, body = self.post(self.chat(text, f"r-{text}"))
+            self.assertIn("Answer it on its own screen", self.reply_text(body))
+        self.assertEqual((self.typed, self.prompts), ([], []))
+
+    def test_dialog_whose_top_is_off_screen_is_refused(self):
+        from test_question_answer import long_command_dialog
+        self.assert_refused_whole(long_command_dialog(top_on_screen=False), "the whole question isn't on its screen")
+
+    def test_question_too_long_to_show_is_refused(self):
+        words = " ".join(f"step{n}" for n in range(400))
+        self.assert_refused_whole(self.PERMISSION_SCREEN.replace("Remove the old build output", words),
+                                  "the question is too long to show here in full")
+
+    def test_option_too_long_to_show_is_refused(self):
+        self.assert_refused_whole(self.QUESTION_SCREEN.replace("All at once", "All at once " + "and more " * 40),
+                                  "an option is too long to show here in full")
+
+    def test_offered_dialog_that_grows_past_the_screen_types_nothing(self):
+        from test_question_answer import long_command_dialog
+        self.dialog = self.FakeDialog(long_command_dialog())
+        worker, first = self.hold_first()
+        self.dialog = self.FakeDialog(long_command_dialog(top_on_screen=False))   # its top scrolled away
+        status, body = self.post(self.chat("1", "r-answer"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Not answered: Demo's question changed before your answer. Nothing was typed."))
+        self.assertIn("Answer it on its own screen", reply)
+        self.assertEqual(self.typed, [])
+
+    # ---------------------------------------------------------------- own words
+
+    def test_own_words_only_with_the_explicit_form_and_never_in_the_journal(self):
+        worker, _ = self.hold_first()
+        with patch.object(self.bridge.Handler, "log_message") as log:
+            status, body = self.post(self.chat(f"answer: {self.WORDS}", "r-words"))
+        self.assertEqual(self.reply_text(body), "Answered with your own words (29 characters)." + self.SENT_AGAIN)
+        self.assertEqual(self.dialog.texts, [self.WORDS])
+        self.assertEqual(self.dialog.chosen, 4)
+        self.assertEqual(self.typed[-2][:3], ("pane", "send-text", "--"))
+        journal = " ".join(str(c.args) for c in log.call_args_list)
+        self.assertNotIn("test assistant", journal)
+        import hashlib
+        self.assertIn(f"free_text_sha256={hashlib.sha256(self.WORDS.encode()).hexdigest()}", journal)
+        self.assertIn("free_text_chars=29", journal)
+        worker.join(timeout=8)
+
+    def test_own_words_need_the_dialog_to_offer_them(self):
+        self.dialog = self.FakeDialog(self.PERMISSION_SCREEN)
+        worker, _ = self.hold_first()
+        status, body = self.post(self.chat(f"answer: {self.WORDS}", "r-words"))
+        self.assertTrue(self.reply_text(body).startswith("Not answered: this question has no option for your own words"))
+        self.assertEqual(self.typed, [])
+        self.release(worker)
+
+    def test_the_text_option_by_number_asks_for_the_explicit_form(self):
+        worker, _ = self.hold_first()
+        status, body = self.post(self.chat("4", "r-four"))
+        self.assertIn('Send them as "answer: <your words>"', self.reply_text(body))
+        self.assertEqual(self.typed, [])
+        self.release(worker)
+
+    def test_own_words_for_a_question_not_yet_shown_show_it_first(self):
+        status, body = self.post(self.chat(f"answer: {self.WORDS}", "r-words"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Not answered yet: check the question first. Nothing was typed."))
+        self.assertIn("Which rollout", reply)
+        self.assertEqual(self.typed, [])
+
+    def test_explicit_form_to_an_agent_without_a_question_is_an_ordinary_message(self):
+        self.agent["agent_status"] = "idle"
+        self.dialog.closed = True
+        status, body = self.post(self.chat("answer: the logs are in the usual place", "r-plain"))
+        self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.typed, [])
+
+    # ---------------------------------------------------------------- ledger, replay, switch
+
+    def test_ledger_keeps_the_answer_and_a_retry_types_nothing_again(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "answers.sqlite3"))
+        worker, _ = self.hold_first()
+        status, body = self.post(self.chat(f"answer: {self.WORDS}", "r-words"))
+        self.assertEqual(self.reply_text(body), "Answered with your own words (29 characters)." + self.SENT_AGAIN)
+        typed = list(self.typed)
+        retry = self.chat(f"answer: {self.WORDS}", "r-words")
+        status, body = self.post(retry)
+        self.assertEqual(self.reply_text(body), "Answered with your own words (29 characters)." + self.SENT_AGAIN)
+        self.assertEqual(self.typed, typed)
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "answers.sqlite3")) as db:
+            rows = db.execute("SELECT marker, reply, reply_source FROM requests").fetchall()
+        self.assertIn(("answer", "Answered with your own words (29 characters)." + self.SENT_AGAIN, "answer"), rows)
+        shown = [row for row in rows if row[0] == "question"]
+        self.assertEqual(len(shown), 1)
+        self.assertTrue(shown[0][1].startswith(self.NOT_SENT))
+        self.assertNotIn("test assistant", str(rows))
+        worker.join(timeout=8)
+
+    def test_a_retried_question_run_gets_the_same_reply(self):
+        for ledger in (False, True):
+            with self.subTest(ledger=ledger):
+                self.bridge.OFFERS.clear()
+                self.bridge.SHOWN_RUNS.clear()
+                self.bridge.LEDGER = self.bridge.RequestLedger(
+                    str(Path(self.tmp.name) / "shown.sqlite3")) if ledger else None
+                first = self.chat("Please carry on", f"r-shown-{ledger}")
+                status, body = self.post(first)
+                reply = self.reply_text(body)
+                self.assertTrue(reply.startswith(self.NOT_SENT))
+                # The same run again (OpenBot retry): the same reply, not held, nothing sent or typed.
+                started = time.monotonic()
+                status, body = self.post(first)
+                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertEqual(self.reply_text(body), reply)
+                self.assertEqual((self.prompts, self.typed), ([], []))
+
+    def test_without_the_queue_the_question_replaces_the_refusal(self):
+        self.bridge.BUSY_WAIT_SECONDS = 0
+        status, body = self.post(self.chat("Please carry on", "r-noqueue"))
+        self.assertEqual(status, 200)
+        self.assertTrue(self.reply_text(body).startswith(self.NOT_SENT))
+        status, body = self.post(self.chat("3", "r-noqueue-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Not yet" + self.SENT_AGAIN)
+        self.assertEqual(self.prompts, [])
+
+    def test_a_later_non_matching_message_is_held_as_today(self):
+        worker, _ = self.hold_first()
+        second, result = self.in_background(self.chat("and check the logs too", "r-later"))
+        time.sleep(0.3)
+        self.assertTrue(second.is_alive())  # held: this chat was already shown this question
+        self.assertEqual(self.typed, [])
+        self.release(worker)
+        second.join(timeout=8)
+        self.assertEqual(self.events(result["r"][1])[-1]["type"], "RUN_FINISHED")
+        self.assertIn("is asking", self.held_lines(result["r"][1])[0])
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.typed, [])
+
+    def test_switch_off_is_the_old_behaviour(self):
+        for setting in ("off", "route not listed"):
+            with self.subTest(setting=setting):
+                self.bridge.ANSWER_QUESTIONS = setting != "off"
+                self.bridge.ANSWER_ROUTES = frozenset({("Main", "w3:p1")}) if setting != "off" else frozenset()
+                self.dialog = self.FakeDialog(self.QUESTION_SCREEN)
+                self.agent["agent_status"] = "blocked"
+                self.prompts.clear()
+                worker, held = self.in_background(self.chat("Please carry on", "r-held-" + setting))
+                time.sleep(0.3)
+                second, answer = self.in_background(self.chat("2", "r-two-" + setting))
+                time.sleep(0.3)
+                self.assertEqual(self.typed, [])
+                self.release(worker)
+                second.join(timeout=8)
+                self.assertEqual(self.typed, [])
+                self.assertEqual(self.bridge.OFFERS, {})
+                self.assertEqual(self.held_lines(held["r"][1])[0],
+                                 "Demo is waiting for an answer on its own screen. Your message goes in once it's answered.")
+                self.assertEqual(len(self.prompts), 2)  # both went in as ordinary messages, as before
+
+    def test_switch_is_off_unless_exactly_1_and_needs_routes(self):
+        for value, expected in (("", False), ("0", False), ("true", False), ("yes", False), ("1", True)):
+            with patch.dict(os.environ, {"OPENBOT_BRIDGE_ANSWER_QUESTIONS": value}):
+                spec = importlib.util.spec_from_file_location("bridge_flag", BRIDGE_PATH)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+            self.assertIs(module.ANSWER_QUESTIONS, expected, value)
+        self.assertEqual(self.bridge.parse_answer_routes(" Main/wA:p1, Other/* "),
+                         frozenset({("Main", "wA:p1"), ("Other", "*")}))
+        for bad in ("*", "Main", "Main/", "Main/p1", "/wA:p1", "Main/wA:p1/x"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.bridge.parse_answer_routes(bad)
+
+    def test_the_guards_are_what_stop_the_keys(self):
+        """Without the pre-key checks the changed-question and draft cases above WOULD type: the tests
+        are not passing by accident."""
+        qa = self.bridge.question_answer
+        rule = "─" * 119
+        self.dialog.styled_extra = f"{rule}\n❯ half a sentence\n{rule}\n"
+        worker, _ = self.hold_first()
+        with patch.object(qa.Driver, "check", lambda driver, pane, expected: qa.parse(pane.screen())):
+            status, body = self.post(self.chat("2", "r-unguarded"))
+        self.assertEqual(self.reply_text(body), "Answered: All at once" + self.SENT_AGAIN)
+        self.assertTrue(self.typed)
+        worker.join(timeout=8)
+
+
+# AnswerQuestionTests reuses BridgeTests' fake Herdr and helpers only: its setUp opens a question on the
+# demo pane, which the inherited tests don't expect, so they run once, in BridgeTests itself.
+for _name in [n for n in dir(BridgeTests) if n.startswith("test_")]:
+    if _name not in AnswerQuestionTests.__dict__:
+        setattr(AnswerQuestionTests, _name, None)
+del _name
