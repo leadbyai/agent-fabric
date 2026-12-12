@@ -23,13 +23,15 @@ def sha256(path: Path) -> str:
 
 
 def pinned() -> dict[str, str]:
-    """MODEL_SHA256 and every EXTRA_SHA256 entry, by file name."""
+    """BRIDGE_SHA256, LEDGER_SHA256, MODEL_SHA256 and every EXTRA_SHA256 entry, by file name."""
     text = INSTALLER.read_text()
-    table = {"model_control.py": re.search(r'^MODEL_SHA256="([0-9a-f]{64})"', text, re.M).group(1)}
+    table = {name: re.search(rf'^{var}="([0-9a-f]{{64}})"', text, re.M).group(1)
+             for name, var in (("bridge.py", "BRIDGE_SHA256"), ("request_ledger.py", "LEDGER_SHA256"),
+                               ("model_control.py", "MODEL_SHA256"))}
     block = re.search(r"^declare -A EXTRA_SHA256=\((.*?)^\)", text, re.M | re.S).group(1)
     table.update(re.findall(r'\[([a-z_]+\.py)\]="([0-9a-f]{64})"', block))
     modules = re.search(r"^EXTRA_MODULES=\((.*?)\)", text, re.M).group(1).split()
-    assert sorted(modules) == sorted(set(table) - {"model_control.py"}), "EXTRA_MODULES and EXTRA_SHA256 differ"
+    assert sorted(modules) == sorted(set(table) - {"bridge.py", "request_ledger.py", "model_control.py"}), "EXTRA_MODULES and EXTRA_SHA256 differ"
     return table
 
 

@@ -5,9 +5,9 @@ set -euo pipefail
 
 RELEASE_VERSION="v0.7.0-rc4"
 RELEASE_URL="https://raw.githubusercontent.com/leadbyai/agent-fabric/${RELEASE_VERSION}"
-BRIDGE_SHA256="c6bbd1d446033e05069c7062232a33f65f706e576a1463c97e2ed9b216fbd808"
-LEDGER_SHA256="d29cdac58cf0b17dfc2c8f85e8178671ec490e5483dd0e71eb431bdb517af52f"
-MODEL_SHA256="2a9d74a3f3eb96190f68157d543fab365c0c3b0eafa0d775e7b2505f7924b1c2"
+BRIDGE_SHA256="9fe4ff73a2c096b6a51bab44116c8d22e3099e8c6c7ee6de5a06a71d1f5e4d65"
+LEDGER_SHA256="8edd8a8f5c1c021e391aeb402a9175721a950f9f3229ef3551182d84fc14304a"
+MODEL_SHA256="3a97e9ff84c9662091851e481fc79da00e6c805fc20bb3465928b1f0a686ed52"
 # OpenBot activity line and browser (activity_line.py, herdr_browser.py, openbot_browser_cli.py), and the
 # reply fallback from the agent's own transcript (transcript_reply.py), and files an agent hands back
 # through OpenBot (agent_files.py).
