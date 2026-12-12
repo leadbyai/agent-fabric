@@ -468,6 +468,12 @@ class WaitExpired(RuntimeError):
     """A queued message that was never submitted: the chat says so plainly, as a message."""
 
 
+class MidTurnQuestion(Exception):
+    """The agent asked a question during a submitted request's turn, in a chat that may answer it: the
+    run ends with the question (OpenBot keeps the chat's next message out until it ends). The request was
+    submitted once; its reply comes back with the answer (docs/answer-questions.md)."""
+
+
 class QuestionShown(WaitExpired):
     """Answering is on and the pane waits on a question: the run ends at once with the question instead
     of holding (OpenBot keeps a chat's next message out until this run ends). Nothing was submitted."""
@@ -567,10 +573,12 @@ def offer_seconds() -> float:
     return float(max(QUESTION_HOLD_SECONDS, 60))
 
 
-def remember_offer(session: str, pane_id: str, thread: str, question) -> None:
+def remember_offer(session: str, pane_id: str, thread: str, question, origin: dict | None = None) -> None:
+    """`origin`: for a question asked during a submitted request's turn, that request's marker id and the
+    agent session it went to, so the answering run can return that request's reply."""
     with OFFERS_GUARD:
         offers = OFFERS.setdefault((session, pane_id), {})
-        offers[thread] = {"question": question, "until": time.monotonic() + offer_seconds()}
+        offers[thread] = {"question": question, "until": time.monotonic() + offer_seconds(), "origin": origin}
         while len(offers) > 32:
             offers.pop(next(iter(offers)))
 
@@ -584,6 +592,12 @@ def current_offer(session: str, pane_id: str, thread: str):
             OFFERS[(session, pane_id)].pop(thread, None)
             return None
         return offer["question"]
+
+
+def offer_origin(session: str, pane_id: str, thread: str) -> dict | None:
+    with OFFERS_GUARD:
+        offer = OFFERS.get((session, pane_id), {}).get(thread)
+        return offer.get("origin") if offer and time.monotonic() < offer["until"] else None
 
 
 def drop_offers(session: str, pane_id: str) -> None:
@@ -993,6 +1007,21 @@ def prepare_outbox(marker_id: str, workdir: str, *, dynamic: bool = False) -> Pa
     return private_marker_directory(root, ".openbot-outbox", marker_id)
 
 
+def existing_outbox(marker_id: str, workdir: str, *, dynamic: bool = False) -> Path | None:
+    """The outbox prepare_outbox() made for `marker_id`, found again without creating anything: a real
+    directory (no symlink) named exactly for that marker, or None."""
+    if not re.fullmatch(r"[A-F0-9]{16}", marker_id or ""):
+        return None
+    try:
+        parent = agent_workdir(workdir, dynamic=dynamic) / ".openbot-outbox"
+    except (ValueError, OSError):
+        return None
+    folder = parent / marker_id
+    if parent.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        return None
+    return folder
+
+
 def route_media_directory(route: str) -> Path:
     root = agent_workdir(MEDIA_ROOT, dynamic=True).resolve(strict=True)
     route_id = hashlib.sha256(route.encode("utf-8")).hexdigest()
@@ -1380,6 +1409,11 @@ class Handler(BaseHTTPRequestHandler):
     client_deadline: float | None = None  # monotonic end of a client key's run
     # Set by post() on routes where questions may be answered: {"thread", "eligible", "why"}.
     answer_ctx: dict | None = None
+    # The submitted request's outbox as passed to prepare_outbox ({"workdir", "dynamic"}), or None.
+    outbox_origin: dict | None = None
+    answer_body: dict | None = None         # the answering request's body (its send_file offer)
+    answer_request_key: str | None = None   # the answering request's ledger key
+    answer_outgoing: list = []              # files its reply carries (send_file)
 
     def client_capped(self, deadline: float) -> float:
         return deadline if self.client_deadline is None else min(deadline, self.client_deadline)
@@ -1822,6 +1856,56 @@ class Handler(BaseHTTPRequestHandler):
                     not ("timed out waiting for agent status" in message or
                          isinstance(timeout_error, subprocess.TimeoutExpired))):
                 raise timeout_error
+        return self.await_reply(session, pane_id, marker_id, initial_agent=initial_agent,
+                                terminal_id=terminal_id, session_id=session_id,
+                                extend_working=extend_working, active_deadline=active_deadline)
+
+    def attach_outbox(self, response: str, outbox: Path | None, body: dict, request_key: str) -> tuple[str, list]:
+        """The reply with the files the agent left in `outbox` (one request's own folder): send_file calls
+        on OpenBot 1.2+ when this request offers it, pictures inline for a client key, else inline
+        pictures plus OpenBot's file hand-back. (reply, files for send_file)."""
+        outgoing: list = []
+        if outbox is not None and self.offers_send_file(body):
+            # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
+            # A folder the agent removed or replaced is said in the reply, never raised: the reply
+            # itself must still reach the person and the ledger.
+            try:
+                response, outgoing = agent_files.collect_for_send_file(
+                    response, outbox,
+                    log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.log_message("Reply files failed: %s", type(exc).__name__)
+                response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
+        elif outbox is not None and self.client is not None:
+            # A client key's reply: pictures inline only; files never go to OpenBot with its key.
+            response = persist_reply_images(response, outbox)
+        elif outbox is not None:
+            response = persist_reply_images(response, outbox)
+            forwarded = body.get("forwardedProps")
+            response = agent_files.deliver_files(
+                response, outbox,
+                url=agent_files.files_url(herdr_browser.callback_url()),
+                credential=self.headers.get("Authorization"),
+                assertion=forwarded.get("openbotRun") if isinstance(forwarded, dict) else None,
+                log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"),
+                record=(lambda file: LEDGER.record_file(request_key, file.name, file.size, file.mime_type,
+                                                        file.sha256, file.attachment_id))
+                if LEDGER and request_key else None,
+            )
+        return response, outgoing
+
+    def await_reply(self, session: str, pane_id: str, marker_id: str, *, initial_agent: dict,
+                    terminal_id, session_id, extend_working: bool, active_deadline: float) -> str:
+        """The reply to the request marked `marker_id`, once its turn has ended (marker first, then the
+        agent's transcript, scoped to that request's turn). Used right after a submission, and by a run
+        that answered a question the agent asked during that request's turn (MidTurnQuestion).
+
+        Sets self.reply_source to "marker", "transcript" or "transcript_unmarked" for the reply it returns."""
+        self.reply_source = "marker"
+
+        def native_session(agent: dict):
+            identity = agent.get("agent_session")
+            return identity.get("value") if isinstance(identity, dict) else None
 
         # Herdr cannot read recent history from an active Claude pane. A CLI
         # wait timeout does not mean the turn stopped. Only start the shorter
@@ -1869,7 +1953,12 @@ class Handler(BaseHTTPRequestHandler):
                     reply, self.reply_source = finished
                     return reply
             if state == "blocked":
-                # A question mid-turn: the turn resumes once it is answered on the agent's own screen.
+                # A question mid-turn. Where this chat may answer it (and it can be shown whole), the run
+                # ends with the question, so the chat's answer can come in; else it holds as before and
+                # resumes once the question is answered on the agent's own screen.
+                asked = self.mid_turn_question(session, pane_id, agent, marker_id, session_id, terminal_id)
+                if asked:
+                    raise MidTurnQuestion(asked)
                 if QUESTION_HOLD_SECONDS <= 0:
                     raise RuntimeError(f"Agent {pane_id} needs an approval or answer in Herdr")
                 now = time.monotonic()
@@ -1992,6 +2081,32 @@ class Handler(BaseHTTPRequestHandler):
         remember_offer(session, pane_id, self.answer_ctx["thread"], question)
         return question_answer.held_line(title, question)
 
+    def mid_turn_question(self, session: str, pane_id: str, agent: dict, marker_id: str,
+                          session_id, terminal_id) -> str | None:
+        """The reply that ends a submitted run whose agent is asking a question mid-turn, or None to hold
+        as before. Only in a chat that may answer, and only for a dialog it can answer: shown whole (no
+        problem()) with at least one option the chat may choose. The offer remembers the request's
+        marker, so the answering run returns this request's reply."""
+        ctx = self.answer_ctx
+        if not (ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude"):
+            return None
+        screen = pane_screen(session, pane_id)
+        question = question_answer.parse(screen) if screen else None
+        if question is None or question_answer.problem(question):
+            return None
+        if not any(option.answerable for option in question.options) and question.free_text_option is None:
+            return None  # only options that keep a permission: it is answered on its own screen
+        remember_offer(session, pane_id, ctx["thread"], question,
+                       {"marker": marker_id, "session_id": session_id, "terminal_id": terminal_id,
+                        "outbox": self.outbox_origin})
+        title = agent_title(agent, pane_id)
+        hint = question_answer.reply_hint(question)
+        return (f"{title} needs an answer before it can finish your message.\n\n"
+                + question_answer.held_line(title, question)
+                + f"\n\n{hint[0].upper()}{hint[1:]}. Its reply to your message comes back with your answer. "
+                f"If you answer on its own screen instead, that reply won't come to this chat: it stays on "
+                f"{title}'s own screen, and in its live session where one is set up.")
+
     def question_instead(self, session: str, pane_id: str, agent: dict) -> str | None:
         """When this chat may answer and has not yet been shown the pane's current question: remember
         that it is shown now and return the reply that ends the run with it (nothing is submitted).
@@ -2077,6 +2192,7 @@ class Handler(BaseHTTPRequestHandler):
         ANSWERED_RUNS.append(replay)
         try:
             self.start_stream(thread_id, run_id)
+            self.answer_request_key, self.answer_outgoing = request_key, []
             reply = self.run_answer(session, pane_id, agent, title, user_text, offer)
         except (BrokenPipeError, ConnectionResetError):
             if LEDGER:
@@ -2086,10 +2202,12 @@ class Handler(BaseHTTPRequestHandler):
             if LEDGER:
                 LEDGER.uncertain(request_key)
             raise
+        outgoing = self.answer_outgoing
         if LEDGER:
-            LEDGER.finish(request_key, reply, "answer")
+            # As for any reply: a replay gets the text only, so the row says which files went with it.
+            LEDGER.finish(request_key, reply + agent_files.replay_note([item.name for item in outgoing]), "answer")
         try:
-            self.send_reply(msg_id, thread_id, run_id, reply)
+            self.send_reply(msg_id, thread_id, run_id, reply, outgoing)
         except (BrokenPipeError, ConnectionResetError):
             pass
         return True
@@ -2132,6 +2250,7 @@ class Handler(BaseHTTPRequestHandler):
                             "Answer it on its own screen.")
                 return ("Not answered yet: check the question first. Nothing was typed.\n\n"
                         + self.show_question(session, pane_id, title, shown))
+            origin = offer_origin(session, pane_id, ctx["thread"])  # a question asked mid-turn, or None
             found = question_answer.match(offer, user_text)
             refusal = self.answer_refusal(title, offer, found)
             if refusal is not None:
@@ -2167,12 +2286,49 @@ class Handler(BaseHTTPRequestHandler):
                 reply = f"Answered with your own words ({len(words)} characters)."
             else:
                 reply = f"Answered: {question_answer.display_label(option)}"
+            if origin:
+                # The question came during an earlier request's turn: its reply is this run's reply.
+                return (reply.rstrip(".") + ".\n\n"
+                        + self.original_reply(session, pane_id, current, origin, title))
             reply += "\n\nSend your earlier message again if it still applies."
             if after is not None:
                 reply += f"\n\n{title} has another question: " + self.show_question(session, pane_id, title, after)
             return reply
         finally:
             lock.release()
+
+    def original_reply(self, session: str, pane_id: str, agent: dict, origin: dict, title: str) -> str:
+        """After answering a question asked mid-turn: the reply to the request that turn belongs to, read
+        as that request's own run would (its marker first, then its turn in the agent's transcript, with
+        the same settle and "unknown means wait" rules). Another question on the way ends this run the
+        same way, with the same request carried forward in the new offer."""
+        extend_working = RECOVERY_SECONDS > 0 and ACTIVE_WAIT_SECONDS > 0
+        where = origin.get("outbox")
+        # A further question carries the same request (and its outbox) forward in the new offer.
+        self.outbox_origin = where
+        try:
+            reply = self.await_reply(session, pane_id, origin["marker"], initial_agent=agent,
+                                     terminal_id=origin.get("terminal_id"), session_id=origin.get("session_id"),
+                                     extend_working=extend_working,
+                                     active_deadline=time.monotonic() + ACTIVE_WAIT_SECONDS)
+        except MidTurnQuestion as asked:
+            return str(asked)
+        except (RuntimeError, OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+            self.log_message("answer run: original reply not fetched pane=%s/%s pilot=%s reason=%s", session,
+                             pane_id, origin["marker"], type(exc).__name__)
+            return f"{title}'s reply to your earlier message couldn't be fetched here: {exc}"
+        # That request's files, from that request's own outbox and no other, attached exactly as its own
+        # run would have (send_file when this request offers it, else inline pictures and hand-back).
+        outbox = existing_outbox(origin["marker"], where["workdir"], dynamic=where["dynamic"]) if where else None
+        if outbox is None:
+            return reply
+        try:
+            reply, self.answer_outgoing = self.attach_outbox(reply, outbox, self.answer_body or {},
+                                                             self.answer_request_key or "")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.log_message("answer run: reply files failed pilot=%s reason=%s", origin["marker"], type(exc).__name__)
+            reply = reply.rstrip() + "\n\nNot attached: the files could not be read."
+        return reply
 
     @staticmethod
     def answer_refusal(title: str, question, found) -> str | None:
@@ -2558,6 +2714,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.start_stream(thread_id, run_id)
                 self.send_reply(msg_id, thread_id, run_id, shown_before)
                 return
+            self.answer_body = body
             if self.try_answer(session, pane_id, agent, user_text, attachments, thread_id, run_id, msg_id,
                                request_key, input_digest):
                 return
@@ -2767,6 +2924,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 outbox = prepare_outbox(marker_id, workdir, dynamic=dynamic)
+                # Where this request's files go, exactly as prepared: a mid-turn question's answering run
+                # attaches the files from this folder, and no other (MidTurnQuestion).
+                self.outbox_origin = {"workdir": workdir, "dynamic": dynamic}
             except (ValueError, OSError) as exc:
                 # Reply images are optional, even when this agent cannot host files.
                 outbox = None
@@ -2852,34 +3012,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
-            outgoing: list = []
-            if outbox is not None and self.offers_send_file(body):
-                # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
-                # A folder the agent removed or replaced is said in the reply, never raised: the reply
-                # itself must still reach the person and the ledger.
-                try:
-                    response, outgoing = agent_files.collect_for_send_file(
-                        response, outbox,
-                        log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
-                except (OSError, RuntimeError, ValueError) as exc:
-                    self.log_message("Reply files failed: %s", type(exc).__name__)
-                    response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
-            elif outbox is not None and self.client is not None:
-                # A client key's reply: pictures inline only; files never go to OpenBot with its key.
-                response = persist_reply_images(response, outbox)
-            elif outbox is not None:
-                response = persist_reply_images(response, outbox)
-                forwarded = body.get("forwardedProps")
-                response = agent_files.deliver_files(
-                    response, outbox,
-                    url=agent_files.files_url(herdr_browser.callback_url()),
-                    credential=self.headers.get("Authorization"),
-                    assertion=forwarded.get("openbotRun") if isinstance(forwarded, dict) else None,
-                    log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"),
-                    record=(lambda file: LEDGER.record_file(request_key, file.name, file.size, file.mime_type,
-                                                            file.sha256, file.attachment_id))
-                    if LEDGER and request_key else None,
-                )
+            response, outgoing = self.attach_outbox(response, outbox, body, request_key)
             source = getattr(self, "reply_source", "marker")
             if source != "marker":
                 self.log_message("reply_source=%s request=%s pilot=%s", source, request_key[:12], marker_id)
@@ -2888,6 +3021,21 @@ class Handler(BaseHTTPRequestHandler):
                 LEDGER.finish(request_key, response + agent_files.replay_note([item.name for item in outgoing]), source)
                 ledger_reserved = False
             self.send_reply(msg_id, thread_id, run_id, response, outgoing)
+        except MidTurnQuestion as exc:
+            # Submitted once; the run ends with the question so the chat's answer can come in. The row is
+            # finished with this reply (source "question"): a retried run replays it, nothing is resent.
+            reply = str(exc)
+            if ledger_reserved and LEDGER:
+                LEDGER.finish(request_key, reply, "question")
+                ledger_reserved = False
+            elif not LEDGER and self.answer_ctx:
+                SHOWN_RUNS[(session, pane_id, self.answer_ctx["thread"], run_id)] = reply
+            self.log_message("question mid-turn pane=%s/%s request=%s pilot=%s submitted=yes", session, pane_id,
+                             request_key[:12] if request_key else "-", marker_id)
+            try:
+                self.send_reply(msg_id, thread_id, run_id, reply)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         except QuestionShown as exc:
             # Not a failure: the run ends with the question, and the message was not submitted.
             reply = str(exc)

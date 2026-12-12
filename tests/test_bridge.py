@@ -2617,6 +2617,8 @@ class AnswerQuestionTests(BridgeTests):
         self.agent["agent_status"] = "blocked"
         self.dialog = FakeDialog(self.QUESTION_SCREEN)
         self.typed = []
+        self.next_dialogs = []
+        self.pending_reply = None
         base = self.fake_command
 
         def herdr(*args, session=None, **kwargs):
@@ -2628,7 +2630,12 @@ class AnswerQuestionTests(BridgeTests):
                 self.typed.append(args)
                 self.dialog.keys(*args[3:])
                 if self.dialog.closed:
-                    self.agent["agent_status"] = "idle"  # the agent carries on (and settles, for the test)
+                    if self.next_dialogs:
+                        self.dialog = self.FakeDialog(self.next_dialogs.pop(0))  # it asks again
+                    else:
+                        self.agent["agent_status"] = "idle"  # the agent carries on (and settles, for the test)
+                        if self.pending_reply is not None:   # the turn the question interrupted ends now
+                            self.replies[("Main", "wA:p1")], self.pending_reply = self.pending_reply, None
                 return "{}"
             if args[:2] == ("pane", "send-text"):
                 self.typed.append(args)
@@ -2901,6 +2908,285 @@ class AnswerQuestionTests(BridgeTests):
         self.assertTrue(reply.startswith("Not answered: Demo's question changed before your answer. Nothing was typed."))
         self.assertIn("Answer it on its own screen", reply)
         self.assertEqual(self.typed, [])
+
+    # ---------------------------------------------------------------- questions asked mid-turn
+
+    def asks_mid_turn(self, screen=None):
+        """The next prompt starts a turn that stops on a question: its marked reply comes only once the
+        question is answered (on the pane, by the keys the gateway sends, or by the test)."""
+        self.agent["agent_status"] = "idle"
+        self.dialog.closed = True
+        screen = screen or self.QUESTION_SCREEN
+        base = self.bridge.command
+
+        def herdr(*args, **kwargs):
+            out = base(*args, **kwargs)
+            if args[:2] == ("agent", "prompt"):
+                self.pending_reply = self.replies.pop(("Main", "wA:p1"))
+                self.dialog = self.FakeDialog(screen)
+                self.agent["agent_status"] = "blocked"
+            return out
+
+        self.bridge.command = herdr
+
+    def marker(self):
+        return re.search(r"OPENBOT_BEGIN_([A-F0-9]{16})", self.prompts[-1][2]).group(1)
+
+    MID_TURN = "Demo needs an answer before it can finish your message."
+
+    def test_mid_turn_question_ends_the_run_with_the_question(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "midturn.sqlite3"))
+        self.asks_mid_turn()
+        started = time.monotonic()
+        status, body = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        self.assertLess(time.monotonic() - started, 2.0)
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith(self.MID_TURN + "\n\nDemo is asking (reply 1, 2, 3 or 5"), reply)
+        self.assertIn("\n2) All at once\n   Every assistant gets it today.\n", reply)
+        self.assertIn('\n\nReply 1, 2, 3 or 5 to answer or "answer: <your words>". ', reply)
+        self.assertIn("If you answer on its own screen instead, that reply won't come to this chat", reply)
+        self.assertEqual(len(self.prompts), 1)   # submitted once
+        self.assertEqual(self.events(body)[-1]["type"], "RUN_FINISHED")
+        origin = self.bridge.offer_origin("Main", "wA:p1", "t1")
+        self.assertEqual(origin["marker"], self.marker())
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "midturn.sqlite3")) as db:
+            rows = db.execute("SELECT state, reply, reply_source FROM requests").fetchall()
+        self.assertEqual(rows, [("finished", reply, "question")])
+        # A retried original run replays that reply; nothing is sent again.
+        status, body = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        self.assertEqual(self.reply_text(body), reply)
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_mid_turn_answer_returns_the_original_reply(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "midturn2.sqlite3"))
+        self.asks_mid_turn()
+        status, first = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        original = self.reply_text(first)
+        status, body = self.post(self.chat("2", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: All at once.\n\nReply from Main/wA:p1")
+        self.assertEqual([a[3:] for a in self.typed], [("Down",), ("Enter",)])
+        self.assertEqual(len(self.prompts), 1)   # the answer was typed into the dialog, never prompted
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "midturn2.sqlite3")) as db:
+            rows = sorted(db.execute("SELECT marker, reply, reply_source FROM requests").fetchall())
+        self.assertIn(("answer", "Answered: All at once.\n\nReply from Main/wA:p1", "answer"), rows)
+        self.assertIn((self.marker(), original, "question"), rows)   # the original row is never re-finished
+
+    def test_mid_turn_answer_falls_back_to_the_original_turn_in_the_transcript(self):
+        self.bridge.RECOVERY_SECONDS = 1
+        self.asks_mid_turn()
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        original = self.marker()
+        asked = []
+
+        def from_transcript(handler, session, pane_id, marker_id, herdr_session_id, idle, settled=False):
+            asked.append(marker_id)
+            return ("Reply from the transcript", "transcript") if idle else None
+
+        self.pending_reply = "no marker on screen"   # the screen never shows the marked reply
+        with patch.object(self.bridge.Handler, "transcript_fallback", from_transcript):
+            status, body = self.post(self.chat("3", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Not yet.\n\nReply from the transcript")
+        self.assertTrue(asked)
+        self.assertEqual(set(asked), {original})   # scoped to the ORIGINAL request's turn
+
+    SEND_FILE = {"name": "send_file", "description": "Send a file", "parameters": {"type": "object"}}
+    PDF = b"%PDF-1.4\n" + b"0" * 2048
+
+    def original_outbox(self):
+        return Path(self.tmp.name) / "demo" / ".openbot-outbox" / self.marker()
+
+    def save_files_and_decoys(self):
+        """The agent saves its answer files in the ORIGINAL request's outbox; other markers' folders hold
+        decoys that must never be read."""
+        outbox = self.original_outbox()
+        self.assertTrue(outbox.is_dir())
+        (outbox / "report.pdf").write_bytes(self.PDF)
+        (outbox / "chart.png").write_bytes(ONE_PIXEL_PNG)
+        other = outbox.parent / "0123456789ABCDEF"
+        other.mkdir(mode=0o700)
+        (other / "decoy.pdf").write_bytes(b"%PDF-1.4\ndecoy")
+        (other / "decoy.png").write_bytes(ONE_PIXEL_PNG)
+        return sorted(p.name for p in outbox.parent.iterdir())
+
+    def test_mid_turn_files_come_back_with_the_answer_via_send_file(self):
+        self.bridge.LEDGER = self.bridge.RequestLedger(str(Path(self.tmp.name) / "files.sqlite3"))
+        self.asks_mid_turn()
+        self.post(self.chat("Make the report, and ask me PDF or Word", "r-orig"))
+        folders = self.save_files_and_decoys()
+        answer = {**self.chat("2", "r-answer"), "tools": [self.SEND_FILE]}
+        status, body = self.post(answer)
+        events = self.sse_events(body)
+        names = sorted(json.loads(e["delta"])["name"] for e in events if e["type"] == "TOOL_CALL_ARGS")
+        self.assertEqual(names, ["chart.png", "report.pdf"])           # the original request's files only
+        self.assertNotIn("decoy", body)
+        self.assertTrue(self.reply_text(body).startswith("Answered: All at once.\n\nReply from Main/wA:p1"))
+        self.assertEqual(sorted(p.name for p in self.original_outbox().parent.iterdir()), folders)  # no new outbox
+        import contextlib
+        import sqlite3
+        with contextlib.closing(sqlite3.connect(Path(self.tmp.name) / "files.sqlite3")) as db:
+            (row,) = db.execute("SELECT reply FROM requests WHERE reply_source='answer'").fetchall()
+        self.assertIn("report.pdf", row[0])                            # the replay note names the files
+
+    def test_mid_turn_files_come_back_with_the_answer_on_the_legacy_path(self):
+        sent = []
+
+        def fake_upload(url, credential, assertion, name, data):
+            sent.append((assertion, name, len(data)))
+            return {"id": "0b0f8a6e-3c1d-4e2f-9a8b-7c6d5e4f3a2b", "mimeType": "application/pdf"}
+
+        self.asks_mid_turn()
+        self.post(self.chat("Make the report, and ask me PDF or Word", "r-orig"))
+        self.save_files_and_decoys()
+        answer = {**self.chat("2", "r-answer"), "forwardedProps": {"openbotRun": "answer-run"}}
+        with patch.object(self.bridge.agent_files, "upload", fake_upload), \
+                patch.object(self.bridge.herdr_browser, "callback_url",
+                             lambda: "http://127.0.0.1:3001/api/agent-fabric/browser"):
+            status, body = self.post(answer)
+        self.assertEqual(sent, [("answer-run", "report.pdf", len(self.PDF))])   # the answer request's run
+        self.assertIn("data:image/png;base64,", body)                   # chart.png inline, as before
+        self.assertIn("[report.pdf](/api/attachments/0b0f8a6e-3c1d-4e2f-9a8b-7c6d5e4f3a2b", body)
+        self.assertNotIn("decoy", body)
+        self.assertEqual(self.sse_events(body)[-1]["type"], "RUN_FINISHED")
+
+    def test_no_other_outbox_is_ever_read(self):
+        # Without files in its own outbox, the answer run attaches nothing, whatever other folders hold.
+        self.asks_mid_turn()
+        self.post(self.chat("Make the report", "r-orig"))
+        outbox = self.original_outbox()
+        other = outbox.parent / "FEDCBA9876543210"
+        other.mkdir(mode=0o700)
+        (other / "decoy.pdf").write_bytes(b"%PDF-1.4\ndecoy")
+        (other / "decoy.png").write_bytes(ONE_PIXEL_PNG)
+        opened = []
+        real = self.bridge.existing_outbox
+
+        def watched(marker_id, workdir, *, dynamic=False):
+            opened.append(marker_id)
+            return real(marker_id, workdir, dynamic=dynamic)
+
+        with patch.object(self.bridge, "existing_outbox", watched):
+            status, body = self.post({**self.chat("2", "r-answer"), "tools": [self.SEND_FILE]})
+        self.assertEqual(opened, [self.marker()])
+        self.assertEqual(self.reply_text(body), "Answered: All at once.\n\nReply from Main/wA:p1")
+        self.assertNotIn("TOOL_CALL_ARGS", body)
+        self.assertNotIn("decoy", body)
+        self.assertNotIn("data:image", body)
+
+    def test_existing_outbox_finds_only_that_markers_real_folder(self):
+        root = Path(self.tmp.name) / "demo"
+        (root / ".openbot-outbox" / "AAAAAAAAAAAAAAAA").mkdir(parents=True)
+        (root / ".openbot-outbox" / "BBBBBBBBBBBBBBBB").symlink_to(root / ".openbot-outbox" / "AAAAAAAAAAAAAAAA")
+        found = self.bridge.existing_outbox("AAAAAAAAAAAAAAAA", str(root), dynamic=True)
+        self.assertEqual(found, root / ".openbot-outbox" / "AAAAAAAAAAAAAAAA")
+        for marker in ("BBBBBBBBBBBBBBBB", "CCCCCCCCCCCCCCCC", "../demo", "", "aaaaaaaaaaaaaaaa"):
+            with self.subTest(marker=marker):
+                self.assertIsNone(self.bridge.existing_outbox(marker, str(root), dynamic=True))
+
+    def test_mid_turn_own_words_return_the_original_reply(self):
+        self.asks_mid_turn()
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        status, body = self.post(self.chat("answer: start with the test assistant", "r-words"))
+        self.assertEqual(self.reply_text(body),
+                         "Answered with your own words (29 characters).\n\nReply from Main/wA:p1")
+
+    def test_chained_question_ends_the_answer_run_the_same_way(self):
+        self.asks_mid_turn()
+        self.next_dialogs = [self.PERMISSION_SCREEN]
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        marker = self.marker()
+        status, body = self.post(self.chat("2", "r-answer"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Answered: All at once.\n\n" + self.MID_TURN), reply)
+        self.assertIn("Do you want to proceed?", reply)
+        self.assertIn("(reply 1 or 3 to answer)", reply)
+        origin = self.bridge.offer_origin("Main", "wA:p1", "t1")
+        self.assertEqual(origin["marker"], marker)                              # carried forward
+        self.assertEqual(origin["outbox"], {"workdir": str(Path(self.tmp.name) / "demo"), "dynamic": True})
+        (Path(self.tmp.name) / "demo" / ".openbot-outbox" / marker / "report.pdf").write_bytes(self.PDF)
+        status, body = self.post({**self.chat("1", "r-answer-2"), "tools": [self.SEND_FILE]})
+        self.assertEqual(self.reply_text(body), "Answered: Yes.\n\nReply from Main/wA:p1")
+        names = [json.loads(e["delta"])["name"] for e in self.sse_events(body) if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual(names, ["report.pdf"])                                 # the outbox came forward too
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_a_non_matching_message_after_a_mid_turn_question_is_held(self):
+        self.asks_mid_turn()
+        self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        later, result = self.in_background(self.chat("and the logs too", "r-later"))
+        time.sleep(0.3)
+        self.assertTrue(later.is_alive())
+        self.assertEqual(self.typed, [])
+        self.dialog.closed = True                     # answered on its own screen
+        self.agent["agent_status"] = "idle"
+        self.replies.pop(("Main", "wA:p1"), None)
+        later.join(timeout=8)
+        self.assertEqual(len(self.prompts), 2)
+
+    def test_answered_on_its_own_screen_instead(self):
+        # The original run already ended with the question; the gateway sends nothing more for it. A later
+        # matching reply finds no question and types nothing.
+        self.asks_mid_turn()
+        status, first = self.post(self.chat("Please roll out the reply checks", "r-orig"))
+        self.assertIn("If you answer on its own screen instead", self.reply_text(first))
+        self.dialog.closed = True
+        self.agent["agent_status"] = "idle"
+        self.replies[("Main", "wA:p1")], self.pending_reply = self.pending_reply, None
+        status, body = self.post(self.chat("2", "r-late"))
+        self.assertEqual(self.reply_text(body), "Not answered: Demo is no longer waiting on a question. Nothing was typed.")
+        self.assertEqual(self.typed, [])
+
+    def hold_mid_turn(self, screen=None, token=None, group=False):
+        """A mid-turn question that must be held as before: the run waits and gets the reply once it
+        is answered on the agent's own screen."""
+        self.asks_mid_turn(screen)
+
+        def answered_on_its_own_screen():
+            deadline = time.monotonic() + 3
+            while self.pending_reply is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.3)
+            self.dialog.closed = True
+            self.agent["agent_status"] = "idle"
+            self.replies[("Main", "wA:p1")], self.pending_reply = self.pending_reply, None
+
+        helper = threading.Thread(target=answered_on_its_own_screen)
+        helper.start()
+        try:
+            status, body = self.post(self.chat("Please roll out the reply checks", "r-held-mid", group=group), token)
+        finally:
+            helper.join(timeout=5)
+        self.assertEqual(self.reply_text(body), "Reply from Main/wA:p1")
+        self.assertTrue(any(e.get("name") == "agent-fabric.progress" and e["value"].get("state") == "held"
+                            for e in self.events(body)))
+        self.assertNotIn("needs an answer", body)
+        self.assertEqual(self.typed, [])
+
+    def test_mid_turn_hold_unchanged_when_switch_off(self):
+        self.bridge.ANSWER_QUESTIONS = False
+        self.hold_mid_turn()
+
+    def test_mid_turn_hold_unchanged_when_route_not_listed(self):
+        self.bridge.ANSWER_ROUTES = frozenset({("Main", "w3:p1")})
+        self.hold_mid_turn()
+
+    def test_mid_turn_hold_unchanged_in_a_group_chat(self):
+        self.hold_mid_turn(group=True)
+
+    def test_mid_turn_hold_unchanged_for_a_persist_only_dialog(self):
+        persist_only = (self.PERMISSION_SCREEN
+                        .replace("❯ 1. Yes", "❯ 1. Yes, and don't ask again for this tool in this project")
+                        .replace("3. No, and tell Claude what to do differently (esc)", "3. Yes, for this session"))
+        q = self.bridge.question_answer.parse(persist_only)
+        self.assertTrue(all(o.persistent for o in q.options))
+        self.hold_mid_turn(persist_only)
+
+    def test_mid_turn_hold_unchanged_for_a_cut_dialog(self):
+        from test_question_answer import long_command_dialog
+        self.hold_mid_turn(long_command_dialog(top_on_screen=False))
 
     # ---------------------------------------------------------------- live-captured dialogs
 

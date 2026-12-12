@@ -105,7 +105,7 @@ class RequestLedger:
             return dict(row) if row else None
 
     def finish(self, key: str, reply: str, source: str = "marker") -> None:
-        if source not in ("marker", "transcript", "transcript_unmarked", "answer"):
+        if source not in ("marker", "transcript", "transcript_unmarked", "answer", "question"):
             raise ValueError("Unknown reply source")
         with self._open() as connection:
             connection.execute("""
