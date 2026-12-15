@@ -1180,7 +1180,7 @@ def strip_tui_frame(text: str) -> str:
     """Remove a full-screen TUI's right-hand frame (│ ┃ ║) and its indent from a scraped reply.
 
     Hermes's TUI draws each reply inside a panel; reading the pane picks up the panel's right
-    border on every line (Derek, 11-28: "pipes at the end of every line"). Only when most lines
+    border on every line. Only when most lines
     carry the border is it treated as a frame, so a reply that merely ends a line with │ is kept.
     """
     lines = text.split("\n")
