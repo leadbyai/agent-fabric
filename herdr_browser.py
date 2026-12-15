@@ -19,6 +19,10 @@ Per turn:
 
 On only when `OPENBOT_BROWSER_CALLBACK_URL` names OpenBot's browser route, e.g.
 `https://bot.example.com/api/agent-fabric/browser`. OpenBot's signed run lasts 10 minutes.
+
+Acting (snapshot, click, type, key, scroll) is offered only with `OPENBOT_BROWSER_ACT=1`, and OpenBot
+still decides per Bot and per site (openbot-custom `docs/BROWSER_ACT.md`). This side never sends
+`submit` and never presses Enter: publishing is left to the person, in the Computer panel.
 """
 from __future__ import annotations
 
@@ -44,6 +48,8 @@ PNG = b"\x89PNG\r\n\x1a\n"
 # Sent on every call to OpenBot. Some edge proxies refuse urllib's default
 # "Python-urllib/x.y" signature before the request reaches OpenBot.
 USER_AGENT = "agent-fabric-openbot-browser/0.7.0"
+ACTING = ("snapshot", "click", "type", "key", "scroll")
+MAX_TEXT = 20_000
 
 
 @dataclass
@@ -160,6 +166,9 @@ def call(key: str, body: object) -> tuple[int, dict]:
         return _post(turn, {"action": "navigate", "url": url})
     if action == "read":
         return _post(turn, {"action": "read"})
+    if action in ACTING and acting_enabled():
+        payload, problem = _acting_payload(action, body)
+        return (400, {"error": problem}) if problem else _post(turn, payload)
     if action != "screenshot":
         return 400, {"error": "Use navigate, read or screenshot."}
     with turn.lock:
@@ -182,6 +191,54 @@ def call(key: str, body: object) -> tuple[int, dict]:
         return 200, {"saved": path.name, "url": result.get("url")}
 
 
+def acting_enabled() -> bool:
+    return os.environ.get("OPENBOT_BROWSER_ACT", "").strip() == "1"
+
+
+def _whole(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _acting_payload(action: str, body: dict) -> tuple[dict, str | None]:
+    """The exact fields OpenBot accepts for an acting call, or a problem to tell the agent."""
+    allowed = {
+        "snapshot": set(),
+        "click": {"ref", "snapshotId"},
+        "type": {"ref", "snapshotId", "text"},
+        "key": {"key", "ref", "snapshotId"},
+        "scroll": {"deltaY"},
+    }[action]
+    extra = set(body) - allowed - {"action"}
+    if extra:
+        # `submit` lands here: Enter after typing is the person's to press.
+        return {}, f"{action} does not take {', '.join(sorted(extra))}."
+    ref, snapshot_id = body.get("ref"), body.get("snapshotId")
+    if action in ("click", "type") and ref is None:
+        return {}, f"{action} needs a ref and snapshotId from the latest snapshot."
+    if (ref is None) != (snapshot_id is None):
+        return {}, "Send ref and snapshotId together."
+    if ref is not None and (not isinstance(ref, str) or not 1 <= len(ref) <= 64 or not _whole(snapshot_id)):
+        return {}, "ref must be text and snapshotId a whole number, as the snapshot gave them."
+    payload: dict = {"action": action}
+    if ref is not None:
+        payload.update(ref=ref, snapshotId=snapshot_id)
+    if action == "type":
+        text = body.get("text")
+        if not isinstance(text, str) or len(text) > MAX_TEXT:
+            return {}, f"type needs text of at most {MAX_TEXT} characters."
+        payload["text"] = text
+    if action == "key":
+        key = body.get("key")
+        if not isinstance(key, str) or not 1 <= len(key) <= 40:
+            return {}, "key needs a key name such as Tab or Escape."
+        payload["key"] = key
+    if action == "scroll" and "deltaY" in body:
+        if not _whole(body["deltaY"]) or abs(body["deltaY"]) > 20_000:
+            return {}, "deltaY must be a whole number of pixels."
+        payload["deltaY"] = body["deltaY"]
+    return payload, None
+
+
 def prompt_hint(turn_file: Path, shown_path: str, cli: Path) -> str:
     """What the agent is told. `shown_path` is the turn file as the agent should type it."""
     command = f"python3 {cli} {shown_path}"
@@ -191,4 +248,14 @@ def prompt_hint(turn_file: Path, shown_path: str, cli: Path) -> str:
         f"`{command} navigate <url>` opens a page and prints its text, "
         f"`{command} read` prints the current page, and "
         f"`{command} screenshot` captures it and attaches the picture to your reply automatically. "
+    ) + (_acting_hint(command) if acting_enabled() else "")
+
+
+def _acting_hint(command: str) -> str:
+    return (
+        f"Where OpenBot allows it, you can also act: `{command} snapshot` lists the page's controls with refs, "
+        f"`{command} click <ref> <snapshotId>`, `{command} type <ref> <snapshotId> -` (text on standard input), "
+        f"`{command} key <key>` and `{command} scroll <pixels>`. Take a fresh snapshot after each action. "
+        "Never type a password or code, and never press the final Post, Send or Submit: tell the person it is "
+        "ready and they press it in the Computer panel. "
     )
