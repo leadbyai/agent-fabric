@@ -194,9 +194,13 @@ class Acting(unittest.TestCase):
                 {"action": "type", "ref": "e1", "snapshotId": 2, "text": "x" * 20_001},
                 {"action": "key", "key": "Tab", "ref": "e1"},
                 {"action": "drag"},
+                {"action": "key", "key": " "},
+                {"action": "key", "key": "Space", "ref": "e3", "snapshotId": 2},
+                {"action": "key", "key": "Enter"},
+                {"action": "key", "key": "Control+a"},
             )]
         self.assertEqual(ok, [200, 200, 200, 200])
-        self.assertEqual(refused, [400] * 6)
+        self.assertEqual(refused, [400] * 10)
         sent = [body for _, body in self.openbot.calls]
         self.assertEqual(sent[1], {"run": RUN, "action": "type", "ref": "e1", "snapshotId": 2, "text": "Hello"})
         self.assertTrue(all("submit" not in body for body in sent))
@@ -219,7 +223,7 @@ class Acting(unittest.TestCase):
         self.assertEqual(body(["t", "type", "e1", "7", "two", "words"])["text"], "two words")
         self.assertEqual(body(["t", "key", "Tab"]), {"action": "key", "key": "Tab"})
         self.assertEqual(body(["t", "scroll", "-200"]), {"action": "scroll", "deltaY": -200})
-        for bad in (["t", "click", "e3"], ["t", "click", "e3", "x"], ["t", "scroll", "up"], ["t", "drag"], ["t", "read", "x"]):
+        for bad in (["t", "key", "Space"], ["t", "key", "Enter"], ["t", "click", "e3"], ["t", "click", "e3", "x"], ["t", "scroll", "up"], ["t", "drag"], ["t", "read", "x"]):
             self.assertIsNone(body(bad), bad)
         listing = openbot_browser_cli.show("snapshot", {"snapshotId": 7, "url": "https://example.com/", "canAct": True,
                                                        "elements": [{"ref": "e2", "role": "textbox", "name": "Password",
