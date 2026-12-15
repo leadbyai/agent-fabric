@@ -21,7 +21,7 @@ On only when `OPENBOT_BROWSER_CALLBACK_URL` names OpenBot's browser route, e.g.
 `https://bot.example.com/api/agent-fabric/browser`. OpenBot's signed run lasts 10 minutes.
 
 Acting (snapshot, click, type, key, scroll) is offered only with `OPENBOT_BROWSER_ACT=1`, and OpenBot
-still decides per Bot and per site (openbot-custom `docs/BROWSER_ACT.md`). This side never sends
+still decides per Bot and per site, on its own side. This side never sends
 `submit` and never presses Enter: publishing is left to the person, in the Computer panel.
 """
 from __future__ import annotations

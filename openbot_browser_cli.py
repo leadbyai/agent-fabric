@@ -5,7 +5,7 @@
     python3 openbot_browser_cli.py <turn file> read
     python3 openbot_browser_cli.py <turn file> screenshot
 
-Where OpenBot allows the agent to act (docs: openbot-custom BROWSER_ACT.md):
+Where OpenBot allows the agent to act (OpenBot decides per Bot and per site):
 
     python3 openbot_browser_cli.py <turn file> snapshot
     python3 openbot_browser_cli.py <turn file> click <ref> <snapshotId>
