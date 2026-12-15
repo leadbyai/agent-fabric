@@ -50,6 +50,17 @@ PNG = b"\x89PNG\r\n\x1a\n"
 USER_AGENT = "agent-fabric-openbot-browser/0.7.0"
 ACTING = ("snapshot", "click", "type", "key", "scroll")
 MAX_TEXT = 20_000
+# The only keys an agent may press: moving around and deleting. Space and Enter press the focused
+# button, and a shortcut could do anything, so everything else is refused here and by OpenBot.
+ALLOWED_KEYS = {key.lower(): key for key in (
+    "Tab", "Shift+Tab", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+    "PageUp", "PageDown", "Home", "End", "Backspace", "Delete")}
+
+
+def allowed_key(key: object) -> str | None:
+    if not isinstance(key, str):
+        return None
+    return ALLOWED_KEYS.get("+".join(part.strip() for part in key.strip().split("+")).lower())
 
 
 @dataclass
@@ -228,9 +239,10 @@ def _acting_payload(action: str, body: dict) -> tuple[dict, str | None]:
             return {}, f"type needs text of at most {MAX_TEXT} characters."
         payload["text"] = text
     if action == "key":
-        key = body.get("key")
-        if not isinstance(key, str) or not 1 <= len(key) <= 40:
-            return {}, "key needs a key name such as Tab or Escape."
+        key = allowed_key(body.get("key"))
+        if key is None:
+            return {}, ("key takes Tab, Shift+Tab, Escape, an arrow key, PageUp, PageDown, Home, End, "
+                        "Backspace or Delete. Space and Enter press buttons, which the person does.")
         payload["key"] = key
     if action == "scroll" and "deltaY" in body:
         if not _whole(body["deltaY"]) or abs(body["deltaY"]) > 20_000:
@@ -255,7 +267,8 @@ def _acting_hint(command: str) -> str:
     return (
         f"Where OpenBot allows it, you can also act: `{command} snapshot` lists the page's controls with refs, "
         f"`{command} click <ref> <snapshotId>`, `{command} type <ref> <snapshotId> -` (text on standard input), "
-        f"`{command} key <key>` and `{command} scroll <pixels>`. Take a fresh snapshot after each action. "
+        f"`{command} key <Tab|Shift+Tab|Escape|arrows|PageUp|PageDown|Home|End|Backspace|Delete>` and "
+        f"`{command} scroll <pixels>`. Take a fresh snapshot after each action. "
         "Never type a password or code, and never press the final Post, Send or Submit: tell the person it is "
         "ready and they press it in the Computer panel. "
     )

@@ -12,6 +12,8 @@ Where OpenBot allows the agent to act (docs: openbot-custom BROWSER_ACT.md):
     python3 openbot_browser_cli.py <turn file> type <ref> <snapshotId> -      (text on standard input)
     python3 openbot_browser_cli.py <turn file> type <ref> <snapshotId> <text>
     python3 openbot_browser_cli.py <turn file> key <key> [<ref> <snapshotId>]
+        (Tab, Shift+Tab, Escape, ArrowUp/Down/Left/Right, PageUp, PageDown, Home, End, Backspace or
+        Delete only: Space and Enter press buttons, which the person does)
     python3 openbot_browser_cli.py <turn file> scroll [<pixels>]
 
 The turn file is written by the gateway for one request; it holds only the gateway's local address.
@@ -41,6 +43,8 @@ def request_body(argv: list[str], stdin=None) -> dict | None:
         text = (stdin or sys.stdin).read() if rest[2:] == ["-"] else " ".join(rest[2:])
         return {"action": action, "ref": rest[0], "snapshotId": int(rest[1]), "text": text}
     if action == "key":
+        if not rest or rest[0].strip().lower() in ("space", "spacebar", "", "enter", "return"):
+            return None
         if len(rest) == 1:
             return {"action": action, "key": rest[0]}
         if len(rest) == 3 and rest[2].isdigit():
