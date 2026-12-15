@@ -1042,7 +1042,7 @@ def image_file_type(data: bytes) -> tuple[str, str] | None:
     return None
 
 
-def persist_reply_images(reply: str, outbox: Path) -> str:
+def persist_reply_images(reply: str, outbox: Path, *, oversize: list[str] | None = None) -> str:
     """Automatically attach images placed in this request's private outbox.
 
     Default inline mode places image bytes within OpenBot's already-authenticated
@@ -1050,9 +1050,15 @@ def persist_reply_images(reply: str, outbox: Path) -> str:
     signed_url mode is available for deployments approving capability links.
     Legacy OPENBOT_IMAGE lines are removed when an actual image is available;
     arbitrary model-generated indentation cannot suppress delivery.
+
+    A picture that does not fit (over 2 MiB, past 4 MiB together, or past the
+    image count) never fails the reply: its name goes on `oversize` for the
+    caller to send as a file, or, when the caller cannot send files, the reply
+    says it was not shown.
     """
     published: list[Path] = []
     previews: list[str] = []
+    skipped: list[str] = []
     total_inline = 0
     try:
         directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
@@ -1071,7 +1077,8 @@ def persist_reply_images(reply: str, outbox: Path) -> str:
             if not names:
                 return reply
             if len(names) > MAX_OUTBOUND_IMAGES:
-                raise RuntimeError(f"Outbox contains more than {MAX_OUTBOUND_IMAGES} screenshots")
+                skipped.extend(names[MAX_OUTBOUND_IMAGES:])
+                names = names[:MAX_OUTBOUND_IMAGES]
             if ARTIFACT_MODE == "signed_url" and (not ARTIFACT_DIR or not PUBLIC_ORIGIN):
                 raise RuntimeError("Screenshot delivery is not configured on the Agent Fabric gateway")
             artifact_root: Path | None = None
@@ -1099,13 +1106,11 @@ def persist_reply_images(reply: str, outbox: Path) -> str:
                     raise RuntimeError("Screenshot is not a supported PNG, JPEG, or WebP image")
                 extension, mime = kind
                 if ARTIFACT_MODE == "inline":
-                    total_inline += len(data)
                     if (len(data) > MAX_INLINE_IMAGE_BYTES or
-                            total_inline > MAX_INLINE_IMAGES_TOTAL):
-                        raise RuntimeError(
-                            "Screenshot is too large for private chat storage. "
-                            "Compress it to at most 2 MiB per image, 4 MiB total."
-                        )
+                            total_inline + len(data) > MAX_INLINE_IMAGES_TOTAL):
+                        skipped.append(name)
+                        continue
+                    total_inline += len(data)
                     url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
                     previews.append(f"![Screenshot]({url})")
                     continue
@@ -1137,6 +1142,13 @@ def persist_reply_images(reply: str, outbox: Path) -> str:
         finally:
             os.close(outbox_fd)
         prose = OUTBOUND_IMAGE_RE.sub("", reply).strip()
+        if skipped and oversize is not None:
+            oversize.extend(skipped)
+        elif skipped:
+            previews.append("Not shown (pictures in chat are limited to 2 MiB each, 4 MiB together):\n"
+                            + "\n".join(f"- {name}" for name in skipped))
+        if not previews:
+            return prose
         return (prose + "\n\n" if prose else "") + "\n\n".join(previews)
     except (OSError, ValueError) as exc:
         for path in published:
@@ -1880,10 +1892,12 @@ class Handler(BaseHTTPRequestHandler):
             # A client key's reply: pictures inline only; files never go to OpenBot with its key.
             response = persist_reply_images(response, outbox)
         elif outbox is not None:
-            response = persist_reply_images(response, outbox)
+            # Pictures too big to show inline go out as file attachments instead.
+            oversize: list[str] = []
+            response = persist_reply_images(response, outbox, oversize=oversize)
             forwarded = body.get("forwardedProps")
             response = agent_files.deliver_files(
-                response, outbox,
+                response, outbox, extra=oversize,
                 url=agent_files.files_url(herdr_browser.callback_url()),
                 credential=self.headers.get("Authorization"),
                 assertion=forwarded.get("openbotRun") if isinstance(forwarded, dict) else None,

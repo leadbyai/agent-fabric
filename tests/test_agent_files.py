@@ -53,6 +53,16 @@ class DeliverFilesTests(unittest.TestCase):
         (self.outbox / ".hidden").write_text("x")
         self.assertEqual(self.deliver(), "Here it is.")
 
+    def test_oversize_pictures_named_as_extra_go_as_files(self):
+        (self.outbox / "big.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 3000)
+        (self.outbox / "small.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        sender = Sender()
+        reply = agent_files.deliver_files("Here it is.", self.outbox, url=URL, credential="Bearer c",
+                                          assertion="run", log=self.logs.append, send=sender,
+                                          extra=["big.png"])
+        self.assertEqual([call[3] for call in sender.calls], ["big.png"])
+        self.assertIn("[big.png](/api/attachments/", reply)
+
     def test_credentials_are_refused_by_name_and_by_content(self):
         (self.outbox / ".env").write_text("TOKEN=1")
         (self.outbox / "auth.json").write_text("{}")

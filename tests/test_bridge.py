@@ -1242,13 +1242,46 @@ sys.exit(1)
         self.assertIn("Screenshot saved.", rendered)
         self.assertIn("![Screenshot](data:image/png;base64,", rendered)
 
-    def test_more_than_four_outbox_images_are_rejected(self):
+    def test_more_than_four_outbox_images_keep_the_reply(self):
         outbox = Path(self.tmp.name) / "demo" / ".openbot-outbox" / "OVERFLOW123"
         outbox.mkdir(parents=True)
         for index in range(5):
             (outbox / f"{index}.png").write_bytes(ONE_PIXEL_PNG)
-        with self.assertRaisesRegex(RuntimeError, "more than 4 screenshots"):
-            self.bridge.persist_reply_images("Too many", outbox)
+        rendered = self.bridge.persist_reply_images("Too many", outbox)
+        self.assertTrue(rendered.startswith("Too many"))
+        self.assertEqual(rendered.count("![Screenshot](data:image/png;base64,"), 4)
+        self.assertIn("Not shown", rendered)
+        self.assertIn("- 4.png", rendered)
+        oversize: list[str] = []
+        rendered = self.bridge.persist_reply_images("Too many", outbox, oversize=oversize)
+        self.assertEqual(oversize, ["4.png"])
+        self.assertNotIn("Not shown", rendered)
+
+    def test_pictures_over_the_inline_cap_never_fail_the_reply(self):
+        # Live 12-15: three 1.7 MB PNGs (5 MB together) failed a whole reply.
+        outbox = Path(self.tmp.name) / "demo" / ".openbot-outbox" / "BIG123"
+        outbox.mkdir(parents=True)
+        big = ONE_PIXEL_PNG + b"\0" * (1_700_000 - len(ONE_PIXEL_PNG))
+        for name in ("a.png", "b.png", "c.png"):
+            (outbox / name).write_bytes(big)
+        (outbox / "d.png").write_bytes(ONE_PIXEL_PNG + b"\0" * (2 * 1024 * 1024))
+        rendered = self.bridge.persist_reply_images("Here are the options.", outbox)
+        self.assertTrue(rendered.startswith("Here are the options."))
+        self.assertEqual(rendered.count("![Screenshot](data:image/png;base64,"), 2)
+        self.assertIn("- c.png", rendered)
+        self.assertIn("- d.png", rendered)
+        oversize: list[str] = []
+        rendered = self.bridge.persist_reply_images("Here are the options.", outbox, oversize=oversize)
+        self.assertEqual(oversize, ["c.png", "d.png"])
+        self.assertEqual(rendered.count("![Screenshot](data:image/png;base64,"), 2)
+
+    def test_only_oversize_pictures_leave_the_text_alone(self):
+        outbox = Path(self.tmp.name) / "demo" / ".openbot-outbox" / "ONLYBIG123"
+        outbox.mkdir(parents=True)
+        (outbox / "huge.png").write_bytes(ONE_PIXEL_PNG + b"\0" * (3 * 1024 * 1024))
+        oversize: list[str] = []
+        self.assertEqual(self.bridge.persist_reply_images("Text.", outbox, oversize=oversize), "Text.")
+        self.assertEqual(oversize, ["huge.png"])
 
     def test_image_declaration_inside_code_indent_is_not_interpreted(self):
         # Without a saved image, a literal Markdown example stays as text.
