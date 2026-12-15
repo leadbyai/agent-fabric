@@ -24,7 +24,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 from urllib.parse import urlsplit, urlunsplit
 
 MAX_FILES = 4
@@ -149,8 +149,9 @@ def link_name(name: str) -> str:
 def deliver_files(reply: str, outbox: Path, *, url: str | None, credential: str | None,
                   assertion: str | None, log: Callable[[str], None],
                   record: Callable[[Delivered], None] | None = None,
-                  send: Callable[..., dict] | None = None) -> str:
-    """The reply with one link line per delivered file, and a plain note for any that was not."""
+                  send: Callable[..., dict] | None = None, extra: Sequence[str] = ()) -> str:
+    """The reply with one link line per delivered file, and a plain note for any that was not.
+    `extra` names outbox pictures too big to show inline; they are sent as files too."""
     send = send or upload
     flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     outbox_fd = os.open(outbox, flags)
@@ -158,6 +159,7 @@ def deliver_files(reply: str, outbox: Path, *, url: str | None, credential: str 
         if outbox.is_symlink() or outbox.parent.is_symlink():
             raise RuntimeError("Reply file directory is unsafe")
         names = deliverable_names(outbox_fd)
+        names += [name for name in extra if name not in names]
         if not names:
             return reply
         links: list[str] = []
