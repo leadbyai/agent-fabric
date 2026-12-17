@@ -43,7 +43,7 @@ except ImportError:  # an install without it: the feature stays off
     client_keys = None
 from request_ledger import RequestLedger
 
-VERSION = "0.8.0-hermes.7"
+VERSION = "0.8.0-hermes.8"
 PROFILE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}\Z")
 ROUTE_RE = re.compile(r"/profiles/([a-z0-9][a-z0-9_-]{0,63})/ag-ui\Z")
 SESSION_SOURCE = "gui"
@@ -321,14 +321,84 @@ async def list_profiles(connector, allowed: tuple[str, ...]) -> dict:
     return {"online": True, "install_id": install_id, "profiles": profiles}
 
 
+# ---------------------------------------------------------------------------------------------------
+# Connect links. Hermes' `manage_connections` (connect/reconnect) emits `connection.request` and then
+# waits for the account to be authorized; later changes (a link minted, a re-mint) come as
+# `connection.update` with the full target list. Hermes' own desktop draws a card from these; the model
+# never sees the link. OpenBot has no card, so the link is written into the reply. The bridge never
+# answers the operation (no `connection.respond`): Hermes' watcher settles it when the person signs in.
+# Only an http(s) link and the app's name are ever printed; nothing else from the payload.
+# ---------------------------------------------------------------------------------------------------
+
+APP_NAMES = {
+    "gmail": "Gmail", "googlecalendar": "Google Calendar", "googledrive": "Google Drive",
+    "googledocs": "Google Docs", "googlesheets": "Google Sheets", "googleslides": "Google Slides",
+    "googlemeet": "Google Meet", "googlecontacts": "Google Contacts", "googletasks": "Google Tasks",
+    "outlook": "Outlook", "onedrive": "OneDrive", "microsoftteams": "Microsoft Teams",
+    "sharepoint": "SharePoint", "github": "GitHub", "gitlab": "GitLab", "hubspot": "HubSpot",
+    "linkedin": "LinkedIn", "youtube": "YouTube", "clickup": "ClickUp", "quickbooks": "QuickBooks",
+    "whatsapp": "WhatsApp", "dropbox": "Dropbox", "notion": "Notion", "slack": "Slack",
+}
+CONNECT_URL_MAX = 2048
+# A target in one of these states needs nothing more from the person.
+SETTLED_TARGET_STATES = ("connected", "skipped", "failed", "expired", "not_connected")
+# OpenBot (1.2.x) opens every group turn with a user message it writes itself: "You are <Bot>, one of
+# several Bots in this group conversation ...". Its run assertion doesn't say "group", so this text is
+# the only marker. A person typing it in a one-to-one chat just gets no link (fails closed).
+GROUP_TURN_MARK = re.compile(r"one of several Bots in this group conversation")
+
+
+def app_title(name: object) -> str:
+    """The app's display name: a known slug's own spelling, else the slug title-cased."""
+    slug = str(name or "").strip().lower()[:64]
+    if slug in APP_NAMES:
+        return APP_NAMES[slug]
+    words = [w for w in re.split(r"[^a-z0-9]+", slug) if w]
+    return " ".join(w.capitalize() for w in words) or "this app"
+
+
+def connect_url_ok(value: object) -> str | None:
+    """The link itself when it is a plain http(s) URL with a host and no spaces; else None."""
+    if not isinstance(value, str) or not value or len(value) > CONNECT_URL_MAX:
+        return None
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value) or any(ch in value for ch in "<>\"`"):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    return value
+
+
+def looks_like_group_turn(body: object) -> bool:
+    """True when the run's messages carry OpenBot's group-turn opening (see GROUP_TURN_MARK)."""
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "user":
+            continue
+        content = message.get("content")
+        texts = ([content] if isinstance(content, str) else
+                 [p.get("text") for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)]
+                 if isinstance(content, list) else [])
+        if any(GROUP_TURN_MARK.search(text) for text in texts):
+            return True
+    return False
+
+
 class Turn:
     """One OpenBot run against one Hermes session; emits AG-UI events through ``emit``."""
 
     def __init__(self, client, emit, *, session_id: str, input_id: str, text: str,
-                 timeout: float, approval_wait: float):
+                 timeout: float, approval_wait: float, group: bool = False):
         self.client, self.emit = client, emit
         self.session_id, self.input_id, self.text = session_id, input_id, text
         self.timeout, self.approval_wait = timeout, approval_wait
+        self.group = group
+        self.connection_notes: set[tuple[str, ...]] = set()
         self.admission: str | None = None
         self.held: list[tuple[str, str | None, dict]] = []
         self.streamed = ""
@@ -337,14 +407,65 @@ class Turn:
         self.final: str | None = None
         self.failure: str | None = None
 
-    def _text(self, delta: str) -> None:
+    def _text(self, delta: str, *, agent: bool = True) -> None:
+        """Stream text into the reply. ``agent=False`` is the bridge's own note: shown, but kept out of
+        ``streamed`` so message.complete still lines up with what the agent itself streamed."""
         if not delta:
             return
         if not self.started_text:
             self.emit({"type": "TEXT_MESSAGE_START", "messageId": self.message_id, "role": "assistant"})
             self.started_text = True
-        self.streamed += delta
+        if agent:
+            self.streamed += delta
         self.emit({"type": "TEXT_MESSAGE_CONTENT", "messageId": self.message_id, "delta": delta})
+
+    def _connection(self, payload: dict) -> None:
+        """Write each open target's connect link (once per op, target and link) into the reply."""
+        if payload.get("settled") is True or payload.get("settled_at"):
+            return
+        op_id = str(payload.get("op_id") or "")[:64]
+        targets = payload.get("targets")
+        if not isinstance(targets, list):
+            return
+        lines = []
+        for target in targets[:20]:
+            if not isinstance(target, dict):
+                continue
+            if target.get("resolved") is True or target.get("state") in SETTLED_TARGET_STATES:
+                continue
+            name = str(target.get("name") or "")[:64]
+            app = app_title(name)
+            url = connect_url_ok(target.get("connect_url"))
+            if target.get("required_env"):
+                # An install that needs credentials: never asked for in chat.
+                key = (op_id, name, "setup")
+                line = (f"Connecting {app} needs setup on my own screen (the computer I run on); "
+                        "it can't be finished from this chat.")
+            elif url and self.group:
+                key = (op_id, name, "group")
+                line = f"Connecting {app} needs the owner's one-to-one chat with me; ask me there."
+            elif url:
+                key = (op_id, name, url)
+                alias = target.get("alias")
+                account = (f' (account "{alias.strip()[:60]}")'
+                           if isinstance(alias, str) and alias.strip()
+                           and re.fullmatch(r"[\w .@+-]{1,60}", alias.strip()) else "")
+                line = (f"To connect {app}{account}, open this link and sign in: {url}\n"
+                        "The link works for about 10 minutes. I'll continue as soon as it's done.")
+            elif target.get("state") == "initiated":
+                # Started but no usable link (none, or not http(s)). A pending target waits silently:
+                # its link usually arrives in the next connection.update.
+                key = (op_id, name, "setup")
+                line = (f"Connecting {app} needs setup on my own screen (the computer I run on); "
+                        "it can't be finished from this chat.")
+            else:
+                continue
+            if key in self.connection_notes:
+                continue
+            self.connection_notes.add(key)
+            lines.append(line)
+        if lines:
+            self._text("\n\n" + "\n\n".join(lines) + "\n\n", agent=False)
 
     async def _deny(self, payload: dict) -> None:
         choices = [c for c in payload.get("choices") or [] if isinstance(c, str)]
@@ -393,6 +514,8 @@ class Turn:
             self.emit({"type": "CUSTOM", "name": "agent-fabric.tool",
                        "value": {"state": "completed", "tool": str(payload.get("tool_name")
                                                                    or payload.get("name") or "tool")[:120]}})
+        elif kind in ("connection.request", "connection.update"):
+            self._connection(payload)
         elif kind == "message.complete":
             text = payload.get("text") or payload.get("content") or ""
             text = text if isinstance(text, str) else ""
@@ -777,7 +900,8 @@ class HermesHandler(bridge.Handler):
                             input_id=stable_id("input", endpoint.profile_id, session_thread, run_id),
                             text=prompt, timeout=(self.config["timeout"] if self.client is None else
                                                   min(self.config["timeout"], bridge.CLIENT_RUN_SECONDS)),
-                            approval_wait=self.config["approval_wait"])
+                            approval_wait=self.config["approval_wait"],
+                            group=looks_like_group_turn(body))
                 return await turn.run(finish)
 
         try:

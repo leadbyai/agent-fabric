@@ -59,6 +59,15 @@ Set `HERMES_FOLLOW_PROFILE_CONFIG=0` to opt out.
 - **Approvals:** surfaced as a CUSTOM `agent-fabric.approval` event plus a text notice, then answered
   with the offered deny choice. `unattended` is never set, because it would auto-approve.
   Clarify prompts are answered as skipped.
+- **Connect links (0.8.0-hermes.8):** when the agent's `manage_connections` opens a connect or
+  reconnect (`connection.request`, later `connection.update`), each open target's http(s) link is
+  written into the reply once per operation, target and link, with the app's name and the account
+  alias. The operation is never answered (`connection.respond` is not called): Hermes settles it when
+  the person signs in. Targets that need credentials (`required_env`) or that started without a usable
+  link get one line saying setup happens on the agent's own screen; credentials are never asked for in
+  chat. In a group turn (OpenBot's "one of several Bots in this group conversation" opening) no link is
+  shown, because whoever opens it would connect their own account: the reply says to ask in the owner's
+  one-to-one chat. If OpenBot rewords that opening, group turns would show the link.
 - **Tool activity:** reported as CUSTOM `agent-fabric.tool` events, not AG-UI `TOOL_CALL_*`. OpenBot
   would treat those as tools for it to run.
 - **Binding:** loopback or the host's Tailscale (100.64.0.0/10) address only. Text only for now;
