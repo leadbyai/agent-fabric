@@ -140,9 +140,12 @@ WAITING_SLOTS = threading.BoundedSemaphore(64)
 # OpenBot 1.2+ replays each send_file call's arguments (the file's base64) in every later turn of a
 # conversation, so a turn's body grows with the files sent before it (24 MB per reply at most).
 MAX_BODY = 192 * 1024 * 1024
-# The Herdr CLI prompt is an OS argument. Longer text is saved as a private
-# file for the agent to read, rather than being rejected or truncated.
-MAX_PROMPT_BYTES = 64 * 1024
+# The Herdr CLI prompt is an OS argument, and Linux refuses any one argument over 128 KiB
+# (MAX_ARG_STRLEN). Herdr itself sets no lower bound on `agent prompt` (v0.9.5: a 1 MiB API request
+# line, written to the pane in full as one bracketed paste), so this only leaves room under
+# PROMPT_ARG_BUDGET for the gateway's own instructions. Longer text is also saved as a private file
+# (full-user-instructions.txt); the prompt then carries as much of it as fits (long_instruction).
+MAX_PROMPT_BYTES = 100 * 1024
 MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_TOTAL_FILES = 24 * 1024 * 1024
 # What a person may send an agent per file and per message (audio recordings, documents). Inside
@@ -1057,6 +1060,27 @@ def utf8_prefix_length(data: bytes, limit: int) -> int:
     while 0 < n < len(data) and data[n] & 0xC0 == 0x80:
         n -= 1
     return n
+
+
+def long_instruction(text: str, path: str, *, room: int) -> str:
+    """The prompt text for a person's message too long for the prompt (over MAX_PROMPT_BYTES): as much
+    of the message as fits in `room` bytes, as the instruction itself (it is the person's own text,
+    not attachment data), cut on a character boundary, with a plain note naming the saved full copy.
+    An agent without a file tool can still act on it; one with file tools is told to read the rest."""
+    data = text.encode("utf-8")
+    whole = ("The person's message follows in full. It is also saved in the attached "
+             f"full-user-instructions.txt file at {path}.\n\n{text}")
+    if len(whole.encode("utf-8")) <= room:
+        return whole
+    intro = ("The person's message is {total:,} bytes, longer than fits in this prompt. The first "
+             "{shown:,} bytes follow; the complete message is in the attached full-user-instructions.txt "
+             "file at {path}. If you can read files, read the entire file before doing any work; do "
+             "not answer from this part alone.\n\n")
+    note = "\n\n[cut at {shown:,} of {total:,} bytes; the full message is at {path}]"
+    fixed = len((intro + note).format(total=len(data), shown=len(data), path=path).encode("utf-8"))
+    shown = utf8_prefix_length(data, room - fixed)
+    return (intro.format(total=len(data), shown=shown, path=path) + data[:shown].decode("utf-8")
+            + note.format(total=len(data), shown=shown, path=path))
 
 
 def inline_text_section(items: list[tuple[str, str, bytes]], paths: list[str], *, cap: int, room: int,
@@ -3067,12 +3091,6 @@ class Handler(BaseHTTPRequestHandler):
             if not stream_started:
                 self.start_stream(thread_id, run_id)
                 stream_started = True
-            if long_text:
-                user_text = (
-                    "The complete user instruction is in the attached full-user-instructions.txt "
-                    "file below. Read the entire file before doing any work; do not "
-                    "answer from this summary alone."
-                )
             attachment_instructions = ""
             if staged:
                 attachment_instructions = (
@@ -3121,7 +3139,16 @@ class Handler(BaseHTTPRequestHandler):
                 f"{begin}\n<your response>\n{end}\n"
                 f"{screenshot_instructions}Keep the response concise."
             )
-            prompt_head = f"[OpenBot pilot request {marker_id}]\n{user_text}"
+            marker_line = f"[OpenBot pilot request {marker_id}]\n"
+            if long_text:
+                # The person's instruction comes first in the argument budget, before attachment text.
+                instruction = long_instruction(
+                    user_text, staged_paths[-1],
+                    room=PROMPT_ARG_BUDGET - len((marker_line + attachment_instructions
+                                                  + prompt_tail).encode("utf-8")))
+            else:
+                instruction = user_text
+            prompt_head = marker_line + instruction
             # The person's attachments only (never the gateway's own full-user-instructions.txt). The
             # 64 bytes of room cover the reworded sentence below.
             inline_section, inline_counts = inline_text_section(

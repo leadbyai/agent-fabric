@@ -50,6 +50,14 @@ non-UTF-8 files, names that look like credentials (`.env`, keys, names with
 secret, credential, token, password or key) and files with a private key. One
 journal line per message gives counts only.
 
+Long messages: text up to 100 KiB goes into the prompt as it is. Longer text is
+saved as `full-user-instructions.txt` in the inbox (as before), and the prompt
+still carries the message itself, whole when it fits the argument budget,
+otherwise cut on a character boundary with
+`[cut at N of M bytes; the full message is at <path>]`. The person's message
+takes the budget first; attachment text fills what is left. The attachment cap
+does not affect this.
+
 ## Installing
 
 Requirements: Linux with systemd, Python 3, curl, and an installed Herdr CLI

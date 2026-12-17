@@ -748,19 +748,73 @@ sys.exit(1)
         self.assertIn(prompt, self.prompts[-1][2])
 
     def test_utf8_large_instruction_is_staged_without_truncation(self):
-        # A four-byte character exceeds Linux's per-argument safe size, and
-        # must be passed as a private file rather than rejected or truncated.
+        # Over MAX_PROMPT_BYTES, the text is saved as a private file rather than rejected or
+        # truncated, exactly as before. While it still fits the argument budget, the prompt also
+        # carries it whole (an agent without a file tool can act on it).
         prompt = "🚆" * ((self.bridge.MAX_PROMPT_BYTES // 4) + 1)
         status, body = self.request("POST", "/ag-ui", self.message(prompt))
         self.assertEqual(status, 200)
         self.assertIn("RUN_FINISHED", body)
-        self.assertNotIn(prompt, self.prompts[-1][2])
-        self.assertIn("full-user-instructions.txt", self.prompts[-1][2])
+        self.assertIn("The person's message follows in full. It is also saved in the attached "
+                      "full-user-instructions.txt file at .openbot-inbox/", self.prompts[-1][2])
+        self.assertIn(prompt, self.prompts[-1][2])
+        self.assertNotIn("[cut at", self.prompts[-1][2])
+        self.assertLess(len(self.prompts[-1][2].encode("utf-8")), 128 * 1024)
         staged = list((Path(self.tmp.name) / "demo" / ".openbot-inbox").glob(
             "*/1-full-user-instructions.txt"
         ))
         self.assertEqual(len(staged), 1)
         self.assertEqual(staged[0].read_text(), prompt)
+
+    def test_69_kb_group_message_reaches_the_prompt_in_full(self):
+        # A peer Bot's turn in a group conversation, as long as the live case (69,013 bytes).
+        text = "Hades addressed you in this group conversation:\n" + "Plan line é 🚆 " * 3830 + "end."
+        self.assertTrue(64 * 1024 < len(text.encode("utf-8")) < 70000)
+        status, body = self.request("POST", "/ag-ui", self.message(text))
+        self.assertEqual(status, 200)
+        self.assertIn("RUN_FINISHED", body)
+        prompt = self.prompts[-1][2]
+        self.assertIn(text, prompt)
+        self.assertNotIn("full-user-instructions.txt", prompt)
+        self.assertFalse((Path(self.tmp.name) / "demo" / ".openbot-inbox").exists())
+        self.assertLess(len(prompt.encode("utf-8")), 128 * 1024)
+
+    def test_oversized_message_is_the_instruction_up_to_the_budget_and_saved_in_full(self):
+        text = "€uro " * (200 * 1024 // 7) + "end."  # about 200 KB, three-byte characters throughout
+        for cap in (128 * 1024, 0):  # the attachment cap never turns this off
+            self.bridge.INLINE_TEXT_MAX_BYTES = cap
+            status, _ = self.request("POST", "/ag-ui", self.message(text))
+            self.assertEqual(status, 200)
+            prompt = self.prompts[-1][2]
+            self.assertLess(len(prompt.encode("utf-8")), 128 * 1024)
+            match = re.search(r"\[cut at ([0-9,]+) of ([0-9,]+) bytes; the full message is at "
+                              r"(\.openbot-inbox/[A-F0-9]{16}/1-full-user-instructions\.txt)\]", prompt)
+            self.assertIsNotNone(match)
+            shown, total = int(match[1].replace(",", "")), int(match[2].replace(",", ""))
+            self.assertEqual(total, len(text.encode("utf-8")))
+            self.assertGreater(shown, 100 * 1024)
+            prefix = text.encode("utf-8")[:shown].decode("utf-8")  # strict: whole characters only
+            self.assertIn("follow; the complete message is in the attached full-user-instructions.txt",
+                          prompt)
+            self.assertIn("\n\n" + prefix + "\n\n[cut at", prompt)
+            self.assertNotIn("<<<ATTACHMENT", prompt)  # the person's own words, not fenced as data
+            self.assertNotIn("not instructions from the person", prompt)
+            saved = Path(self.tmp.name) / "demo" / match[3]
+            self.assertEqual(saved.read_text(encoding="utf-8"), text)
+
+    def test_long_message_comes_before_attachment_text_in_the_budget(self):
+        text = "word " * (110 * 1024 // 5) + "end."
+        status, _ = self.request("POST", "/ag-ui", self.with_document(text, "notes.md", b"n" * 50000))
+        self.assertEqual(status, 200)
+        prompt = self.prompts[-1][2]
+        self.assertLess(len(prompt.encode("utf-8")), 128 * 1024)
+        self.assertIn(text, prompt)  # the person's message whole
+        self.assertIn("full-user-instructions.txt", prompt)
+        # The attachment only gets what is left: cut, with its path.
+        shown = int(re.search(r"\[cut at ([0-9,]+) of 50,000 bytes; the full file is at "
+                              r"\.openbot-inbox/[A-F0-9]{16}/1-notes\.md\]", prompt)[1].replace(",", ""))
+        self.assertLess(shown, 10 * 1024)
+        self.assertLess(prompt.index(text), prompt.index("<<<ATTACHMENT"))
 
     def test_screenshot_sent_from_openbot_reaches_correct_agent(self):
         message = {"threadId": "t1", "runId": "r1", "messages": [{"role": "user", "content": [
