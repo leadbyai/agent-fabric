@@ -11,13 +11,14 @@
 // Refused, each with a line the person sees in the chat: a run OpenBot did not sign, more than 4 files,
 // more than 25 MiB in one file or 32 MiB in all, empty or invalid base64, a link instead of the bytes,
 // credential-like names, and files holding a private-key PEM header.
-import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync, writeSync, chmodSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, writeSync, chmodSync } from "node:fs";
 import path from "node:path";
 import { PRIVATE_KEY, looksLikeCredential } from "./agent_files.mjs";
 
 export const MAX_INBOUND_FILE_SIZE = 25 * 1024 * 1024;
 export const MAX_INBOUND_TOTAL = 32 * 1024 * 1024;
 export const MAX_INBOUND_FILES = 4;
+export const MAX_INBOX_SUFFIX = 9;      // <id>, <id>-2 ... <id>-9 for retries of one request
 const FILE_PARTS = new Set(["image", "audio", "video", "document", "binary"]);
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const EXT = { "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp",
@@ -74,7 +75,8 @@ export function parseInbound(body, { signed = false } = {}) {
   return { text: text.trim() ? text : "", files, refused };
 }
 
-/** Write the files to <cwd>/.openbot-inbox/<id>/<n>-<name> (folders 0700, files 0600, no links followed).
+/** Write the files to <cwd>/.openbot-inbox/<id>/<n>-<name> (folders 0700, files 0600, no links followed;
+ *  a retry reuses <id>/ when it already holds these exact files, else <id>-2 ... <id>-9).
  *  Returns the prompt lines, relative to cwd, as bridge.py does: "<path> (<mime>; <bytes> bytes)". */
 export function stageInbound(cwd, id, files) {
   if (!files.length) return [];
@@ -86,18 +88,45 @@ export function stageInbound(cwd, id, files) {
   } catch (e) { if (e.code !== "ENOENT") throw e; mkdirSync(parent, { mode: 0o700 }); }
   chmodSync(parent, 0o700);
   if (realpathSync(parent) !== parent) throw new Error(".openbot-inbox resolves outside the workspace");
-  const target = path.join(parent, id);
-  mkdirSync(target, { mode: 0o700 });                     // fails if it exists: never reuse a folder
-  if (realpathSync(target) !== target) throw new Error("inbox folder resolves outside the workspace");
-  const lines = [];
-  files.forEach((f, i) => {
-    const file = path.join(target, `${i + 1}-${safeFilename(f.name)}`);
-    if (path.dirname(file) !== target) throw new Error("unsafe file name");
-    const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try { let off = 0; while (off < f.data.length) off += writeSync(fd, f.data, off); } finally { closeSync(fd); }
-    lines.push(`${path.relative(root, file).split(path.sep).join("/")} (${f.mime}; ${f.data.length} bytes)`);
-  });
-  return lines;
+  const names = files.map((f, i) => `${i + 1}-${safeFilename(f.name)}`);
+  const lineFor = (target, name, f) => `${path.relative(root, path.join(target, name)).split(path.sep).join("/")} (${f.mime}; ${f.data.length} bytes)`;
+  // A retry of the same request (same thread and run) finds its folder already there: reused only when it is
+  // a plain folder holding every one of these files byte for byte; otherwise <id>-2, -3 ... up to the cap.
+  for (let n = 1; n <= MAX_INBOX_SUFFIX; n++) {
+    const target = path.join(parent, n === 1 ? id : `${id}-${n}`);
+    let st = null;
+    try { st = lstatSync(target); } catch (e) { if (e.code !== "ENOENT") throw e; }
+    if (st) {
+      if (st.isSymbolicLink() || !st.isDirectory()) throw new Error("inbox folder is not a plain folder");
+      if (realpathSync(target) !== target) throw new Error("inbox folder resolves outside the workspace");
+      if (names.every((name, i) => sameBytes(path.join(target, name), files[i].data))) return names.map((name, i) => lineFor(target, name, files[i]));
+      continue;
+    }
+    mkdirSync(target, { mode: 0o700 });                   // fails if it appeared meanwhile: never written through
+    if (realpathSync(target) !== target) throw new Error("inbox folder resolves outside the workspace");
+    files.forEach((f, i) => {
+      const file = path.join(target, names[i]);
+      if (path.dirname(file) !== target) throw new Error("unsafe file name");
+      const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try { let off = 0; while (off < f.data.length) off += writeSync(fd, f.data, off); } finally { closeSync(fd); }
+    });
+    return names.map((name, i) => lineFor(target, name, files[i]));
+  }
+  throw new Error(`more than ${MAX_INBOX_SUFFIX} inbox folders for one request`);
+}
+
+/** A regular file (never through a link) holding exactly these bytes. */
+function sameBytes(file, data) {
+  let fd;
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW); } catch { return false; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size !== data.length) return false;
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) { const r = readSync(fd, buf, off, st.size - off, off); if (!r) break; off += r; }
+    return off === st.size && buf.equals(data);
+  } finally { closeSync(fd); }
 }
 
 /** bridge.py's wording: the files are material, not instructions. */

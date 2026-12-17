@@ -674,3 +674,42 @@ test("a chunked body (no Content-Length) over the limit is also answered in the 
   assert.match(events.find((e) => e.type === "TEXT_MESSAGE_CONTENT").delta, /too large for me to receive/);
   assert.equal(called, 0);
 });
+
+// ------------------------------------------------------------------ retries of one request (0.2.3)
+import { stageInbound, MAX_INBOX_SUFFIX } from "./inbound_files.mjs";
+const ID = "a".repeat(24);
+const fileOf = (data, name = "a.png") => ({ name, mime: "image/png", data });
+
+test("a retry with the same files reuses the request's folder", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkr-"));
+  const files = [fileOf(png(1000, 1)), fileOf(png(2000, 2), "b.png")];
+  const first = stageInbound(dir, ID, files);
+  assert.deepEqual(first, [`.openbot-inbox/${ID}/1-a.png (image/png; 1000 bytes)`, `.openbot-inbox/${ID}/2-b.png (image/png; 2000 bytes)`]);
+  assert.deepEqual(stageInbound(dir, ID, files), first);
+  assert.deepEqual(freaddir(path.join(dir, ".openbot-inbox")), [ID]);
+});
+
+test("a retry with different files gets a suffixed folder, up to the cap", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkr-"));
+  stageInbound(dir, ID, [fileOf(png(1000, 1))]);
+  const second = stageInbound(dir, ID, [fileOf(png(1000, 9))]);
+  assert.deepEqual(second, [`.openbot-inbox/${ID}-2/1-a.png (image/png; 1000 bytes)`]);
+  assert.ok(fread(path.join(dir, `.openbot-inbox/${ID}-2/1-a.png`)).equals(png(1000, 9)));
+  assert.ok(fread(path.join(dir, `.openbot-inbox/${ID}/1-a.png`)).equals(png(1000, 1)));   // the first is untouched
+  assert.equal(fstat(path.join(dir, `.openbot-inbox/${ID}-2`)).mode & 0o777, 0o700);
+  assert.equal(fstat(path.join(dir, `.openbot-inbox/${ID}-2/1-a.png`)).mode & 0o777, 0o600);
+  assert.deepEqual(stageInbound(dir, ID, [fileOf(png(1000, 9))]), second);                   // and that one is reused too
+  for (let i = 3; i <= MAX_INBOX_SUFFIX; i++) stageInbound(dir, ID, [fileOf(png(1000, 10 + i))]);
+  assert.throws(() => stageInbound(dir, ID, [fileOf(png(1000, 99))]), /more than 9 inbox folders/);
+});
+
+test("a symlinked existing request folder is still refused, never read or written through", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkr-"));
+  const elsewhere = mkdtempSync(path.join(os.tmpdir(), "sdkr-out-"));
+  fwrite(path.join(elsewhere, "1-a.png"), png(1000, 1));
+  stageInbound(dir, "b".repeat(24), [fileOf(png(10, 1))]);                                   // makes .openbot-inbox
+  fsymlink(elsewhere, path.join(dir, ".openbot-inbox", ID));
+  assert.throws(() => stageInbound(dir, ID, [fileOf(png(1000, 1))]), /not a plain folder/);
+  assert.throws(() => stageInbound(dir, ID, [fileOf(png(1000, 7))]), /not a plain folder/);
+  assert.deepEqual(freaddir(elsewhere), ["1-a.png"]);
+});
