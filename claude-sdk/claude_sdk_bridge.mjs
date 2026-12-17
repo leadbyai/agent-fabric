@@ -33,9 +33,9 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
-import { inboundPrompt, parseInbound, refusedNote, stageInbound } from "./inbound_files.mjs";
+import { inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound } from "./inbound_files.mjs";
 
-export const VERSION = "0.2.3-sdk-agent";
+export const VERSION = "0.2.4-sdk-agent";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 const SETTING_SOURCES = ["user", "project", "local"];
@@ -216,14 +216,17 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     if (known && denied.has(known)) throw new BridgeError("denied_session", "Refusing to resume a denied session");
     const cwd = workspaceFor(thread);
     // The person's files: saved in this conversation's .openbot-inbox/<request id>/, paths named in the prompt.
-    let refused = inbound?.refused ?? [];
+    let refused = inbound?.refused ?? [], saved = inbound?.files ?? [];
     if (inbound?.files?.length) {
       try { text += inboundPrompt(stageInbound(cwd, inbound.id, inbound.files)); }
       catch (e) {
-        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
-        refused = [...refused, ...inbound.files.map((f) => ({ name: f.name, reason: "it could not be saved for me" }))];
+        // fs errors carry the path (and so a file name): only their code is logged.
+        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${e?.code ?? String(e?.message ?? e).slice(0, 80)}`);
+        refused = [...refused, ...inbound.files.map((f) => ({ name: f.name, reason: "it could not be saved for me", code: "save_failed" }))];
+        saved = [];
       }
     }
+    if (inbound?.files?.length || refused.length) console.log(inboundLogLine(stableId(thread).slice(0, 12), saved, refused));
     const notice = refusedNote(refused);
     if (notice) text += `\n\n(From the bridge: files the person sent that did not reach you. They have been told.)\n${notice}`;
     // A private per-reply folder inside the conversation workspace (not a pinned template file).
@@ -397,6 +400,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
         // Only files, and none could be taken: the person is told why; the agent is not woken.
         const id = randomUUID();
         reply = refusedNote(parsed.refused);
+        console.log(inboundLogLine(stableId(thread).slice(0, 12), [], parsed.refused));
         for (const ev of [{ type: "TEXT_MESSAGE_START", messageId: id, role: "assistant" },
           { type: "TEXT_MESSAGE_CONTENT", messageId: id, delta: reply }, { type: "TEXT_MESSAGE_END", messageId: id }]) emit(ev);
       }
