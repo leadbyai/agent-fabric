@@ -640,6 +640,146 @@ class HermesBridgeTests(unittest.TestCase):
                 hermes_bridge.check_bind_host(bad)
 
 
+class ConnectLinkTests(unittest.TestCase):
+    """hermes.8: manage_connections' connect links reach the person in a one-to-one reply."""
+
+    setUp = HermesBridgeTests.setUp
+    request = HermesBridgeTests.request
+    run_turn = HermesBridgeTests.run_turn
+    events = staticmethod(HermesBridgeTests.events)
+
+    LINK = "https://connect.example.com/link/abc123"
+    NEW_LINK = "https://connect.example.com/link/def456"
+    GROUP_OPENING = ("You are Pilot Bot, one of several Bots in this group conversation. "
+                     "Reply to the latest message.")
+
+    @staticmethod
+    def request_payload(*targets, op_id="op1"):
+        return {"op_id": op_id, "seq": 1, "deadline_at": 0.0, "timeout_seconds": 600.0,
+                "targets": list(targets), "tool_call_id": "call-1"}
+
+    @staticmethod
+    def gmail(url=LINK, **extra):
+        return {"name": "gmail", "kind": "connector", "action": "connect", "state": "initiated",
+                "resolved": False, "alias": "work", "connect_url": url, **extra}
+
+    def text_of(self, data):
+        return "".join(e.get("delta", "") for e in self.events(data) if e["type"] == "TEXT_MESSAGE_CONTENT")
+
+    def run_group_turn(self, text="hi"):
+        return self.request("POST", "/profiles/pilot/ag-ui", {
+            "threadId": "thread-g", "runId": "run-g",
+            "messages": [{"id": "s", "role": "user", "content": self.GROUP_OPENING},
+                         {"id": "m1", "role": "user", "content": text}]})
+
+    def no_connection_answer(self):
+        methods = [m for m, _ in self.gateway.calls]
+        self.assertFalse([m for m in methods if m.startswith("connection.") or m.startswith("connectors.")],
+                         "the bridge never answers the operation")
+
+    def test_link_is_shown_once_with_app_name_and_alias(self):
+        request = self.request_payload(self.gmail())
+        self.gateway.script = lambda sid, adm: [
+            ("message.delta", {"text": "Let me connect that. "}),
+            ("connection.request", request),
+            ("connection.request", request),  # a resend (resume snapshot) adds nothing
+            ("connection.update", {**request, "seq": 2, "target": "gmail"}),
+            ("message.complete", {"text": "Let me connect that. Done.", "status": "complete"})]
+        status, data = self.run_turn()
+        self.assertEqual(status, 200)
+        text = self.text_of(data)
+        self.assertIn('To connect Gmail (account "work"), open this link and sign in: ' + self.LINK, text)
+        self.assertIn("about 10 minutes", text)
+        self.assertEqual(text.count(self.LINK), 1)
+        self.assertTrue(text.startswith("Let me connect that. "))
+        self.assertTrue(text.endswith("Done."), "the agent's final text still follows")
+        self.no_connection_answer()
+
+    def test_a_reply_with_no_streamed_text_still_shows_the_agents_answer(self):
+        self.gateway.script = lambda sid, adm: [
+            ("connection.request", self.request_payload(self.gmail())),
+            ("message.complete", {"text": "Connected.", "status": "complete"})]
+        text = self.text_of(self.run_turn()[1])
+        self.assertIn(self.LINK, text)
+        self.assertIn("Connected.", text)
+
+    def test_an_update_with_a_new_link_shows_the_new_link(self):
+        pending = {"name": "googlecalendar", "kind": "connector", "action": "reconnect", "state": "pending",
+                   "resolved": False}
+        minted = {**pending, "state": "initiated", "connect_url": self.LINK}
+        reminted = {**minted, "connect_url": self.NEW_LINK}
+        self.gateway.script = lambda sid, adm: [
+            ("connection.request", self.request_payload(pending)),
+            ("connection.update", {**self.request_payload(minted), "seq": 2, "settled": False}),
+            ("connection.update", {**self.request_payload(reminted), "seq": 3, "settled": False}),
+            ("connection.update", {**self.request_payload({**reminted, "state": "connected", "resolved": True}),
+                                   "seq": 4, "settled": True}),
+            ("message.complete", {"text": "ok", "status": "complete"})]
+        text = self.text_of(self.run_turn()[1])
+        self.assertNotIn("setup", text, "a pending target without a link waits silently")
+        self.assertIn("To connect Google Calendar, open this link", text)
+        self.assertEqual(text.count(self.LINK), 1)
+        self.assertEqual(text.count(self.NEW_LINK), 1)
+        self.no_connection_answer()
+
+    def test_non_http_links_are_dropped(self):
+        for bad in ("javascript:alert(1)", "file:///etc/passwd", "ftp://example.com/x", "https://",
+                    "https://example.com/a b", "https://example.com/" + "a" * 2100):
+            self.assertIsNone(hermes_bridge.connect_url_ok(bad), bad)
+        self.assertEqual(hermes_bridge.connect_url_ok(self.LINK), self.LINK)
+        self.gateway.script = lambda sid, adm: [
+            ("connection.request", self.request_payload(self.gmail(url="javascript:alert(1)"))),
+            ("message.complete", {"text": "ok", "status": "complete"})]
+        text = self.text_of(self.run_turn()[1])
+        self.assertNotIn("javascript", text)
+        self.assertIn("Connecting Gmail needs setup on my own screen", text)
+
+    def test_a_target_needing_credentials_gets_the_setup_line_without_fields(self):
+        target = {"name": "acme-mcp", "kind": "mcp", "action": "connect", "state": "pending", "resolved": False,
+                  "detail": "SECRET-DETAIL", "instructions": "SECRET-INSTRUCTIONS",
+                  "required_env": [{"name": "ACME_API_KEY", "description": "your key"}],
+                  "launch": {"command": "npx acme"}}
+        self.gateway.script = lambda sid, adm: [
+            ("connection.request", self.request_payload(target)),
+            ("message.complete", {"text": "ok", "status": "complete"})]
+        text = self.text_of(self.run_turn()[1])
+        self.assertIn("Connecting Acme Mcp needs setup on my own screen", text)
+        for leaked in ("ACME_API_KEY", "SECRET", "npx", "your key"):
+            self.assertNotIn(leaked, text)
+        self.assertEqual(text.count("setup"), 1)
+
+    def test_a_group_turn_gets_no_link(self):
+        self.gateway.script = lambda sid, adm: [
+            ("connection.request", self.request_payload(self.gmail())),
+            ("message.complete", {"text": "ok", "status": "complete"})]
+        status, data = self.run_group_turn()
+        self.assertEqual(status, 200)
+        text = self.text_of(data)
+        self.assertNotIn("connect.example.com", data)
+        self.assertIn("Connecting Gmail needs the owner's one-to-one chat with me; ask me there.", text)
+        self.no_connection_answer()
+
+    def test_group_marker_detection(self):
+        detect = hermes_bridge.looks_like_group_turn
+        self.assertFalse(detect({"messages": [{"role": "user", "content": "hi"}]}))
+        self.assertTrue(detect({"messages": [{"role": "user", "content": [{"type": "text", "text": self.GROUP_OPENING}]}]}))
+        self.assertFalse(detect({"messages": [{"role": "system", "content": self.GROUP_OPENING}]}))
+        self.assertFalse(detect(None))
+
+    def test_app_names(self):
+        self.assertEqual(hermes_bridge.app_title("gmail"), "Gmail")
+        self.assertEqual(hermes_bridge.app_title("googlecalendar"), "Google Calendar")
+        self.assertEqual(hermes_bridge.app_title("some_new-app"), "Some New App")
+        self.assertEqual(hermes_bridge.app_title(""), "this app")
+
+    def test_resolved_targets_and_settled_operations_show_nothing(self):
+        self.gateway.script = lambda sid, adm: [
+            ("connection.request", self.request_payload(self.gmail(state="connected", resolved=True))),
+            ("connection.update", {**self.request_payload(self.gmail()), "settled": True}),
+            ("message.complete", {"text": "ok", "status": "complete"})]
+        self.assertEqual(self.text_of(self.run_turn()[1]), "ok")
+
+
 
 class ReplyFilesTests(unittest.TestCase):
     """hermes.7: files the agent saves in its per-reply folder reach the person as OpenBot downloads."""
