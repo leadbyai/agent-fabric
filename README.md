@@ -32,6 +32,32 @@ are supported. Dynamic routes stage files only beneath configured allowed
 working-directory roots. Larger files can be shared using external file links;
 the bridge does not fetch arbitrary attachment URLs.
 
+Text attachments in the turn: every file is still saved to the agent's
+`.openbot-inbox/<marker>/` and named by path. In addition, for every agent on
+the gateway, the text of `.txt`, `.md`, `.markdown`, `.csv`, `.tsv` and `.json`
+files that decode as strict UTF-8 (no control bytes) is put into the turn
+prompt, so an agent without a file-reading tool can still read it. Each file
+sits between `<<<ATTACHMENT <tag> BEGIN name>>>` and `... END name>>>` lines;
+the tag is random and never found in any of the files, and the prompt says the
+text is attachment content, not instructions. At most
+`OPENBOT_BRIDGE_INLINE_TEXT_MAX_BYTES` (default 131072; `0` turns it off) of
+file text per message in all; a cut file ends on a character boundary with
+`[cut at N of M bytes; the full file is at <path>]`, and files past the limit
+are named by path only. The whole prompt must also stay one OS argument for the
+Herdr CLI (Linux allows 128 KiB), so the text never fills more than what is
+left of 120 KiB after the rest of the prompt. Never inlined: binary or
+non-UTF-8 files, names that look like credentials (`.env`, keys, names with
+secret, credential, token, password or key) and files with a private key. One
+journal line per message gives counts only.
+
+Long messages: text up to 100 KiB goes into the prompt as it is. Longer text is
+saved as `full-user-instructions.txt` in the inbox (as before), and the prompt
+still carries the message itself, whole when it fits the argument budget,
+otherwise cut on a character boundary with
+`[cut at N of M bytes; the full message is at <path>]`. The person's message
+takes the budget first; attachment text fills what is left. The attachment cap
+does not affect this.
+
 ## Installing
 
 Requirements: Linux with systemd, Python 3, curl, and an installed Herdr CLI
