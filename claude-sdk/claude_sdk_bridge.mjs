@@ -23,6 +23,8 @@
 //   SDK_BRIDGE_PERMISSION_MODE (default | acceptEdits | dontAsk | plan | bypassPermissions),
 //   SDK_BRIDGE_STRICT_MCP (0), SDK_BRIDGE_CLAUDEAI_MCP (0).
 // SDK_BRIDGE_FILES_URL (optional): OpenBot's /api/agent-fabric/attachments; agents hand people files (agent_files.mjs).
+// A person's files (pictures and other file parts of a signed run) are saved in the conversation's
+// .openbot-inbox/<request id>/ and named in the prompt (inbound_files.mjs); bodies up to 192 MiB.
 // CLAUDE_CONFIG_DIR is passed through, so the SDK uses that account's own sign-in where it already is;
 // the bridge never reads or copies credentials.
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
@@ -31,8 +33,9 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
+import { inboundPrompt, parseInbound, refusedNote, stageInbound } from "./inbound_files.mjs";
 
-export const VERSION = "0.2.1-sdk-agent";
+export const VERSION = "0.2.2-sdk-agent";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 const SETTING_SOURCES = ["user", "project", "local"];
@@ -43,7 +46,11 @@ const LIMITS = { maxTurns: [1, 500, true], maxBudgetUsd: [0.01, 100, false], tim
 export class BridgeError extends Error {
   constructor(reason, message = reason) { super(message); this.name = "BridgeError"; this.reason = reason; }
 }
-const MAX_BODY = 1024 * 1024;
+// The Herdr gateway's limit: 32 MiB of a person's files is about 43 MiB once base64-encoded, and OpenBot
+// replays earlier pictures in the history of every later turn.
+const MAX_BODY = 192 * 1024 * 1024;
+const TOO_LARGE = "Your message is too large for me to receive (more than 192 MB with this chat's earlier "
+  + "pictures and files). Please send fewer or smaller files, or start a new chat with me.";
 const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 export const stableId = (...parts) => sha256(JSON.stringify(parts)).slice(0, 32);
 
@@ -196,6 +203,7 @@ export function sdkOptions(config, cwd, env = process.env) {
 }
 
 export function createBridge({ query, config, ledger, fetchImpl = globalThis.fetch }) {
+  const maxBody = config.maxBodyBytes ?? MAX_BODY;
   const denied = new Set(config.denySessions ?? []);
   const active = new Set();                      // threads with a run in flight (single flight per conversation)
   const maxConcurrent = config.maxConcurrent ?? 1;
@@ -203,10 +211,21 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     : conversationWorkspace(config.agent.workspaceRoot, thread, config.agent.templatePins);
   let reportedVersion = null;
 
-  async function runTurn(thread, text, emit, signal, files = null) {
+  async function runTurn(thread, text, emit, signal, files = null, inbound = null) {
     const known = ledger.session(thread);
     if (known && denied.has(known)) throw new BridgeError("denied_session", "Refusing to resume a denied session");
     const cwd = workspaceFor(thread);
+    // The person's files: saved in this conversation's .openbot-inbox/<request id>/, paths named in the prompt.
+    let refused = inbound?.refused ?? [];
+    if (inbound?.files?.length) {
+      try { text += inboundPrompt(stageInbound(cwd, inbound.id, inbound.files)); }
+      catch (e) {
+        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
+        refused = [...refused, ...inbound.files.map((f) => ({ name: f.name, reason: "it could not be saved for me" }))];
+      }
+    }
+    const notice = refusedNote(refused);
+    if (notice) text += `\n\n(From the bridge: files the person sent that did not reach you. They have been told.)\n${notice}`;
     // A private per-reply folder inside the conversation workspace (not a pinned template file).
     let outbox = null;
     if (files) {
@@ -229,6 +248,10 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       ...(known ? { resume: known } : { title: sessionTitle(config, thread) }) };
     const messageId = randomUUID();
     let started = false, reply = "", sessionId = known, bound = null;
+    if (notice) {
+      emit({ type: "TEXT_MESSAGE_START", messageId, role: "assistant" }); started = true;
+      emit({ type: "TEXT_MESSAGE_CONTENT", messageId, delta: notice + "\n\n" }); reply = notice + "\n\n";
+    }
     for await (const m of query({ prompt: text, options })) {
       if (m.type === "system" && m.subtype === "init") {
         if (denied.has(m.session_id)) throw new BridgeError("denied_session", "SDK returned a denied session");
@@ -299,12 +322,44 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       return r ? json(200, { id: r.key, state: r.state, reply: r.state === "finished" ? r.reply : null }) : json(404, { error: "not_found" });
     }
     if (req.method !== "POST" || url.pathname !== "/ag-ui") return json(404, { error: "not_found" });
-    let raw = "";
-    for await (const chunk of req) { raw += chunk; if (raw.length > MAX_BODY) return json(413, { error: "request_too_large" }); }
-    let body, text;
-    try { body = JSON.parse(raw); text = userText(body); } catch (e) { return json(400, { error: String(e.message) }); }
+    // Over the body limit (by Content-Length up front, or as it arrives): answered in the chat, never a bare 413.
+    // The run's ids come from the first 64 KB (OpenBot sends threadId and runId before the messages).
+    const tooLarge = async (head) => {
+      const s = head.toString("utf8"), at = s.indexOf('"messages"');
+      const id = (k) => { for (const m of s.matchAll(new RegExp(`"${k}"\\s*:\\s*"([^"\\\\]{1,200})"`, "g")))
+        if (at < 0 || m.index < at) return m[1]; return randomUUID(); };
+      const thread = id("threadId"), run = id("runId"), mid = randomUUID();
+      console.log(`request over the body limit (${maxBody} bytes): answered in the chat`);
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "close" });
+      for (const ev of [{ type: "RUN_STARTED", threadId: thread, runId: run }, { type: "TEXT_MESSAGE_START", messageId: mid, role: "assistant" },
+        { type: "TEXT_MESSAGE_CONTENT", messageId: mid, delta: TOO_LARGE }, { type: "TEXT_MESSAGE_END", messageId: mid },
+        { type: "RUN_FINISHED", threadId: thread, runId: run }]) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+      res.end();
+    };
+    const declared = Number(req.headers["content-length"]);
+    const chunks = [];
+    let size = 0, over = Number.isFinite(declared) && declared > maxBody;
+    for await (const chunk of req) {
+      if (!over && size + chunk.length > maxBody) over = true;
+      if (!over) { chunks.push(chunk); size += chunk.length; continue; }
+      // Past the limit: keep only the first 64 KB and drain (discard) the rest, so the answer is read.
+      if (size < 65536) { chunks.push(chunk.subarray(0, 65536 - size)); size += Math.min(chunk.length, 65536 - size); }
+    }
+    if (over) return tooLarge(Buffer.concat(chunks).subarray(0, 65536));
+    let body, parsed;
+    try {
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      // Files only from a run OpenBot signed for this Bot (the same assertion the reply-file route needs).
+      const assertion = body?.forwardedProps?.openbotRun;
+      parsed = parseInbound(body, { signed: typeof assertion === "string" && assertion.length > 0 });
+      if (!parsed.text && !parsed.files.length && !parsed.refused.length) throw new Error("Empty user message");
+    } catch (e) { return json(400, { error: String(e.message) }); }
+    const text = parsed.text || (parsed.files.length ? "Please examine the attached files." : "");
     const thread = String(body.threadId || randomUUID()), run = String(body.runId || randomUUID());
-    const key = sha256(JSON.stringify([thread, run])), fingerprint = sha256(text);
+    const key = sha256(JSON.stringify([thread, run]));
+    // Text-only turns keep their old fingerprint; with files, the files' bytes count too.
+    const fingerprint = parsed.files.length || parsed.refused.length
+      ? sha256(JSON.stringify([text, parsed.files.map((f) => [f.name, sha256(f.data)]), parsed.refused.map((r) => r.name)])) : sha256(text);
     const previous = ledger.get(key);
     const stream = () => res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "close" });
     let detached = false;
@@ -335,7 +390,16 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       const assertion = body.forwardedProps?.openbotRun;
       const files = config.filesUrl && typeof assertion === "string" && assertion
         ? { run, assertion, credential: req.headers.authorization } : null;
-      const reply = await runTurn(thread, text, emit, abort, files);
+      const inbound = { id: key.slice(0, 24), files: parsed.files, refused: parsed.refused };
+      let reply;
+      if (text) reply = await runTurn(thread, text, emit, abort, files, inbound);
+      else {
+        // Only files, and none could be taken: the person is told why; the agent is not woken.
+        const id = randomUUID();
+        reply = refusedNote(parsed.refused);
+        for (const ev of [{ type: "TEXT_MESSAGE_START", messageId: id, role: "assistant" },
+          { type: "TEXT_MESSAGE_CONTENT", messageId: id, delta: reply }, { type: "TEXT_MESSAGE_END", messageId: id }]) emit(ev);
+      }
       ledger.finish(key, reply);
       emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
     } catch (e) {
