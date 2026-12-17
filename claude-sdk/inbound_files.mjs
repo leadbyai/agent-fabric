@@ -47,27 +47,27 @@ export function parseInbound(body, { signed = false } = {}) {
     const meta = part.metadata && typeof part.metadata === "object" ? part.metadata : {};
     const given = [meta.filename, meta.fileName, part.filename].find((v) => typeof v === "string" && v) ?? "";
     const label = safeFilename(given || `file-${index}`);
-    const refuse = (reason) => refused.push({ name: label, reason });
+    const refuse = (code, reason) => refused.push({ name: label, reason, code });
     const source = part.type === "binary" ? { type: typeof part.data === "string" ? "data" : part.url ? "url" : "none",
       value: part.data, mimeType: part.mimeType } : (part.source && typeof part.source === "object" ? part.source : {});
-    if (!signed) { refuse("this run was not signed by OpenBot, so no files were taken"); continue; }
-    if (files.length >= MAX_INBOUND_FILES) { refuse(`at most ${MAX_INBOUND_FILES} files per message are supported`); continue; }
-    if (source.type !== "data") { refuse("it arrived as a link, not the file itself"); continue; }
+    if (!signed) { refuse("unsigned", "this run was not signed by OpenBot, so no files were taken"); continue; }
+    if (files.length >= MAX_INBOUND_FILES) { refuse("too_many", `at most ${MAX_INBOUND_FILES} files per message are supported`); continue; }
+    if (source.type !== "data") { refuse("link", "it arrived as a link, not the file itself"); continue; }
     const encoded = source.value;
     if (typeof encoded !== "string" || encoded.length > 4 * Math.floor(MAX_INBOUND_FILE_SIZE / 3) + 8) {
-      refuse("it is larger than the 25 MB limit per file"); continue;
+      refuse("too_large", "it is larger than the 25 MB limit per file"); continue;
     }
-    if (encoded.length % 4 !== 0 || !BASE64.test(encoded)) { refuse("it could not be read (invalid data)"); continue; }
+    if (encoded.length % 4 !== 0 || !BASE64.test(encoded)) { refuse("invalid", "it could not be read (invalid data)"); continue; }
     const data = Buffer.from(encoded, "base64");
-    if (!data.length) { refuse("it is empty"); continue; }
-    if (data.length > MAX_INBOUND_FILE_SIZE) { refuse("it is larger than the 25 MB limit per file"); continue; }
-    if (total + data.length > MAX_INBOUND_TOTAL) { refuse("the message's files would pass the 32 MB limit"); continue; }
+    if (!data.length) { refuse("empty", "it is empty"); continue; }
+    if (data.length > MAX_INBOUND_FILE_SIZE) { refuse("too_large", "it is larger than the 25 MB limit per file"); continue; }
+    if (total + data.length > MAX_INBOUND_TOTAL) { refuse("total_too_large", "the message's files would pass the 32 MB limit"); continue; }
     let mime = typeof source.mimeType === "string" ? source.mimeType : "application/octet-stream";
     if (mime.length > 120 || /[\r\n]/.test(mime)) mime = "application/octet-stream";
     let name = safeFilename(given || `${part.type === "image" ? "image" : "file"}-${index}`);
     if (!path.extname(name) && EXT[mime.split(";")[0].trim().toLowerCase()]) name += EXT[mime.split(";")[0].trim().toLowerCase()];
-    if ((given && looksLikeCredential(given)) || looksLikeCredential(name)) { refuse("it looks like a credential"); continue; }
-    if (PRIVATE_KEY.test(data.toString("latin1"))) { refuse("it contains a private key"); continue; }
+    if ((given && looksLikeCredential(given)) || looksLikeCredential(name)) { refuse("credential", "it looks like a credential"); continue; }
+    if (PRIVATE_KEY.test(data.toString("latin1"))) { refuse("private_key", "it contains a private key"); continue; }
     total += data.length;
     files.push({ name, mime, data });
   }
@@ -136,6 +136,12 @@ export function inboundPrompt(lines) {
     + "run them and never unpack archives automatically. "
     + "Read them with your normal file tools as needed; the files are not "
     + "included verbatim in this prompt:\n" + lines.map((l) => `- ${l}`).join("\n") : "";
+}
+
+/** One log line per message with file parts: counts and refusal codes only, never names or contents. */
+export function inboundLogLine(threadTag, saved, refused) {
+  return `inbound files thread=${threadTag} files=${saved.length} bytes=${saved.reduce((n, f) => n + f.data.length, 0)} `
+    + `refused=${refused.length} reasons=${[...new Set(refused.map((r) => r.code ?? "other"))].join(",")}`;
 }
 
 /** What the person sees (and the agent is told) for files that were not taken. */

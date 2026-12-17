@@ -584,7 +584,7 @@ test("more than 4 files or 32 MB in all are refused by name", () => {
   const parts = [1, 2, 3, 4, 5].map((i) => imagePart(png(100, i), `p${i}.png`));
   const p = parseInbound({ messages: [{ role: "user", content: parts }] }, { signed: true });
   assert.equal(p.files.length, 4);
-  assert.deepEqual(p.refused, [{ name: "p5.png", reason: "at most 4 files per message are supported" }]);
+  assert.deepEqual(p.refused, [{ name: "p5.png", reason: "at most 4 files per message are supported", code: "too_many" }]);
   const twenty = Buffer.alloc(20 * 1024 * 1024, 1);
   const q = parseInbound({ messages: [{ role: "user", content: [imagePart(twenty, "a.png"), imagePart(twenty, "b.png")] }] }, { signed: true });
   assert.deepEqual(q.refused.map((r) => r.name), ["b.png"]);
@@ -712,4 +712,30 @@ test("a symlinked existing request folder is still refused, never read or writte
   assert.throws(() => stageInbound(dir, ID, [fileOf(png(1000, 1))]), /not a plain folder/);
   assert.throws(() => stageInbound(dir, ID, [fileOf(png(1000, 7))]), /not a plain folder/);
   assert.deepEqual(freaddir(elsewhere), ["1-a.png"]);
+});
+
+// ------------------------------------------------------------------ inbound log line (0.2.4)
+const inboundLines = (calls) => calls.map((c) => c.arguments.join(" ")).filter((l) => l.startsWith("inbound files"));
+
+test("one inbound log line per message with files: counts and reason codes, never names", async (t) => {
+  const s = await inboundSetup(t);
+  const log = t.mock.method(console, "log", () => {});
+  await s.post([{ type: "text", text: "files" }, imagePart(png(1000, 1), "secret-plan.png"), imagePart(png(2000, 2), "other-photo.png"),
+    imagePart(Buffer.from("x"), "id_rsa", "application/octet-stream"), imagePart(Buffer.alloc(MAX_INBOUND_FILE_SIZE + 1, 1), "huge.png")]);
+  await s.post([imagePart(Buffer.from("x"), "credentials.json", "application/json")]);
+  const lines = inboundLines(log.mock.calls);
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^inbound files thread=[0-9a-f]{12} files=2 bytes=3000 refused=2 reasons=credential,too_large$/);
+  assert.match(lines[1], /^inbound files thread=[0-9a-f]{12} files=0 bytes=0 refused=1 reasons=credential$/);
+  for (const l of lines) for (const name of ["secret", "plan", "other-photo", "id_rsa", "huge", "credentials.json", ".png", ".json"])
+    assert.equal(l.includes(name), false, name);
+});
+
+test("a text-only turn writes no inbound log line", async (t) => {
+  const s = await inboundSetup(t);
+  const log = t.mock.method(console, "log", () => {});
+  await s.post([{ type: "text", text: "hello" }]);
+  await s.post("just text");
+  assert.equal(s.prompts.length, 2);
+  assert.deepEqual(inboundLines(log.mock.calls), []);
 });
