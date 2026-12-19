@@ -161,6 +161,76 @@ class ActivityThroughTheBridge(BridgeTests):
         self.assertTrue(all("line" not in value for value in progress))
 
 
+class Acting(unittest.TestCase):
+    """snapshot, click, type, key and scroll: off unless switched on; never submit (BROWSER_ACT.md)."""
+
+    def setUp(self):
+        self.openbot = FakeOpenBot(self)
+        for patcher in (patch.object(herdr_browser, "CALLBACK_URL", self.openbot.url),):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.key = "k" * 43
+        herdr_browser._TURNS[self.key] = herdr_browser.Turn(RUN, "Bearer " + "Z" * 48, None, time.monotonic() + 60)
+        self.addCleanup(herdr_browser._TURNS.pop, self.key, None)
+
+    def test_off_unless_switched_on(self):
+        with patch.dict("os.environ", {"OPENBOT_BROWSER_ACT": ""}):
+            status, _ = herdr_browser.call(self.key, {"action": "click", "ref": "e1", "snapshotId": 1})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.openbot.calls, [])
+
+    def test_sends_only_known_fields_and_never_submit(self):
+        with patch.dict("os.environ", {"OPENBOT_BROWSER_ACT": "1"}):
+            ok = [herdr_browser.call(self.key, body)[0] for body in (
+                {"action": "snapshot"},
+                {"action": "type", "ref": "e1", "snapshotId": 2, "text": "Hello"},
+                {"action": "key", "key": "Tab"},
+                {"action": "scroll", "deltaY": -300},
+            )]
+            refused = [herdr_browser.call(self.key, body)[0] for body in (
+                {"action": "type", "ref": "e1", "snapshotId": 2, "text": "x", "submit": True},
+                {"action": "click", "ref": "e1"},
+                {"action": "click", "ref": "e1", "snapshotId": True},
+                {"action": "type", "ref": "e1", "snapshotId": 2, "text": "x" * 20_001},
+                {"action": "key", "key": "Tab", "ref": "e1"},
+                {"action": "drag"},
+                {"action": "key", "key": " "},
+                {"action": "key", "key": "Space", "ref": "e3", "snapshotId": 2},
+                {"action": "key", "key": "Enter"},
+                {"action": "key", "key": "Control+a"},
+            )]
+        self.assertEqual(ok, [200, 200, 200, 200])
+        self.assertEqual(refused, [400] * 10)
+        sent = [body for _, body in self.openbot.calls]
+        self.assertEqual(sent[1], {"run": RUN, "action": "type", "ref": "e1", "snapshotId": 2, "text": "Hello"})
+        self.assertTrue(all("submit" not in body for body in sent))
+
+    def test_the_prompt_mentions_acting_only_when_on(self):
+        turn = Path("/x/browser.json")
+        with patch.dict("os.environ", {"OPENBOT_BROWSER_ACT": ""}):
+            self.assertNotIn("snapshot", herdr_browser.prompt_hint(turn, "browser.json", Path("cli.py")))
+        with patch.dict("os.environ", {"OPENBOT_BROWSER_ACT": "1"}):
+            hint = herdr_browser.prompt_hint(turn, "browser.json", Path("cli.py"))
+        self.assertIn("snapshot", hint)
+        self.assertIn("never press the final Post", hint)
+
+    def test_cli_arguments(self):
+        import io
+        body = openbot_browser_cli.request_body
+        self.assertEqual(body(["t", "click", "e3", "7"]), {"action": "click", "ref": "e3", "snapshotId": 7})
+        self.assertEqual(body(["t", "type", "e1", "7", "-"], io.StringIO("Long\narticle")),
+                         {"action": "type", "ref": "e1", "snapshotId": 7, "text": "Long\narticle"})
+        self.assertEqual(body(["t", "type", "e1", "7", "two", "words"])["text"], "two words")
+        self.assertEqual(body(["t", "key", "Tab"]), {"action": "key", "key": "Tab"})
+        self.assertEqual(body(["t", "scroll", "-200"]), {"action": "scroll", "deltaY": -200})
+        for bad in (["t", "key", "Space"], ["t", "key", "Enter"], ["t", "click", "e3"], ["t", "click", "e3", "x"], ["t", "scroll", "up"], ["t", "drag"], ["t", "read", "x"]):
+            self.assertIsNone(body(bad), bad)
+        listing = openbot_browser_cli.show("snapshot", {"snapshotId": 7, "url": "https://example.com/", "canAct": True,
+                                                       "elements": [{"ref": "e2", "role": "textbox", "name": "Password",
+                                                                     "type": "password", "personOnly": "x"}]})
+        self.assertIn("e2 textbox \"Password\" type=password (the person fills this in)", listing)
+
+
 class InstallerPins(unittest.TestCase):
     def test_install_sh_pins_the_new_modules_as_they_are(self):
         import hashlib
@@ -175,6 +245,7 @@ def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(CallbackAddress))
     suite.addTests(loader.loadTestsFromTestCase(InstallerPins))
+    suite.addTests(loader.loadTestsFromTestCase(Acting))
     for case in (BrowserThroughTheBridge, ActivityThroughTheBridge):
         for name in vars(case):
             if name.startswith("test_"):

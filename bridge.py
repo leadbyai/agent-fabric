@@ -1919,7 +1919,7 @@ class Handler(BaseHTTPRequestHandler):
         """POST /openbot-browser/<key>: one browser action for the agent's current turn."""
         try:
             length = int(self.headers.get("Content-Length") or 0)
-            if not 0 < length <= 8192:
+            if not 0 < length <= 98304:  # typed text (an article) up to herdr_browser.MAX_TEXT
                 raise ValueError("bad length")
             body = json.loads(self.rfile.read(length))
         except (ValueError, json.JSONDecodeError):
