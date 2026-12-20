@@ -995,3 +995,44 @@ class BridgeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PersonFileLimitTests(unittest.TestCase):
+    """A person's file may be as large as OpenBot accepts (25 MiB each, 32 MiB a message)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("bridge_limits_under_test", BRIDGE_PATH)
+        cls.bridge = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.bridge)
+
+    def body(self, *sizes):
+        parts = [{"type": "text", "text": "please read"}]
+        for n, size in enumerate(sizes):
+            parts.append({"type": "document", "metadata": {"filename": f"f{n}.zip"},
+                          "source": {"type": "data", "mimeType": "application/zip",
+                                     "value": base64.b64encode(b"\x01" * size).decode()}})
+        return {"messages": [{"role": "user", "content": parts}]}
+
+    def test_nine_mib_zip_is_accepted(self):
+        _, files = self.bridge.parse_user_message(self.body(9_665_416))
+        self.assertEqual(len(files[0][2]), 9_665_416)
+
+    def test_file_at_25_mib_is_accepted_and_one_byte_more_refused(self):
+        limit = 25 * 1024 * 1024
+        self.assertEqual(len(self.bridge.parse_user_message(self.body(limit))[1][0][2]), limit)
+        with self.assertRaisesRegex(ValueError, "25 MiB"):
+            self.bridge.parse_user_message(self.body(limit + 1))
+
+    def test_message_total_over_32_mib_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "32 MiB"):
+            self.bridge.parse_user_message(self.body(20 * 1024 * 1024, 13 * 1024 * 1024))
+
+    def test_screenshot_read_back_limit_stays_8_mib(self):
+        self.assertEqual(self.bridge.MAX_FILE_SIZE, 8 * 1024 * 1024)
+
+    def test_health_file_block_matches_openbot_ceilings(self):
+        self.assertEqual(self.bridge.FILE_LIMITS,
+                         {"max_count": 4, "max_bytes": 25 * 1024 * 1024, "max_total": 32 * 1024 * 1024})
+        # A whole message of the largest files still fits in one request body as base64.
+        self.assertGreater(self.bridge.MAX_BODY, 4 * self.bridge.MAX_TOTAL_FILES // 3 + 1024 * 1024)
