@@ -781,6 +781,55 @@ def model_view(session: str, pane_id: str, agent: dict, *, refresh: bool) -> dic
                                   observed_at=observed_iso(at))
 
 
+# OpenBot 1.3.x wraps a conversation's FIRST message in its own instructions: <system-reminder> blocks
+# before the person's text (its working rules, conversation instructions and tool list, written for its
+# built-in Bots) and a <date_and_time> note after it. Our agents get only the person's words, plus the
+# date as a short hint. Only whole blocks at the very start or end whose first tag is on this list are
+# removed; anything else (a block in the middle, an unknown tag, an unclosed block) is left as sent.
+OPENBOT_INJECTED_TAGS = frozenset({"openbot_working_rules", "conversation_instructions", "your_tools"})
+_REMINDER_OPEN = "<system-reminder>"
+_REMINDER_CLOSE = "</system-reminder>"
+_FIRST_TAG = re.compile(r"\s*<([A-Za-z_][\w-]*)[\s/>]")
+_DATE_NOTE = re.compile(r"\s*<date_and_time>([^<>\n]{1,200})</date_and_time>\s*\Z")
+
+
+def _openbot_block(inner: str) -> bool:
+    match = _FIRST_TAG.match(inner)
+    return bool(match) and match.group(1) in OPENBOT_INJECTED_TAGS and _REMINDER_OPEN not in inner
+
+
+def strip_openbot_injections(text: str) -> tuple[str, str | None]:
+    """Remove OpenBot's own first-turn blocks; return (the person's text, the date hint or None)."""
+    if not isinstance(text, str) or ("<system-reminder>" not in text and "<date_and_time>" not in text):
+        return text, None
+    rest, date_hint, blocks = text, None, 0
+    note = _DATE_NOTE.search(rest)
+    if note:
+        date_hint, rest, blocks = note.group(1).strip(), rest[:note.start()], blocks + 1
+    while True:  # trailing blocks
+        tail = rest.rstrip()
+        start = tail.rfind(_REMINDER_OPEN)
+        if not tail.endswith(_REMINDER_CLOSE) or start < 0 or \
+                not _openbot_block(tail[start + len(_REMINDER_OPEN):-len(_REMINDER_CLOSE)]):
+            break
+        rest, blocks = tail[:start], blocks + 1
+    while True:  # leading blocks
+        head = rest.lstrip()
+        end = head.find(_REMINDER_CLOSE)
+        if not head.startswith(_REMINDER_OPEN) or end < 0 or \
+                not _openbot_block(head[len(_REMINDER_OPEN):end]):
+            break
+        rest, blocks = head[end + len(_REMINDER_CLOSE):], blocks + 1
+    if not blocks:
+        return text, None
+    print(f"OpenBot injections stripped={blocks} bytes={len(text) - len(rest)}", file=sys.stderr, flush=True)
+    return rest.strip(), date_hint
+
+
+def with_date_hint(text: str, date_hint: str | None) -> str:
+    return f"{text}\n(Sent {date_hint})" if text and date_hint else text
+
+
 def last_user_text(body: dict) -> str:
     for msg in reversed(body.get("messages", [])):
         if msg.get("role") != "user":
@@ -796,8 +845,9 @@ def last_user_text(body: dict) -> str:
             )
         else:
             text = ""
+        text, date_hint = strip_openbot_injections(text)
         if text.strip():
-            return text.strip()
+            return with_date_hint(text.strip(), date_hint)
     raise ValueError("No text user message was provided")
 
 
@@ -846,7 +896,8 @@ def parse_user_message(body: dict) -> tuple[str, list[tuple[str, str, bytes]]]:
         raise ValueError("No user message was provided")
     content = user.get("content", "")
     if isinstance(content, str):
-        text = content.strip()
+        text, date_hint = strip_openbot_injections(content)
+        text = with_date_hint(text.strip(), date_hint)
         if not text:
             raise ValueError("No text user message was provided")
         return text, []
@@ -903,7 +954,8 @@ def parse_user_message(body: dict) -> tuple[str, list[tuple[str, str, bytes]]]:
             name = "attachment.bin"
         name = safe_filename(name)
         attachments.append((name, mime, data))
-    text = "\n".join(texts).strip()
+    text, date_hint = strip_openbot_injections("\n".join(texts))
+    text = with_date_hint(text.strip(), date_hint)
     if not text and not attachments:
         raise ValueError("No text or attachment was provided")
     return text or "Please examine the attached files.", attachments
