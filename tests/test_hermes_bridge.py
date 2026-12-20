@@ -277,7 +277,7 @@ class HermesBridgeTests(unittest.TestCase):
     def test_health_states_file_limits(self):
         status, data = self.request("GET", "/health")
         self.assertEqual(json.loads(data)["files"],
-                         {"max_count": 4, "max_bytes": 8 * 1024 * 1024, "max_total": 24 * 1024 * 1024})
+                         {"max_count": 4, "max_bytes": 25 * 1024 * 1024, "max_total": 32 * 1024 * 1024})
 
     def test_document_is_saved_under_profile_home_and_its_path_prompted(self):
         home = self.with_home()
