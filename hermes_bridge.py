@@ -261,7 +261,7 @@ def staged_images(cache: Path, attachments):
 # People's files: OpenBot sends file parts only to a gateway whose /health states this block, and
 # bridge.parse_user_message enforces the same limits. Each file is saved 0600 under the profile's home
 # (.openbot-inbox/<id>/) and its absolute path goes in the prompt; programs are refused.
-FILE_LIMITS = {"max_count": bridge.MAX_FILES, "max_bytes": bridge.MAX_FILE_SIZE,
+FILE_LIMITS = {"max_count": bridge.MAX_FILES, "max_bytes": bridge.MAX_PERSON_FILE_SIZE,
                "max_total": bridge.MAX_TOTAL_FILES}
 
 
