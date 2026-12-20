@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { Ledger, bearerOk, createBridge, userText, workspacePolicy } from "./claude_sdk_bridge.mjs";
+import { stripOpenbotInjections } from "./inbound_files.mjs";
 
 const TOKEN = "t".repeat(43);
 const HASH = createHash("sha256").update(TOKEN).digest("hex");
@@ -738,4 +739,65 @@ test("a text-only turn writes no inbound log line", async (t) => {
   await s.post("just text");
   assert.equal(s.prompts.length, 2);
   assert.deepEqual(inboundLines(log.mock.calls), []);
+});
+
+// -------------------------------------------------- OpenBot 1.3.x first-turn blocks stripped (0.2.5)
+// Synthetic fixtures only (placeholder wording), same shape as OpenBot's first turn.
+const FILLER = "Placeholder guidance sentence for the synthetic fixture. ".repeat(40);
+const RULES = `<system-reminder><openbot_working_rules>\n${FILLER}\n</openbot_working_rules></system-reminder>`;
+const INSTRUCTIONS = `<system-reminder>\n<conversation_instructions>\n${FILLER}\n</conversation_instructions>\n</system-reminder>`;
+const TOOLS = `<system-reminder><your_tools>\n- example_tool_one: placeholder.\n${FILLER}\n</your_tools></system-reminder>`;
+const DATE = "<date_and_time>Saturday, 1 January 2000, 09:00 (UTC)</date_and_time>";
+const PERSON = "Please summarise the attached plan in three bullets.";
+const WANT = `${PERSON}\n(Sent Saturday, 1 January 2000, 09:00 (UTC))`;
+const quiet = (text) => { const lines = []; return { out: stripOpenbotInjections(text, (l) => lines.push(l)), lines }; };
+const firstTurn = (asParts) => {
+  const last = `${INSTRUCTIONS}\n\n${TOOLS}\n\n${PERSON}\n\n${DATE}`;
+  return { messages: [{ role: "user", content: RULES }, { role: "user", content: asParts ? [{ type: "text", text: last }] : last }] };
+};
+
+test("first turn: only the person's text and the date hint reach the agent", () => {
+  assert.ok(INSTRUCTIONS.length + TOOLS.length > 4000);
+  const origLog = console.log; console.log = () => {};
+  try {
+    for (const asParts of [false, true]) {
+      assert.equal(parseInbound(firstTurn(asParts)).text, WANT);
+      assert.equal(userText(firstTurn(asParts)), WANT);
+    }
+  } finally { console.log = origLog; }
+});
+
+test("strip log line has counts only", () => {
+  const { lines } = quiet(`${INSTRUCTIONS}\n${PERSON}\n${DATE}`);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^OpenBot injections stripped=2 bytes=\d+$/);
+  assert.ok(!lines[0].includes("Placeholder") && !lines[0].includes(PERSON));
+});
+
+test("later turns and plain messages are unchanged", () => {
+  for (const t of [PERSON, "Line one\n\nLine two", "<b>bold</b> is fine", ""]) {
+    const { out, lines } = quiet(t);
+    assert.deepEqual([out.text, out.dateHint, lines.length], [t, null, 0]);
+  }
+  assert.equal(userText({ messages: [{ role: "user", content: PERSON }] }), PERSON);
+});
+
+test("a pasted reminder in the middle, an unknown tag or an unclosed block is kept", () => {
+  const cases = [
+    `Look at this:\n${TOOLS}\nwhat does it mean?`,
+    `<system-reminder><my_notes>keep me</my_notes></system-reminder>\n${PERSON}`,
+    `${PERSON}\n<system-reminder>plain words, no tag</system-reminder>`,
+    `<system-reminder><your_tools>\n${PERSON}`,
+    `${DATE} is when it was sent, says ${PERSON}`,
+  ];
+  for (const t of cases) assert.deepEqual(quiet(t).out, { text: t, dateHint: null });
+});
+
+test("only injections: an empty message, as today", () => {
+  const origLog = console.log; console.log = () => {};
+  try {
+    const body = { messages: [{ role: "user", content: `${INSTRUCTIONS}\n${TOOLS}\n${DATE}` }] };
+    assert.throws(() => userText(body), /Empty user message/);
+    assert.equal(parseInbound(body).text, "");
+  } finally { console.log = origLog; }
 });

@@ -33,9 +33,9 @@ import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
-import { inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound } from "./inbound_files.mjs";
+import { inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
 
-export const VERSION = "0.2.4-sdk-agent";
+export const VERSION = "0.2.5-sdk-agent";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 const SETTING_SOURCES = ["user", "project", "local"];
@@ -102,8 +102,9 @@ export function userText(body) {
   if (!last) throw new Error("No user message");
   const c = last.content;
   const text = typeof c === "string" ? c : Array.isArray(c) ? c.filter((p) => p?.type === "text").map((p) => p.text).join("\n") : "";
-  if (!text.trim()) throw new Error("Empty user message");
-  return text;
+  const stripped = stripOpenbotInjections(text);
+  if (!stripped.text.trim()) throw new Error("Empty user message");
+  return withDateHint(stripped.text, stripped.dateHint);
 }
 
 // ------------------------------------------------------------------------------------------ workspace

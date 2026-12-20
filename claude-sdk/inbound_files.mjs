@@ -31,6 +31,45 @@ export function safeFilename(name) {
   return base || "attachment.bin";
 }
 
+// OpenBot 1.3.x wraps a conversation's FIRST message in its own instructions: <system-reminder> blocks
+// before the person's text (working rules, conversation instructions, its tool list) and a
+// <date_and_time> note after it. The agent gets only the person's words, plus the date as a hint. Only
+// whole blocks at the very start or end whose first tag is on this list are removed; a block in the
+// middle, an unknown tag or an unclosed block is left as sent. Same rules as agent-fabric bridge.py.
+export const OPENBOT_INJECTED_TAGS = new Set(["openbot_working_rules", "conversation_instructions", "your_tools"]);
+const REMINDER_OPEN = "<system-reminder>", REMINDER_CLOSE = "</system-reminder>";
+const FIRST_TAG = /^\s*<([A-Za-z_][\w-]*)[\s/>]/;
+const DATE_NOTE = /\s*<date_and_time>([^<>\n]{1,200})<\/date_and_time>\s*$/;
+const openbotBlock = (inner) => {
+  const m = FIRST_TAG.exec(inner);
+  return !!m && OPENBOT_INJECTED_TAGS.has(m[1]) && !inner.includes(REMINDER_OPEN);
+};
+
+/** Remove OpenBot's own first-turn blocks: { text, dateHint } (dateHint null when none). */
+export function stripOpenbotInjections(text, log = (line) => console.log(line)) {
+  if (typeof text !== "string" || (!text.includes(REMINDER_OPEN) && !text.includes("<date_and_time>")))
+    return { text, dateHint: null };
+  let rest = text, dateHint = null, blocks = 0;
+  const note = DATE_NOTE.exec(rest);
+  if (note) { dateHint = note[1].trim(); rest = rest.slice(0, note.index); blocks++; }
+  for (;;) {
+    const tail = rest.trimEnd(), start = tail.lastIndexOf(REMINDER_OPEN);
+    if (!tail.endsWith(REMINDER_CLOSE) || start < 0 ||
+        !openbotBlock(tail.slice(start + REMINDER_OPEN.length, -REMINDER_CLOSE.length))) break;
+    rest = tail.slice(0, start); blocks++;
+  }
+  for (;;) {
+    const head = rest.trimStart(), end = head.indexOf(REMINDER_CLOSE);
+    if (!head.startsWith(REMINDER_OPEN) || end < 0 || !openbotBlock(head.slice(REMINDER_OPEN.length, end))) break;
+    rest = head.slice(end + REMINDER_CLOSE.length); blocks++;
+  }
+  if (!blocks) return { text, dateHint: null };
+  log(`OpenBot injections stripped=${blocks} bytes=${text.length - rest.length}`);
+  return { text: rest.trim(), dateHint };
+}
+
+export const withDateHint = (text, dateHint) => (text && dateHint ? `${text}\n(Sent ${dateHint})` : text);
+
 /** The latest user message: its text, the files it carries, and the files refused (with why). */
 export function parseInbound(body, { signed = false } = {}) {
   const msgs = Array.isArray(body?.messages) ? body.messages : [];
@@ -71,7 +110,8 @@ export function parseInbound(body, { signed = false } = {}) {
     total += data.length;
     files.push({ name, mime, data });
   }
-  const text = texts.join("\n");
+  const stripped = stripOpenbotInjections(texts.join("\n"));
+  const text = withDateHint(stripped.text.trim() ? stripped.text : "", stripped.dateHint);
   return { text: text.trim() ? text : "", files, refused };
 }
 
