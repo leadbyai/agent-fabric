@@ -94,9 +94,13 @@ MAX_BODY = 192 * 1024 * 1024
 # The Herdr CLI prompt is an OS argument. Longer text is saved as a private
 # file for the agent to read, rather than being rejected or truncated.
 MAX_PROMPT_BYTES = 64 * 1024
+# Screenshots the gateway reads back from disk stay at 8 MiB (OpenBot's image limit).
 MAX_FILE_SIZE = 8 * 1024 * 1024
-MAX_TOTAL_FILES = 24 * 1024 * 1024
+# A person's own files may be as large as OpenBot accepts an upload (agent-fabric #117).
+MAX_PERSON_FILE_SIZE = 25 * 1024 * 1024
+MAX_TOTAL_FILES = 32 * 1024 * 1024
 MAX_FILES = 4
+FILE_LIMITS = {"max_count": MAX_FILES, "max_bytes": MAX_PERSON_FILE_SIZE, "max_total": MAX_TOTAL_FILES}
 ARTIFACT_DIR = os.environ.get("OPENBOT_BRIDGE_ARTIFACT_DIR", "").strip()
 PUBLIC_ORIGIN = os.environ.get("OPENBOT_BRIDGE_PUBLIC_ORIGIN", "").strip().rstrip("/")
 ARTIFACT_MODE = os.environ.get("OPENBOT_BRIDGE_ARTIFACT_MODE", "inline").strip()
@@ -418,8 +422,8 @@ def openbot_text_attachment(text: str) -> tuple[str, str, bytes] | None:
     if "\x00" in content:
         raise ValueError("OpenBot text attachment contains a null character")
     data = content.encode("utf-8")
-    if not data or len(data) > MAX_FILE_SIZE:
-        raise ValueError("OpenBot text attachment is empty or exceeds the 8 MiB pilot limit")
+    if not data or len(data) > MAX_PERSON_FILE_SIZE:
+        raise ValueError("OpenBot text attachment is empty or exceeds the 25 MiB limit")
     return name, mime + "; source=openbot-derived-text", data
 
 
@@ -460,7 +464,7 @@ def parse_user_message(body: dict) -> tuple[str, list[tuple[str, str, bytes]]]:
                     raise ValueError(f"At most {MAX_FILES} files per message are supported")
                 size_total += len(derived[2])
                 if size_total > MAX_TOTAL_FILES:
-                    raise ValueError("Total attachment bytes exceed the 24 MiB limit")
+                    raise ValueError("Total attachment bytes exceed the 32 MiB limit")
                 attachments.append(derived)
             else:
                 texts.append(part["text"])
@@ -473,17 +477,17 @@ def parse_user_message(body: dict) -> tuple[str, list[tuple[str, str, bytes]]]:
         if not isinstance(source, dict) or source.get("type") != "data":
             raise ValueError("File references/URLs are not supported yet; send inline AG-UI data")
         encoded = source.get("value")
-        if not isinstance(encoded, str) or len(encoded) > 4 * MAX_FILE_SIZE // 3 + 8:
-            raise ValueError("Attachment exceeds the 8 MiB pilot limit")
+        if not isinstance(encoded, str) or len(encoded) > 4 * MAX_PERSON_FILE_SIZE // 3 + 8:
+            raise ValueError("Attachment exceeds the 25 MiB limit")
         try:
             data = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError) as exc:
             raise ValueError("Invalid attachment base64") from exc
-        if not data or len(data) > MAX_FILE_SIZE:
-            raise ValueError("Attachment exceeds the 8 MiB pilot limit or is empty")
+        if not data or len(data) > MAX_PERSON_FILE_SIZE:
+            raise ValueError("Attachment exceeds the 25 MiB limit or is empty")
         size_total += len(data)
         if size_total > MAX_TOTAL_FILES:
-            raise ValueError("Total attachment bytes exceed the 24 MiB limit")
+            raise ValueError("Total attachment bytes exceed the 32 MiB limit")
         mime = source.get("mimeType", "application/octet-stream")
         if not isinstance(mime, str) or len(mime) > 120 or "\n" in mime:
             raise ValueError("Invalid attachment MIME type")
@@ -903,7 +907,7 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/health":
             self.json_response(200, {"ok": True, "version": "0.7.0", "mode": "multi-agent",
-                                     "busy_wait_enabled": BUSY_WAIT_SECONDS > 0})
+                                     "busy_wait_enabled": BUSY_WAIT_SECONDS > 0, "files": FILE_LIMITS})
             return
         # Public capability links do not carry the gateway's broad bearer
         # credential. Possession of a 256-bit random path is the only grant.
