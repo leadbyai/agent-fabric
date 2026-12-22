@@ -21,16 +21,19 @@ export const MAX_KEPT_TOTAL_BYTES = 32 * 1024 * 1024;
 const LINK = /\/api\/lbai\/bigfiles\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^\s)"'<>\]]{1,4096})/g;
 const TYPE = /^[a-z0-9.+-]{1,60}\/[a-z0-9.+-]{1,80}$/;
 
+const SAVED_NAME_MAX = 96;   // safeFilename keeps at most 96 characters of a saved file's name
+
 /** A file name fit for the prompt: the last path part, no line breaks or other control or markup characters. */
 export function safeName(raw) {
   const last = String(raw ?? "").replace(/\\/g, "/").split("/").pop();
   // Letters and digits of any script, "_", ".", " ", "-"; nothing else (no line breaks, no markup).
   let name = last.replace(/[^\p{L}\p{N}_. -]+/gu, "_").replace(/^[ .]+|[ .]+$/g, "");
-  if (name.length > 100) {
-    // Keep the last extension (up to 12 characters), as the companion's cleanName does.
+  if (name.length > SAVED_NAME_MAX) {
+    // Keep the last extension (up to 12 characters), as the companion's cleanName does. 96, not more: the bridge
+    // saves the file under safeFilename (inbound_files.mjs), which cuts at 96 and would drop the extension again.
     const dot = name.lastIndexOf(".");
     const ext = dot > 0 && name.length - dot <= 12 ? name.slice(dot) : "";
-    name = name.slice(0, 100 - ext.length).replace(/[ .]+$/, "") + ext;
+    name = name.slice(0, SAVED_NAME_MAX - ext.length).replace(/[ .]+$/, "") + ext;
   }
   return name || "file";
 }

@@ -1191,6 +1191,19 @@ test("kept files: long names (Cyrillic, or Latin over 100 characters) keep their
   assert.ok(link.length > 400);
   const [a] = keptLinks(link);
   assert.ok(a.name.endsWith(".zip") && a.name.startsWith("Отчёт за декабрь") && a.name.length <= 100, a.name);
-  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"a".repeat(200)}.zip`)[0].name, "a".repeat(96) + ".zip");
-  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"b".repeat(200)}`)[0].name, "b".repeat(100));
+  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"a".repeat(200)}.zip`)[0].name, "a".repeat(92) + ".zip");
+  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"b".repeat(200)}`)[0].name, "b".repeat(96));
+});
+
+test("kept files: the SAVED file keeps its extension (through safeFilename, which also cuts at 96)", async () => {
+  const { keptLinks } = await import("./kept_files.mjs");
+  const { safeFilename } = await import("./inbound_files.mjs");
+  const cases = [["a".repeat(200) + ".zip", ".zip"],
+    ["Отчёт за декабрь по всем проектам и клиентам компании ".repeat(3) + ".zip", ".zip"],
+    ["十二月のプロジェクト報告書と顧客向けの詳細な資料一式".repeat(6) + ".pptx", ".pptx"]];
+  for (const [raw, ext] of cases) {
+    const [k] = keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${encodeURIComponent(raw)}`);
+    const saved = safeFilename(k.name);
+    assert.ok(saved.endsWith(ext) && saved.length <= 96, `${ext}: ${saved}`);
+  }
 });
