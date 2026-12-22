@@ -34,7 +34,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { collectForSendFile, continuationText, deliverFiles, filesUrlOk, folderSafe, offersSendFile, replayNote,
   replyFilesPrompt, sendFileContinuation, sendFileEvents } from "./agent_files.mjs";
-import { inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
+import { MAX_INBOUND_FILES, inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
+import { fetchLinked, keptFilesRoute } from "./kept_files.mjs";
 
 export const VERSION = "0.2.6-sdk-agent.1";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
@@ -49,7 +50,8 @@ export class BridgeError extends Error {
 }
 // The Herdr gateway's limit: 32 MiB of a person's files is about 43 MiB once base64-encoded, and OpenBot
 // replays earlier pictures in the history of every later turn. OpenBot 1.2+ also replays each send_file
-// call's arguments (the file's base64) in every later turn (24 MB per reply at most).
+// call's arguments (the file's base64) in every later turn (32 MB per reply at most; files the LeadByAI companion
+// keeps instead never reach OpenBot).
 const MAX_BODY = 192 * 1024 * 1024;
 const TOO_LARGE = "Your message is too large for me to receive (more than 192 MB with this chat's earlier "
   + "pictures and files). Please send fewer or smaller files, or start a new chat with me.";
@@ -424,7 +426,11 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       const sendFile = offersSendFile(body);
       const files = sendFile || (config.filesUrl && typeof assertion === "string" && assertion)
         ? { run, assertion, credential: req.headers.authorization, sendFile, outgoing: [] } : null;
-      const inbound = { id: key.slice(0, 24), files: parsed.files, refused: parsed.refused };
+      // Files the LeadByAI companion keeps for the person (OpenBot 1.3.x refuses them), linked in the message:
+      // fetched for this run, in its own conversation only (kept_files.mjs), then saved like any attached file.
+      const kept = await fetchLinked(text, body.forwardedProps, req.headers.authorization, config.keptFilesUrl,
+        { room: MAX_INBOUND_FILES - parsed.files.length, log: (line) => console.log(line) });
+      const inbound = { id: key.slice(0, 24), files: [...parsed.files, ...kept.files], refused: [...parsed.refused, ...kept.refused] };
       let reply;
       if (text) reply = await runTurn(thread, text, emit, abort, files, inbound);
       else {
@@ -473,6 +479,8 @@ export function configFromEnv(env = process.env) {
     maxConcurrent: Number(env.SDK_BRIDGE_MAX_CONCURRENT || 1),
     denySessions: list(env.SDK_BRIDGE_DENY_SESSIONS),
     filesUrl: (env.SDK_BRIDGE_FILES_URL || "").trim() || undefined,
+    // Kept files (kept_files.mjs): SDK_BRIDGE_KEPT_FILES_URL, or next to SDK_BRIDGE_FILES_URL.
+    keptFilesUrl: keptFilesRoute(env, (env.SDK_BRIDGE_FILES_URL || "").trim()) || undefined,
   };
   if (config.filesUrl && !filesUrlOk(config.filesUrl))
     throw new Error("SDK_BRIDGE_FILES_URL must be OpenBot's https (or private http) /api/agent-fabric/attachments");

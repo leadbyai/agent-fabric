@@ -967,7 +967,7 @@ test("an over-limit body is answered in the chat, never 413, and never reaches t
 test("the reply-folder prompt states the mode's limits", async (t) => {
   const s = await sendFileSetup(t, {});
   await s.post(s.turn);
-  assert.match(s.sdkCalls[0], /8 MB each and 24 MB in all/);
+  assert.match(s.sdkCalls[0], /25 MB each and 32 MB in all/);
   assert.match(s.sdkCalls[0], /pictures and screenshots too/);
   const { post } = await filesSetup(t, {});
   await post({ openbotRun: "signed" });
@@ -1064,4 +1064,56 @@ test("date-note lookalikes stay as sent", () => {
     assert.deepEqual(stripOpenbotInjections(t, (l) => lines.push(l)), { text: t, dateHint: null });
     assert.equal(lines.length, 0);
   }
+});
+
+// Files the LeadByAI companion keeps for a person (kept_files.mjs).
+async function companionStub(t, files) {
+  const asked = [];
+  const server = createServer(async (req, res) => {
+    let raw = ""; for await (const c of req) raw += c;
+    const body = JSON.parse(raw);
+    asked.push({ path: req.url, credential: req.headers["x-agent-fabric-credential"], body });
+    const f = files[body.attachmentId];
+    if (!f) { res.writeHead(404, { "content-type": "application/json" }); return res.end('{"error":"no"}'); }
+    res.writeHead(200, { "content-type": f.mime, "content-length": String(f.data.length) }); res.end(f.data);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}/api/agent-fabric/files`, asked };
+}
+
+test("a kept file linked in the message is fetched for this run and saved in the inbox; another chat's is refused", async (t) => {
+  const ID1 = "11111111-1111-4111-8111-111111111111", ID2 = "22222222-2222-4222-8222-222222222222";
+  const zip = Buffer.from("PK\x03\x04 kept");
+  const c = await companionStub(t, { [ID1]: { mime: "application/zip", data: zip } });
+  const s = await inboundSetup(t, { keptFilesUrl: c.url });
+  const r = await s.post(`see [plans.zip](/api/lbai/bigfiles/${ID1}/plans%20v2.zip) and /api/lbai/bigfiles/${ID2}/old.zip`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(c.asked.map((a) => [a.path, a.credential, a.body]), [
+    ["/api/agent-fabric/files", `Bearer ${TOKEN}`, { run: "signed", attachmentId: ID1 }],
+    ["/api/agent-fabric/files", `Bearer ${TOKEN}`, { run: "signed", attachmentId: ID2 }]]);
+  const line = s.prompts[0].match(/^- (\.openbot-inbox\/[0-9a-f]{24}\/\S+) \(application\/zip; (\d+) bytes\)$/m);
+  assert.ok(line, s.prompts[0]);
+  assert.ok(fread(path.join(s.dir, line[1])).equals(zip));
+  assert.match(s.prompts[0] + r.text, /old\.zip/);
+});
+
+test("no signed run or no route: no kept file is fetched", async (t) => {
+  const ID1 = "11111111-1111-4111-8111-111111111111";
+  const c = await companionStub(t, { [ID1]: { mime: "application/zip", data: Buffer.from("x") } });
+  const s = await inboundSetup(t, { keptFilesUrl: c.url });
+  await s.post(`/api/lbai/bigfiles/${ID1}/a.zip`, {});
+  const s2 = await inboundSetup(t);
+  await s2.post(`/api/lbai/bigfiles/${ID1}/a.zip`);
+  assert.equal(c.asked.length, 0);
+});
+
+test("kept-file route: explicit, or next to the attachments route; never a public plain-http name", async () => {
+  const { keptFilesRoute, keptLinks } = await import("./kept_files.mjs");
+  assert.equal(keptFilesRoute({}, "http://10.0.0.5:3300/api/agent-fabric/attachments"), "http://10.0.0.5:3300/api/agent-fabric/files");
+  assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: "http://companion:3300/api/agent-fabric/files" }), "http://companion:3300/api/agent-fabric/files");
+  assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: "http://x.example.com/api/agent-fabric/files" }), null);
+  assert.equal(keptFilesRoute({}, undefined), null);
+  assert.deepEqual(keptLinks("/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/..%2F..%2Fetc%2Fpasswd"),
+    [{ id: "11111111-1111-4111-8111-111111111111", name: "passwd" }]);
 });
