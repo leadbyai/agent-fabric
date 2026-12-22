@@ -3082,7 +3082,7 @@ class Handler(BaseHTTPRequestHandler):
                     # Never for a client key: OpenBot's browser and file hand-back are OpenBot's alone.
                     browser_turn = None if self.client else herdr_browser.open_turn(
                         body.get("forwardedProps"), self.headers.get("Authorization"),
-                        outbox, self.gateway_address())
+                        outbox, self.gateway_address(), body.get("messages"))
                 except OSError as exc:
                     self.log_message("OpenBot browser unavailable for this request (%s)", type(exc).__name__)
                 if browser_turn is not None:
