@@ -379,12 +379,52 @@ OPENBOT_INJECTED_TAGS = frozenset({"openbot_working_rules", "conversation_instru
 _REMINDER_OPEN = "<system-reminder>"
 _REMINDER_CLOSE = "</system-reminder>"
 _FIRST_TAG = re.compile(r"\s*<([A-Za-z_][\w-]*)[\s/>]")
-_DATE_NOTE = re.compile(r"\s*<date_and_time>([^<>\n]{1,200})</date_and_time>\s*\Z")
+# OpenBot's closing date note (first turn, and again whenever its text changes): a fixed head line, the date and
+# hour, then optionally its clock-tool line, <your_skills>, and on routine runs <run_mode>/<routine_checklist>. It is
+# removed only in exactly that shape at the very end. The clock line and skills go; a routine's run mode and
+# checklist stay (the routine needs them); the date becomes the "(Sent ...)" hint.
+_NOTE_HEAD = "<date_and_time>\n(A note from the app running this conversation, not a message from the person.) "
+_NOTE_TAIL = "\n</date_and_time>"
+_NOTE_DATE = re.compile(
+    r"Today is ([A-Z][a-z]+day), (\d{4}-\d\d-\d\d) (?:in the person's time zone, ([\w/+-]{1,64}) \((UTC[+-]\d\d:\d\d)\), "
+    r"and the time there is|\(UTC\), and the time is) (between \d\d:00 and (?:\d\d:00|midnight)|not known)(?: UTC)?\. ")
+_NOTE_CLOCK = "That time is when this run began. For the exact time now, call openbot_current_time."
+_NOTE_SKILLS = re.compile(r"<your_skills>\n.*?\n</your_skills>", re.S)
+
+
+def _strip_date_note(text: str) -> tuple[str, str | None]:
+    """(text without OpenBot's closing note, date hint or None)."""
+    body = text.rstrip()
+    start = body.rfind(_NOTE_HEAD)
+    if start < 0 or not body.endswith(_NOTE_TAIL) or (start and body[start - 1] != "\n"):
+        return text, None
+    note = body[start + len(_NOTE_HEAD):-len(_NOTE_TAIL)]
+    first, _, more = note.partition("\n\n")
+    when = _NOTE_DATE.match(first)
+    if not when or "\n" in first:
+        return text, None
+    day, date, zone, offset, hour = when.groups()
+    more = _NOTE_SKILLS.sub("", more).replace(_NOTE_CLOCK, "", 1)
+    more = re.sub(r"\n{3,}", "\n\n", more).strip()
+    hint = f"{day}, {date}, {hour}, {zone} ({offset})" if zone else f"{day}, {date}, {hour} UTC"
+    return body[:start].rstrip() + (f"\n\n{more}" if more else ""), hint
+
+
+# OpenBot 1.3.x also sends, on a new Bot's second turn, a tool list that starts with this one sentence before
+# <your_tools>. Only this exact sentence, then a line break, then <your_tools>, is accepted ahead of the tag;
+# any other text in front keeps the block.
+OPENBOT_TOOLS_CHANGED = ("What you can use has changed since earlier in this conversation. "
+                         "This list replaces the earlier one.")
+_TOOLS_CHANGED = re.compile(r"\s*" + re.escape(OPENBOT_TOOLS_CHANGED) + r"\n{1,2}<your_tools>\n")
 
 
 def _openbot_block(inner: str) -> bool:
+    if _REMINDER_OPEN in inner:
+        return False
+    if _TOOLS_CHANGED.match(inner):
+        return True
     match = _FIRST_TAG.match(inner)
-    return bool(match) and match.group(1) in OPENBOT_INJECTED_TAGS and _REMINDER_OPEN not in inner
+    return bool(match) and match.group(1) in OPENBOT_INJECTED_TAGS
 
 
 def strip_openbot_injections(text: str) -> tuple[str, str | None]:
@@ -392,9 +432,9 @@ def strip_openbot_injections(text: str) -> tuple[str, str | None]:
     if not isinstance(text, str) or ("<system-reminder>" not in text and "<date_and_time>" not in text):
         return text, None
     rest, date_hint, blocks = text, None, 0
-    note = _DATE_NOTE.search(rest)
-    if note:
-        date_hint, rest, blocks = note.group(1).strip(), rest[:note.start()], blocks + 1
+    rest, date_hint = _strip_date_note(rest)
+    if date_hint:
+        blocks += 1
     while True:  # trailing blocks
         tail = rest.rstrip()
         start = tail.rfind(_REMINDER_OPEN)
