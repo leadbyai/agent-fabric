@@ -320,7 +320,7 @@ def refuse(lines: list, step: int, now: dict) -> None:
     # Only the files of the line it comes nearest to are named: what another line counts on may mean nothing here.
     fits = lambda line, n: any(stands(line, i, now, [n]) for i in steps_of(line))
     near = max(lines, key=lambda line: sum(1 if fits(line, n) else -1 for n in line["files"]))
-    odd = [n for n in near["files"] if not any(fits(line, n) for line in lines if n in line["files"])]
+    odd = sorted((n for n in near["files"] if not any(fits(line, n) for line in lines if n in line["files"])), key=lambda n: now[n] is None)   # missing ones last
     raise Refused(("not a version this was made for: " if odd else "these files don't belong together: ")
                   + ", ".join(f"{n} {short(now[n], 'missing')}" for n in odd or near["files"]))
 
