@@ -3163,7 +3163,8 @@ class Handler(BaseHTTPRequestHandler):
                 kept, kept_notes = kept_files.fetch_linked(
                     user_text, body.get("forwardedProps"), self.headers.get("Authorization"),
                     kept_files.files_route(herdr_browser.callback_url()),
-                    room=MAX_FILES - len(attachments), log=self.log_message)
+                    room=MAX_FILES - len(attachments),
+                    used=sum(len(item[2]) for item in attachments), log=self.log_message)
                 if kept or kept_notes:
                     attachments = list(attachments) + kept
                     user_text += kept_files.note_text(kept_notes)

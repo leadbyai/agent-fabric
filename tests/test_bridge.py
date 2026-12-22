@@ -192,7 +192,7 @@ class BridgeTests(unittest.TestCase):
         kept = "11111111-1111-4111-8111-111111111111"
         asked = []
 
-        def fake_fetch_linked(text, props, credential, route, *, room, log):
+        def fake_fetch_linked(text, props, credential, route, *, room, used, log):
             asked.append((props, credential, route, room))
             return [("plans v2.zip", "application/zip", b"PK\x03\x04")], ["old.zip: not in this conversation"]
 

@@ -31,6 +31,7 @@ from typing import Callable
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 MAX_FILES = 4
+MAX_LINKS = 20      # links read from one message; any beyond MAX_FILES (or the turn's room) get a note
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_TOTAL_BYTES = 32 * 1024 * 1024
 TIMEOUT_SECONDS = 60
@@ -38,10 +39,18 @@ USER_AGENT = "agent-fabric-kept-files/1.0"
 LINK = re.compile(
     r"/api/lbai/bigfiles/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([^\s)\"'<>\]]{1,300})")
 TYPE = re.compile(r"[a-z0-9.+-]{1,60}/[a-z0-9.+-]{1,80}\Z")
+UNSAFE = re.compile(r"[^A-Za-z0-9._ -]+")
+
+
+def safe_name(name: str) -> str:
+    """A file name fit for the prompt: the last path part, no line breaks or other control or markup characters."""
+    name = os.path.basename(name.replace("\\", "/"))
+    name = UNSAFE.sub("_", name).strip(" .")[:100]
+    return name or "file"
 
 
 def links(text: str) -> list[tuple[str, str]]:
-    """The kept-file links in the person's text: (id, file name), each id once, at most MAX_FILES."""
+    """The kept-file links in the person's text: (id, file name), each id once, at most MAX_LINKS."""
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     for match in LINK.finditer(text or ""):
@@ -53,8 +62,8 @@ def links(text: str) -> list[tuple[str, str]]:
             name = unquote(match.group(2), errors="strict")
         except UnicodeDecodeError:
             name = "file"
-        out.append((file_id, os.path.basename(name.replace("\\", "/")) or "file"))
-        if len(out) >= MAX_FILES:
+        out.append((file_id, safe_name(name)))
+        if len(out) >= MAX_LINKS:
             break
     return out
 
@@ -98,8 +107,22 @@ def _assertion(forwarded_props: object) -> str | None:
     return value if isinstance(value, str) and 1 <= len(value) <= 4096 else None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is refused, never followed: the credential must not go to another address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def no_redirect_open(request, timeout=None):
+    return _OPENER.open(request, timeout=timeout)
+
+
 def fetch(url: str, credential: str, assertion: str, file_id: str,
-          opener: Callable = urllib.request.urlopen) -> tuple[str, bytes]:
+          opener: Callable = no_redirect_open) -> tuple[str, bytes]:
     """One kept file's (content type, bytes); ValueError with a short reason when it can't be had."""
     request = urllib.request.Request(
         url, method="POST", data=json.dumps({"run": assertion, "attachmentId": file_id}).encode("ascii"),
@@ -116,16 +139,19 @@ def fetch(url: str, credential: str, assertion: str, file_id: str,
             mime = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
             return (mime if TYPE.match(mime) else "application/octet-stream"), data
     except urllib.error.HTTPError as error:
+        if 300 <= error.code < 400:
+            raise ValueError("the file store redirected; refused") from None
         raise ValueError("not in this conversation" if error.code == 404 else f"refused ({error.code})") from None
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise ValueError("could not reach the file store") from error
 
 
 def fetch_linked(text: str, forwarded_props: object, credential: str | None, route: str | None, *,
-                 room: int = MAX_FILES, log: Callable[..., None] = lambda *a: None,
-                 opener: Callable = urllib.request.urlopen) -> tuple[list[tuple[str, str, bytes]], list[str]]:
+                 room: int = MAX_FILES, used: int = 0, log: Callable[..., None] = lambda *a: None,
+                 opener: Callable = no_redirect_open) -> tuple[list[tuple[str, str, bytes]], list[str]]:
     """The linked kept files as attachments (name, type, bytes), and a note for each that couldn't be had.
 
+    `used` is the bytes the person attached already: the turn's files stay within MAX_TOTAL_BYTES together.
     Nothing happens without a route, a signed run and a credential, or when the text links no kept file."""
     found = links(text)
     assertion = _assertion(forwarded_props)
@@ -133,8 +159,11 @@ def fetch_linked(text: str, forwarded_props: object, credential: str | None, rou
         return [], []
     files: list[tuple[str, str, bytes]] = []
     notes: list[str] = []
-    total = 0
-    for file_id, name in found[:max(0, room)]:
+    total = max(0, used)
+    take = max(0, min(room, MAX_FILES))
+    for _, name in found[take:]:
+        notes.append(f"{name}: not opened, one message brings at most {MAX_FILES} files")
+    for file_id, name in found[:take]:
         try:
             mime, data = fetch(route, credential, assertion, file_id, opener=opener)
             if total + len(data) > MAX_TOTAL_BYTES:
