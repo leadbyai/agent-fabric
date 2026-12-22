@@ -9,6 +9,8 @@ Hermes writes every round into `<its home>/state.db`. This module finds exactly 
 searching: the process's environment names its home (HERMES_HOME). In it, it looks for the person's message that BEGINS with
 this request's id, which this gateway made up for this request alone, and only since the request was sent. Then:
 - "answered": the round's last message is the agent's own, finished ("stop"), with no tool call to come. Its text is given back.
+- "said-nothing": the same, but the agent PROVABLY had no words for the person: since its last tool call it wrote this request's
+  marker pair with nothing in it, and nothing else, and no other pair of this request has words in it.
 - "not-processed", "incomplete": Hermes closed the round itself. That is told by Hermes's own mark on the row
   (display_kind = failed_turn), never by its words: an agent can write the same words, but not the mark. "not-processed" only
   when nothing but the person's message stands before it, so nothing was done; anything else is "incomplete".
@@ -20,6 +22,7 @@ where a reader never holds up the writer. Nothing of Hermes's own error text is 
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -116,8 +119,21 @@ def _round(db: sqlite3.Connection, marker_id: str, since: float) -> list[sqlite3
     return rows
 
 
+def _said_nothing(rows: list[sqlite3.Row], marker_id: str) -> bool:
+    pair = re.compile(rf"OPENBOT_BEGIN_{re.escape(marker_id)}\s*(.*?)\s*OPENBOT_END_{re.escape(marker_id)}", flags=re.DOTALL)
+    said, last = [], []  # the agent's texts in the whole round, and since its last tool call
+    for row in rows[1:]:
+        if row["role"] == "assistant":
+            said.append(str(row["content"] or ""))
+            last.append(said[-1])
+        if row["role"] == "tool" or row["tool_calls"]:
+            last = []
+    return (any(pair.search(text) for text in last) and not pair.sub("", "\n".join(last)).strip()
+            and not any(inner.strip() for text in said for inner in pair.findall(text)))
+
+
 def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
-    """("answered", its text), ("not-processed", "") or ("incomplete", ""); None while it can't be told.
+    """("answered", its text), ("said-nothing", ""), ("not-processed", "") or ("incomplete", ""); None while it can't be told.
 
     `since`: when the request was sent, as time.time(). Raises Unavailable when there is no record to read."""
     try:
@@ -139,5 +155,5 @@ def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
         nothing = not between and not last["tool_calls"] and str(last["content"] or "").startswith(NOT_PROCESSED)
         return ("not-processed" if nothing else "incomplete"), ""
     if last["display_kind"] is None and not last["tool_calls"] and last["finish_reason"] == "stop":
-        return "answered", str(last["content"] or "")
+        return ("said-nothing", "") if _said_nothing(rows, marker_id) else ("answered", str(last["content"] or ""))
     return None

@@ -55,7 +55,7 @@ def _recorded(form, before, after, transcript):
     """A Herdr gateway as ops/files-without-words leaves it. That tool is older than this file and has a table of its own."""
     return {"line": f"Herdr gateway with files without words, {form}", "source": "made by ops/files-without-words from the form it names so",
             "files": {"transcript_reply.py": {"installed": transcript},     # its limits and its note are used, so it has to be the known one
-                      "hermes_record.py": {"hermes-record": "c6a7b2c8178008b5e4409133273c353d97c8a455cca513d4f02bd27b508f048b"},
+                      "hermes_record.py": {"hermes-record": "8bcbbf317857fa48b127e4617442624eb828fe0ca68788cf7ea6fe2c7dbf71e8"},
                       "bridge.py": {"installed": before, "hermes-record": after}}}
 
 
@@ -84,25 +84,25 @@ LINES = [
     {"line": "Herdr gateway, 20a4409", "source": "commit 20a4409",
      "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4")},
     _recorded("c6bbd1d, installed", "b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7",
-              "a3720487cd3c5faf20664b5a19bc85f7bd49c333d120a40d928fe8f51d117233", _REPLY_1),
+              "97bf633539d6257d4c90a84cf9f5d2f2e9d6607efccf95901e17d13489388633", _REPLY_1),
     _recorded("c6bbd1d, pending (#144, #145)", "d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae",
-              "90e764cc0f30caba12e0f246e79972c7baee737839013649af35043dedb874cb", _REPLY_1),
+              "07c9683fbca82126a7b8756a79e8c9405e852316398954bfcefe7c672c441036", _REPLY_1),
     _recorded("0bc49eaa, installed", "10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484",
-              "1929af062ab71416de1b3a01a6ba6167a3a7521adef836fbda9e00d54a3275bc", _REPLY_2),
+              "73f4f9db81cf7aa2ef9123e4189d5b60d59d817809ab70fc317f01f510729532", _REPLY_2),
     _recorded("0bc49eaa, pending (#142, #146)", "16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd",
-              "841b28a1b9b2d50c681767bbcb8308d27f51887dc9c627716f183842feac1e84", _REPLY_2),
+              "a10c709d2b64860e1b3f435054b78383619ccd78134489904d697826faa7d7fb", _REPLY_2),
     _recorded("f54c942, installed", "3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1",
-              "079e3cb7e6bac5f66c5106e2b8b962c95a53ab0f36acfb172b6c8cd0b7a3a9c5", _REPLY_1),
+              "dd2978e23792ac02f3b8897928be7f015e40f07d0e9287e867f52959ffcd43d8", _REPLY_1),
     _recorded("f54c942, pending (#141, #147)", "52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0",
-              "ba9fff68c23b265b37c42eb705d40b1cdff0c911013b3c7f734d85764ee78fcc", _REPLY_1),
+              "9ccda1e5c0108ba9570ae0965e259a8cd582c344d181ff25cf148c87321bb957", _REPLY_1),
     _recorded("4d13534, installed", "39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099",
-              "51a5d3b704028b56cb8366718feb37f119d8d3524ce94fce9f39511260828797", _REPLY_1),
+              "afe92e7c8e00d9975c0ee1f5f4124184564541d1a69b2297bea007c1bd16b0ae", _REPLY_1),
     _recorded("4d13534, pending (browser first)", "5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0",
-              "64df8a61f6b2bd8c8812d3cad70a4b3788af2b1ce214bbf03d5069c7e8579103", _REPLY_1),
+              "95d5df7a5b17b108e3279549575b2f38529ec154760d49254d195f61213b5448", _REPLY_1),
     _recorded("20a4409, installed", "9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55",
-              "2f88621fd2b2ec0ccf57dc6233e26305b7071bb3232c0bcb2ccb5815fbbad16b", _REPLY_2),
+              "64af09edf1c0d6d4af9cd7a0c432363169b8ddce01a0bf498a07264c8e249c5a", _REPLY_2),
     _recorded("20a4409, pending (browser first)", "a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622",
-              "a91312b2d008014760169441c22dc0721c38f9abe18a0966178b036d02693807", _REPLY_2),
+              "1f14463e2c85956873ee56970b69d32836b7435e59b5a57347073fe30998f565", _REPLY_2),
 ]
 RECORD = "patch-record.jsonl"                                       # one line per changed file, beside the files
 RUNS = {"openbot_browser_cli.py"}                                   # added files that are programs

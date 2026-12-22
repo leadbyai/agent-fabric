@@ -36,6 +36,7 @@ METHOD_OLD = '''    def only_files(self, session: str, pane_id: str, marker_id: 
 '''
 METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_id: str, known: dict) -> str | None:
         """A Hermes agent's finished reply from its own record, when its pane doesn't show it. None while it can't be told.
+        Empty when its whole answer is the files it left.
 
         Raises the run's error when Hermes closed the round itself: no reply will come. Only in the gateway's words, since
         Hermes's own can name an account."""
@@ -59,6 +60,9 @@ METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_
             raise RuntimeError(f"Hermes did not process this request, nothing was done. {check}")
         if how == "incomplete":
             raise RuntimeError(f"Hermes run did not complete (TurnIncomplete). {check}")
+        if how == "said-nothing" and self.left_files():
+            self.log_message("reply without words, with files pilot=%s", marker_id)
+            return ""
         if how != "answered":
             return None
         try:

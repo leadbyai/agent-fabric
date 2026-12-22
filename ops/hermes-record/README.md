@@ -14,6 +14,7 @@ and its reply couldn't be fetched. For a round that failed that is misleading.
 | What the record says about this request's round | What the person gets |
 |---|---|
 | a finished answer with this request's markers | the answer, at once, with its files |
+| a finished answer that provably has no words, and the agent left files | the files alone, as `ops/files-without-words` does it for Claude Code |
 | closed by Hermes, and nothing was done | an error at once: `Hermes did not process this request, nothing was done. …` |
 | closed by Hermes, and something may have been done | an error at once: `Hermes run did not complete (TurnIncomplete). …` |
 | anything else, or no record that can be read | as before, byte for byte |
@@ -30,6 +31,8 @@ either way: the run ends with the first one found.
 - **Closed by Hermes, not by the agent.** Hermes marks its own closing row (`display_kind = failed_turn`). The mark decides, not
   the words: an agent can write the same line in an ordinary answer. "Nothing was done" is only said when nothing at all stands
   between the person's message and that row.
+- **No words, only with proof.** The round is finished, and since its last tool call the agent wrote this request's marker pair
+  with nothing in it, and nothing else; no other pair of this request has words in it.
 - **Never Hermes's own words.** They can name an account. Only the two sentences above go out, also in the log.
 
 ## What it can't do to Hermes
@@ -42,7 +45,9 @@ are checked first) is noted once per request in the gateway's log, and everythin
 `HERDR_MACHINE` it is off as well: the record is then on another machine.
 
 **Known limits.**
-- An answer without this request's markers, or with nothing between them, is as before.
+- An answer without this request's markers is as before. So is one with nothing between them when there are no files, or when
+  words stand beside the empty pair or in an earlier one: they must not be lost without an error.
+- Hermes marks its closing row since its version 0.21.5 (v2026.9.24). Rounds that an older one closes are as before.
 - Some rounds that fail get no closing row from Hermes, for example when its context is full. They are as before.
 - It can only end a round that the pane shows as ended. While Herdr says "working", the gateway waits as before.
 
@@ -56,16 +61,16 @@ in: `hermes_record.py` is there, and `bridge.py` has a line that starts `import 
 
 | Line | `bridge.py` before (after `ops/files-without-words`) | after |
 |---|---|---|
-| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `a3720487cd3c5faf20664b5a19bc85f7bd49c333d120a40d928fe8f51d117233` |
-| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `90e764cc0f30caba12e0f246e79972c7baee737839013649af35043dedb874cb` |
-| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `1929af062ab71416de1b3a01a6ba6167a3a7521adef836fbda9e00d54a3275bc` |
-| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `841b28a1b9b2d50c681767bbcb8308d27f51887dc9c627716f183842feac1e84` |
-| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `079e3cb7e6bac5f66c5106e2b8b962c95a53ab0f36acfb172b6c8cd0b7a3a9c5` |
-| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `ba9fff68c23b265b37c42eb705d40b1cdff0c911013b3c7f734d85764ee78fcc` |
-| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `51a5d3b704028b56cb8366718feb37f119d8d3524ce94fce9f39511260828797` |
-| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `64df8a61f6b2bd8c8812d3cad70a4b3788af2b1ce214bbf03d5069c7e8579103` |
-| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `2f88621fd2b2ec0ccf57dc6233e26305b7071bb3232c0bcb2ccb5815fbbad16b` |
-| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `a91312b2d008014760169441c22dc0721c38f9abe18a0966178b036d02693807` |
+| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `97bf633539d6257d4c90a84cf9f5d2f2e9d6607efccf95901e17d13489388633` |
+| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `07c9683fbca82126a7b8756a79e8c9405e852316398954bfcefe7c672c441036` |
+| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `73f4f9db81cf7aa2ef9123e4189d5b60d59d817809ab70fc317f01f510729532` |
+| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `a10c709d2b64860e1b3f435054b78383619ccd78134489904d697826faa7d7fb` |
+| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `dd2978e23792ac02f3b8897928be7f015e40f07d0e9287e867f52959ffcd43d8` |
+| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `9ccda1e5c0108ba9570ae0965e259a8cd582c344d181ff25cf148c87321bb957` |
+| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `afe92e7c8e00d9975c0ee1f5f4124184564541d1a69b2297bea007c1bd16b0ae` |
+| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `95d5df7a5b17b108e3279549575b2f38529ec154760d49254d195f61213b5448` |
+| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `64af09edf1c0d6d4af9cd7a0c432363169b8ddce01a0bf498a07264c8e249c5a` |
+| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `1f14463e2c85956873ee56970b69d32836b7435e59b5a57347073fe30998f565` |
 
 **Tests,** from the repository root:
 - `python3 -I ops/hermes-record/test_hermes_record.py`: the reader, on made-up records.

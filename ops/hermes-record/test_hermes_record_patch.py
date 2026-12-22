@@ -215,7 +215,12 @@ class TheTurns(Base):
         for rows in (ANSWERED["an answer"], CLOSED["not processed"][0]):
             SAME += [turn(rows, off="machine"), turn(rows, off="switch"), turn(rows, agent="claude"), turn(rows, agent=""), turn(rows, home="none"),
                      turn(rows, home="without a record"), turn(rows, row={"timestamp": time.time() - 3600})]
-        everyone = FROM_RECORD + ONCE + [t for t, _ in ENDS] + SAME
+        # Files and provably no words: the files alone. With words beside the empty pair, or in an earlier one: as before.
+        EMPTY = "{P}\n{B}\n{E}"
+        FILES = [turn([ASKED, NO_WORDS], file=True), turn([ASKED, TOOL, RESULT, NO_WORDS], EMPTY, file=True), turn([ASKED, NO_WORDS], EMPTY, file=True, record_at=3, again=True)]
+        SAME += [turn([ASKED, says("Revenue rose.\n{B}\n{E}")], EMPTY, file=True), turn([ASKED, {**TOOL, "content": WORDS["content"]}, RESULT, NO_WORDS], EMPTY, file=True),
+                 turn([ASKED, NO_WORDS], EMPTY), turn([ASKED], EMPTY, file=True), turn([ASKED, NO_WORDS], EMPTY, file=True, home="without a record")]
+        everyone = FROM_RECORD + ONCE + FILES + [t for t, _ in ENDS] + SAME
         for label in os.environ.get("ONLY_FORM", "").split("|") if os.environ.get("ONLY_FORM") else first.LINES:
             with self.subTest(label):
                 d = self.form(label)
@@ -235,6 +240,12 @@ class TheTurns(Base):
                             self.assertEqual(sum("reply from the Hermes record" in line for line in new["log"]), 1)
                         elif what in ONCE:
                             self.assertEqual((texts(new), kinds(new).count("TEXT_MESSAGE_START"), kinds(new)[-1]), ([THE_ANSWER], 1, "RUN_FINISHED"))
+                        elif what in FILES:
+                            self.assertIn("RUN_ERROR", kinds(old))
+                            self.assertEqual(kinds(new)[-1], "RUN_FINISHED")
+                            self.assertEqual("TOOL_CALL_ARGS" in kinds(new), "agent_files.send_file_events(" in (d / "bridge.py").read_text())
+                            self.assertTrue([] == texts(new) or texts(new)[0].startswith("![Screenshot](data:image/png"), texts(new))
+                            self.assertTrue(texts(new) or "chart.png" in new["body"])
                         elif i < len(everyone) - len(SAME):
                             errors = [e for e in first.said(new["body"]) if e["type"] == "RUN_ERROR"]
                             said = next(text for t, text in ENDS if t is what)
@@ -247,7 +258,7 @@ class TheTurns(Base):
                             self.assertLess(new["took"], 1.2)
                         else:
                             self.assertEqual((new["status"], new["body"]), (old["status"], old["body"]))
-                            if what.get("home"): self.assertEqual(sum("Hermes record unavailable" in line for line in new["log"]), what["screen"] == ONLY_PROMPT)
+                            if what.get("home"): self.assertEqual(sum("Hermes record unavailable" in line for line in new["log"]), what["screen"] != SHOWN)
                         if what.get("again"):                                           # the same run once more: the same answer, or "already submitted"
                             repeated = {"body": new["again"]}
                             self.assertEqual(texts(repeated), texts(new))

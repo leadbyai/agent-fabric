@@ -59,6 +59,22 @@ class HermesRecordTests(unittest.TestCase):
         self.write(asks(), TOOL, RESULT, says(text))
         self.assertEqual(self.end(), ("answered", text))
 
+    def test_a_finished_round_without_a_word_only_with_proof(self):
+        begin, end = f"OPENBOT_BEGIN_{MINE}", f"OPENBOT_END_{MINE}"
+        empty, words = f"{begin}\n{end}", f"{begin}\nRevenue rose.\n{end}"
+        working = {**TOOL, "content": "I'll make the chart now."}
+        for rows in ([says(empty)], [TOOL, RESULT, says(empty)], [working, RESULT, says(f"\n{begin}{end}\n")], [{**TOOL, "content": empty}, RESULT, says(empty)]):
+            with self.subTest(rows=rows):
+                self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)
+                self.assertEqual(self.end(), ("said-nothing", ""))
+        for rows in ([says("Revenue rose.\n" + empty)], [says(empty + "\nRevenue rose.")], [{**TOOL, "content": words}, RESULT, says(empty)], [TOOL, RESULT, says("Revenue rose."), says(empty)],
+                     [says("")], [says(f"OPENBOT_BEGIN_{OTHER}\nOPENBOT_END_{OTHER}")], [says(begin)], [says(empty + words)]):
+            with self.subTest(rows=rows):
+                self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)
+                self.assertEqual(self.end(), ("answered", rows[-1]["content"]))
+        self.db.execute("DELETE FROM messages"); self.write(asks(), {**TOOL, "content": empty}, RESULT)
+        self.assertIsNone(self.end())
+
     def test_hermes_closed_the_round_before_anything_ran(self):
         self.write(asks(), closes(NOT_PROCESSED))
         self.assertEqual(self.end(), ("not-processed", ""))
