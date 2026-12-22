@@ -267,7 +267,7 @@ class WithoutMarkersTests(unittest.TestCase):
     def test_e_what_is_left_of_a_marker_is_taken_off(self):
         begin, end = f"OPENBOT_BEGIN_{MINE}", f"OPENBOT_END_{MINE}"
         for text in (f"{begin}\nRevenue rose.", f"Revenue rose.\n{end}", f"{begin} Revenue rose.", f"Revenue rose. {end}", f"`{begin}`\n\nRevenue rose.\n\n**OPENBOT_END**", "OPENBOT_BEGIN_A1B2\nRevenue rose.",
-                     f"{end}\nRevenue rose.\n{begin}", f"[OpenBot pilot request {MINE}]\nRevenue rose.", "Revenue rose.\n<your response>",
+                     f"{end}\nRevenue rose.\n{begin}", f"[OpenBot pilot request {MINE}]\nRevenue rose.", "Revenue rose.\n<your response>", f"openbot_begin_{MINE.lower()}\nRevenue rose.\nopenbot_end_{MINE.lower()}",
                      f"A note.\nOPENBOT_BEGIN_{OTHER}\nRevenue rose.\nOPENBOT_END_{OTHER}\nDone."):
             self.expect("Revenue rose.", asks(), says(text))
         self.expect("Revenue rose.\n\n    code\n\nCosts fell.  \nDone.", asks(), says(f"Revenue rose.\n\n    code\n\nCosts fell.  \nDone.\n{end}"))
