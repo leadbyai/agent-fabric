@@ -39,10 +39,43 @@ export function safeFilename(name) {
 export const OPENBOT_INJECTED_TAGS = new Set(["openbot_working_rules", "conversation_instructions", "your_tools"]);
 const REMINDER_OPEN = "<system-reminder>", REMINDER_CLOSE = "</system-reminder>";
 const FIRST_TAG = /^\s*<([A-Za-z_][\w-]*)[\s/>]/;
-const DATE_NOTE = /\s*<date_and_time>([^<>\n]{1,200})<\/date_and_time>\s*$/;
+// OpenBot's closing date note (first turn, and again whenever its text changes): a fixed head line, the date and
+// hour, then optionally its clock-tool line, <your_skills>, and on routine runs <run_mode>/<routine_checklist>. It is
+// removed only in exactly that shape at the very end. The clock line and skills go; a routine's run mode and
+// checklist stay (the routine needs them); the date becomes the "(Sent ...)" hint. Same rules as bridge.py.
+const NOTE_HEAD = "<date_and_time>\n(A note from the app running this conversation, not a message from the person.) ";
+const NOTE_TAIL = "\n</date_and_time>";
+const NOTE_DATE = new RegExp(
+  "^Today is ([A-Z][a-z]+day), (\\d{4}-\\d\\d-\\d\\d) (?:in the person's time zone, ([\\w/+-]{1,64}) \\((UTC[+-]\\d\\d:\\d\\d)\\), " +
+  "and the time there is|\\(UTC\\), and the time is) (between \\d\\d:00 and (?:\\d\\d:00|midnight)|not known)(?: UTC)?\\. ");
+const NOTE_CLOCK = "That time is when this run began. For the exact time now, call openbot_current_time.";
+const NOTE_SKILLS = /<your_skills>\n[\s\S]*?\n<\/your_skills>/g;
+
+/** { text without OpenBot's closing note, hint or null }. */
+export function stripDateNote(text) {
+  const body = text.trimEnd(), start = body.lastIndexOf(NOTE_HEAD);
+  if (start < 0 || !body.endsWith(NOTE_TAIL) || (start && body[start - 1] !== "\n")) return { text, hint: null };
+  const note = body.slice(start + NOTE_HEAD.length, -NOTE_TAIL.length);
+  const cut = note.indexOf("\n\n"), first = cut < 0 ? note : note.slice(0, cut), more0 = cut < 0 ? "" : note.slice(cut + 2);
+  const when = NOTE_DATE.exec(first);
+  if (!when || first.includes("\n")) return { text, hint: null };
+  const [, day, date, zone, offset, hour] = when;
+  const more = more0.replace(NOTE_SKILLS, "").replace(NOTE_CLOCK, "").replace(/\n{3,}/g, "\n\n").trim();
+  const hint = zone ? `${day}, ${date}, ${hour}, ${zone} (${offset})` : `${day}, ${date}, ${hour} UTC`;
+  return { text: body.slice(0, start).trimEnd() + (more ? `\n\n${more}` : ""), hint };
+}
+// OpenBot 1.3.x also sends, on a new Bot's second turn, a tool list that starts with this one sentence before
+// <your_tools>. Only this exact sentence, then a line break, then <your_tools>, is accepted ahead of the tag;
+// any other text in front keeps the block.
+export const OPENBOT_TOOLS_CHANGED =
+  "What you can use has changed since earlier in this conversation. This list replaces the earlier one.";
+const TOOLS_CHANGED = new RegExp(
+  "^\\s*" + OPENBOT_TOOLS_CHANGED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\n{1,2}<your_tools>\\n");
 const openbotBlock = (inner) => {
+  if (inner.includes(REMINDER_OPEN)) return false;
+  if (TOOLS_CHANGED.test(inner)) return true;
   const m = FIRST_TAG.exec(inner);
-  return !!m && OPENBOT_INJECTED_TAGS.has(m[1]) && !inner.includes(REMINDER_OPEN);
+  return !!m && OPENBOT_INJECTED_TAGS.has(m[1]);
 };
 
 /** Remove OpenBot's own first-turn blocks: { text, dateHint } (dateHint null when none). */
@@ -50,8 +83,8 @@ export function stripOpenbotInjections(text, log = (line) => console.log(line)) 
   if (typeof text !== "string" || (!text.includes(REMINDER_OPEN) && !text.includes("<date_and_time>")))
     return { text, dateHint: null };
   let rest = text, dateHint = null, blocks = 0;
-  const note = DATE_NOTE.exec(rest);
-  if (note) { dateHint = note[1].trim(); rest = rest.slice(0, note.index); blocks++; }
+  const noted = stripDateNote(rest);
+  if (noted.hint) { dateHint = noted.hint; rest = noted.text; blocks++; }
   for (;;) {
     const tail = rest.trimEnd(), start = tail.lastIndexOf(REMINDER_OPEN);
     if (!tail.endsWith(REMINDER_CLOSE) || start < 0 ||
