@@ -66,6 +66,69 @@ class CallbackAddress(unittest.TestCase):
             self.assertIsNone(herdr_browser.callback_url(value), value)
 
 
+def signed(**run):
+    """A run shaped as OpenBot signs it (value.signature); the gateway reads it and never checks it."""
+    return base64.urlsafe_b64encode(json.dumps(run).encode()).decode().rstrip("=") + ".c2ln"
+
+
+GROUP_TEXT = "You are Ada, one of several Bots in this group conversation with Bo. Answer only your own part.\n\nHi"
+
+
+class WhoGetsTheBrowser(unittest.TestCase):
+    def test_a_persons_own_run_does(self):
+        for run in (signed(botId="agent_a", depth=0, initiator={"kind": "person"}), signed(botId="agent_a"),
+                    "signed-run-assertion", "not json.sig", ".", signed(botId=["agent_a"])):
+            self.assertFalse(herdr_browser.run_refused(run), run)
+
+    def test_hand_offs_and_runs_no_person_started_do_not(self):
+        for run in (signed(botId="agent_a", depth=1), signed(botId="agent_a", handoff={"key": "k", "owner": "o"}),
+                    signed(botId="agent_a", initiator={"kind": "routine", "id": "r"})):
+            self.assertTrue(herdr_browser.run_refused(run), run)
+
+    def test_a_bot_openbot_switched_off_does_not(self):
+        with patch.object(herdr_browser, "OFF_BOTS", frozenset({"agent_off"})):
+            self.assertTrue(herdr_browser.run_refused(signed(botId="agent_off")))
+            self.assertFalse(herdr_browser.run_refused(signed(botId="agent_a")))
+
+    def test_group_turns_do_not(self):
+        parts = [{"type": "text", "text": GROUP_TEXT}]
+        for message in ({"role": "user", "id": "group-user:1:agent_a", "content": "hi"},
+                        {"role": "user", "id": "9b0c", "content": GROUP_TEXT}, {"role": "user", "content": parts},
+                        {"role": "user", "content": "<system-reminder>x</system-reminder>\n" + GROUP_TEXT}):
+            self.assertTrue(herdr_browser.group_turn([message]), message)
+
+    def test_a_one_to_one_chat_that_quotes_a_group_keeps_it(self):
+        for messages in ([{"role": "user", "content": GROUP_TEXT}, {"role": "user", "content": "What did that say?"}],
+                         [{"role": "user", "content": 'It said "one of several Bots in this group conversation".'}],
+                         [{"role": "assistant", "content": GROUP_TEXT}], [], None, [None], [{"role": "user"}]):
+            self.assertFalse(herdr_browser.group_turn(messages), messages)
+
+
+class Turns(unittest.TestCase):
+    def test_an_expired_turn_does_not_keep_its_credential(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, patch.object(herdr_browser, "CALLBACK_URL", "http://127.0.0.1:9/x"):
+            first = herdr_browser.open_turn({"openbotRun": "r"}, "Bearer old", Path(tmp), "http://127.0.0.1:1")
+            next(iter(herdr_browser._TURNS.values())).expires = 0
+            first.unlink()
+            second = herdr_browser.open_turn({"openbotRun": "r"}, "Bearer new", Path(tmp), "http://127.0.0.1:1")
+            self.assertEqual([t.credential for t in herdr_browser._TURNS.values()], ["Bearer new"])
+            herdr_browser.close_turn(second)
+            self.assertFalse(herdr_browser._TURNS)
+
+
+class Wording(unittest.TestCase):
+    def test_the_hint_puts_the_openbot_browser_before_a_headless_one(self):
+        hint = herdr_browser.prompt_hint(Path("/x/browser.json"), "out/browser.json", Path("/app/openbot_browser_cli.py"))
+        self.assertIn("use the OpenBot browser before Playwright or any headless browser, built-in ones included", hint)
+        for action in ("navigate <url>", "read", "screenshot"):
+            self.assertIn(f"`python3 /app/openbot_browser_cli.py out/browser.json {action}`", hint)
+        for limit in ("only in one-to-one chats", "can't click, type or sign in", "say so in your reply",
+                      "Web searches, plain fetches and automated tests"):
+            self.assertIn(limit, hint)
+        self.assertNotIn("anything on the web", hint)
+
+
 class BrowserThroughTheBridge(BridgeTests):
     """Reuses the bridge harness (test_bridge.py); only the tests below run from this class."""
 
@@ -127,6 +190,15 @@ class BrowserThroughTheBridge(BridgeTests):
         self.assertEqual(self.agent_did, [("hint", False)])
         self.assertEqual(self.openbot.calls, [])
 
+    def test_a_group_turn_hears_nothing_about_the_browser(self):
+        message = self.message("Browse the example page")
+        message["messages"][0]["id"] = "group-user:1:agent_a"
+        message["forwardedProps"] = {"openbotRun": RUN}
+        status, _ = self.request("POST", "/ag-ui", message)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.agent_did, [("hint", False)])
+        self.assertEqual(self.openbot.calls, [])
+
     def test_unknown_keys_are_refused_without_reaching_openbot(self):
         status, body = self.request("POST", "/openbot-browser/" + "A" * 43, {"action": "read"}, auth=False)
         self.assertEqual(status, 404)
@@ -175,6 +247,9 @@ def load_tests(loader, tests, pattern):
     suite = unittest.TestSuite()
     suite.addTests(loader.loadTestsFromTestCase(CallbackAddress))
     suite.addTests(loader.loadTestsFromTestCase(InstallerPins))
+    suite.addTests(loader.loadTestsFromTestCase(WhoGetsTheBrowser))
+    suite.addTests(loader.loadTestsFromTestCase(Wording))
+    suite.addTests(loader.loadTestsFromTestCase(Turns))
     for case in (BrowserThroughTheBridge, ActivityThroughTheBridge):
         for name in vars(case):
             if name.startswith("test_"):
