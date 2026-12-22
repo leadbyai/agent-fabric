@@ -71,6 +71,9 @@ def record(home: pathlib.Path) -> None:
     db = sqlite3.connect(home / "state.db")
     db.execute("PRAGMA journal_mode = WAL")
     db.execute(LAYOUT)
+    db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    db.execute("INSERT INTO schema_version VALUES (35)")
+    db.commit()
     db.close()
 
 
@@ -92,7 +95,6 @@ def play(tree: str, turns: list) -> list:
             process = subprocess.Popen(["sleep", "60"], env=names)
             case.process_info = {"foreground_processes": [{"pid": process.pid, "name": "node"}]}
             pane["agent"] = turn.get("agent", "hermes")
-            if hasattr(bridge, "hermes_record") and "switch" in turn: bridge.hermes_record.WITHOUT_MARKERS = turn["switch"]
             bridge.RECOVERY_SECONDS = turn.get("recovery", 0.5 if turn.get("record_at") or turn.get("screen_at") else usual)
             bridge.MACHINE, bridge.TRANSCRIPT_FALLBACK = "another machine" if turn.get("off") == "machine" else "", turn.get("off") != "switch"
             waiting, looks = [], []
@@ -111,6 +113,8 @@ def play(tree: str, turns: list) -> list:
                     waiting.append((turn.get("screen_at", 0), lambda: show(turn["screen"])))
                     if turn.get("home") is None:
                         waiting.append((turn.get("record_at", 0), lambda: put(home, turn["record"], fill, **turn.get("row", {}))))
+                        if turn.get("then"): waiting.append((2, lambda: put(home, turn["then"], fill)))      # written before the second look
+                    pane["agent_status"] = turn.get("status", "idle")
                 return out
             bridge.command = command
             logged.clear()
@@ -122,7 +126,7 @@ def play(tree: str, turns: list) -> list:
             again = case.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", body)[1] if turn.get("again") else ""
             key = re.search(r"[0-9a-f]{64}", answer)
             row = json.loads(case.request("GET", f"/requests/{key[0]}")[1]) if key else {}
-            process.kill(); process.wait()
+            process.kill(); process.wait(); pane["agent_status"] = "idle"
             answer = re.sub(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|call_[0-9a-f]{24}", lambda m: ids.setdefault(m[0], f"id{len(ids)}"), answer)
             answers.append({"status": status, "body": answer, "took": took, "log": list(logged), "row": row.get("state"), "again": again, "looks": len(looks),
                             "prompts": len(case.prompts)})
@@ -132,9 +136,9 @@ def play(tree: str, turns: list) -> list:
     return answers
 
 
-def in_tree(tree: pathlib.Path, turns: list) -> list:
+def in_tree(tree: pathlib.Path, turns: list, **env) -> list:
     r = subprocess.run([sys.executable, "-I", __file__, "play", str(tree), json.dumps(turns)], capture_output=True, text=True, timeout=240,
-                       env={"PATH": os.environ.get("PATH", ""), "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}, cwd=tree)
+                       env={"PATH": os.environ.get("PATH", ""), "HOME": str(tree), "PYTHONDONTWRITEBYTECODE": "1", **env}, cwd=tree)
     if r.returncode: raise AssertionError(r.stderr[-3000:])
     return json.loads(r.stdout.splitlines()[-1])
 
@@ -215,7 +219,7 @@ class TheTurns(Base):
         SAME = [turn(rows) for rows in AS_BEFORE.values()] + [turn(rows, SHOWN) for rows in (*AS_BEFORE.values(), ANSWERED["an answer"], CLOSED["not processed"][0])]
         for rows in (ANSWERED["an answer"], CLOSED["not processed"][0]):
             SAME += [turn(rows, off="machine"), turn(rows, off="switch"), turn(rows, agent="claude"), turn(rows, agent=""), turn(rows, home="none"),
-                     turn(rows, home="without a record"), turn(rows, row={"timestamp": time.time() - 3600})]
+                     turn(rows, home="without a record"), turn(rows, row={"timestamp": time.time() - 3600}), turn(rows, status="working")]
         # Files and provably no words: the files alone. With words beside the empty pair, or in an earlier one: as before.
         EMPTY = "{P}\n{B}\n{E}"
         FILES = [turn([ASKED, NO_WORDS], file=True), turn([ASKED, TOOL, RESULT, NO_WORDS], EMPTY, file=True), turn([ASKED, NO_WORDS], EMPTY, file=True, record_at=3, again=True)]
@@ -266,25 +270,33 @@ class TheTurns(Base):
                             if not texts(new): self.assertRegex(new["again"], "(is|was) already submitted or (is )?uncertain")
 
     def test_the_switch_for_an_answer_without_markers(self):
-        turn = lambda *rows, on, **more: {"screen": ONLY_PROMPT, "record": [ASKED, *rows], "switch": on, "again": True, **more}
-        wrong_id = says("A note.\nOPENBOT_BEGIN_0000000000000000\nRevenue rose.\nOPENBOT_END_0000000000000000")
-        DELIVERED = [(says("Revenue rose."),), (TOOL, RESULT, says("Revenue rose.")), (wrong_id,), (says("{B}\nRevenue rose."),)]
-        NEVER = [(NO_WORDS,), (says("Revenue rose.\n{B}\n{E}"),), (says(""),), (TOOL, RESULT), (says("Revenue rose.", finish_reason="length"),)]
-        turns = [turn(*rows, on=on) for on in (True, False) for rows in DELIVERED + NEVER] + [turn(FAILED, on=True), turn(WORDS, on=True)]
+        """Which answers count is tested on the record itself (test_hermes_record.py); here: the switch, the second look, the ledger."""
+        turn = lambda *rows, **more: {"screen": ONLY_PROMPT, "record": [ASKED, *rows], "again": True, "recovery": 0.3, **more}
+        ROSE = says("Revenue rose.")
+        DELIVERED = [turn(ROSE), turn(TOOL, RESULT, ROSE, file=True), turn(says("{B}\nRevenue rose.")), turn(ROSE, record_at=3),
+                     turn(says("An answer that looks finished."), then=[TOOL, RESULT, ROSE])]              # Hermes sent its agent on after it
+        NEVER = [turn(NO_WORDS), turn(says("Revenue rose.\n{B}\n{E}")), turn(TOOL, RESULT), turn(ROSE, recovery=0), turn(ROSE, then=[{"role": "user", "content": "more"}]),
+                 turn(ROSE, off="switch"), turn(ROSE, agent="claude"), turn(ROSE, status="working", recovery=0), turn(says(NOT_PROCESSED)), turn(says("An answer that looks finished."), then=[TOOL])]
+        ERROR = "got your message, but its reply couldn't be fetched"
         for label in ("c6bbd1d, installed", "20a4409, installed"):
-            with self.subTest(label):
-                d = self.form(label); self.assertEqual(run(d).returncode, 0)
-                got = in_tree(d, turns)
-                texts = [[e["delta"] for e in first.said(g["body"]) if e["type"] == "TEXT_MESSAGE_CONTENT"] for g in got]
-                delivered, never = len(DELIVERED), len(NEVER)
-                self.assertEqual(texts, [["Revenue rose."]] * delivered + [[]] * (never + delivered + never + 1) + [[THE_ANSWER]])
-                self.assertIn("Hermes did not process this request, nothing was done.", got[-2]["body"])
-                sources = [next((re.search(r"reply_source=(\w+)", line)[1] for line in g["log"] if "reply_source=" in line), None) for g in got]
-                self.assertEqual(sources, ["transcript_unmarked"] * delivered + [None] * (never + delivered + never + 1) + ["transcript"])
-                self.assertEqual([g["row"] for g in got], ["finished"] * delivered + ["uncertain"] * (never + delivered + never + 1) + ["finished"])
-        sys.path.insert(0, str(HERE))
-        import hermes_record
-        self.assertIs(hermes_record.WITHOUT_MARKERS, False, "off until it is decided")
+            d = self.form(label); self.assertEqual(run(d).returncode, 0)
+            for switch, delivered in (("1", DELIVERED), ("0", []), ("", []), ("true", []), (None, [])):
+                never = NEVER + DELIVERED if switch == "0" else DELIVERED[:1] if switch != "1" else NEVER
+                with self.subTest(label, switch=switch):
+                    got = in_tree(d, delivered + never + [turn(WORDS), turn(FAILED)], **({} if switch is None else {"OPENBOT_BRIDGE_HERMES_WITHOUT_MARKERS": switch}))
+                    *got, words, failed = got
+                    for what, g in zip(delivered + never, got):
+                        with self.subTest(turn=what):
+                            texts = [e["delta"] for e in first.said(g["body"]) if e["type"] == "TEXT_MESSAGE_CONTENT"]
+                            if what in delivered:
+                                self.assertEqual([t.split("\n\n![Screenshot](data:image/png")[0] for t in texts], ["Revenue rose."])
+                                self.assertEqual((g["row"], sum("reply_source=transcript_unmarked" in line for line in g["log"])), ("finished", 1))
+                                self.assertEqual("chart.png" in g["body"] or "data:image/png" in g["body"], bool(what.get("file")))
+                            else:
+                                self.assertEqual((texts, ERROR in g["body"], g["row"]), ([], True, "uncertain"))
+                    self.assertIn("Revenue rose.", words["body"])
+                    self.assertIn("reply_source=transcript request", " ".join(words["log"]))
+                    self.assertIn("Hermes did not process this request, nothing was done.", failed["body"])
 
     def test_a_very_long_answer_is_cut_as_one_from_a_transcript(self):
         d = self.form("c6bbd1d, installed"); self.assertEqual(run(d).returncode, 0)

@@ -9,6 +9,8 @@ Hermes writes every round into `<its home>/state.db`. This module finds exactly 
 searching: the process's environment names its home (HERMES_HOME). In it, it looks for the person's message that BEGINS with
 this request's id, which this gateway made up for this request alone, and only since the request was sent. Then:
 - "answered": the round's last message is the agent's own, finished ("stop"), with no tool call to come. Its text is given back.
+- "unmarked": the same, but without this request's markers, and it is certainly the answer to this one message: nobody wrote
+  anything else into the round, nothing follows it, and Hermes noted no failure. What is left of a marker is taken off.
 - "said-nothing": the same, but the agent PROVABLY had no words for the person: since its last tool call it wrote this request's
   marker pair with nothing in it, and nothing else, and no other pair of this request has words in it.
 - "not-processed", "incomplete": Hermes closed the round itself. That is told by Hermes's own mark on the row
@@ -41,9 +43,15 @@ CLOSED_BY_HERMES = "failed_turn"
 # Hermes's own line when no tool ran. Not to recognise the row (its mark does that), only to tell this ending from others it
 # marks the same way, an interrupted automatic run for one.
 NOT_PROCESSED = "Your request was not processed."
-# THE SWITCH: is a finished answer delivered when the agent forgot this request's markers? True does what the gateway has always
-# done for Claude Code. False: as before, the person waits and then reads that the reply couldn't be fetched.
-WITHOUT_MARKERS = False
+# The switch: is a finished answer delivered when the agent forgot this request's markers? Off unless the gateway's settings say 1.
+WITHOUT_MARKERS = os.environ.get("OPENBOT_BRIDGE_HERMES_WITHOUT_MARKERS", "0").strip() == "1"
+# For that only: the oldest layout (schema_version) whose rows were checked for it. An older record is read as before.
+LAYOUT = 35
+# How Hermes's own closing lines begin. Its older versions wrote them without the mark.
+CLOSING_LINES = (NOT_PROCESSED, "This turn did not complete.", "An automated delivery was interrupted")
+ANY_PAIR = re.compile(r"OPENBOT_BEGIN_(\w+)\s*(.*?)\s*OPENBOT_END_\1", flags=re.DOTALL)
+# What can be left of the gateway's own lines in an answer: a marker, the id of the request, the placeholder between the markers.
+REMNANT = re.compile(r"[`*]*(?:OPENBOT_(?:BEGIN|END)\w*|\[OpenBot pilot request\b[^\]\n]*\]?|<your response>)[`*]*")
 
 _known: dict[tuple, str | None] = {}  # a file, as it was: None, or what it lacks
 
@@ -99,8 +107,10 @@ def _open(home: Path) -> sqlite3.Connection:
         raise
 
 
-def _round(db: sqlite3.Connection, marker_id: str, since: float) -> list[sqlite3.Row] | None:
-    """The messages of the round this request began, the person's own first; None when the request isn't there (yet)."""
+def _round(db: sqlite3.Connection, marker_id: str, since: float) -> tuple[list[sqlite3.Row], bool]:
+    """(the messages of the round this request began, the person's own first; is that a round of its own, and the last one).
+
+    Empty when the request isn't there (yet)."""
     db.row_factory = sqlite3.Row
     # This gateway puts its own id in front of the person's words, so it is the FIRST one in the message. One that somebody
     # quoted stands behind it.
@@ -110,16 +120,42 @@ def _round(db: sqlite3.Connection, marker_id: str, since: float) -> list[sqlite3
         " AND display_kind IS NULL AND instr(substr(content, 1, ?), ?) > 0 AND instr(content, ?) = instr(content, ?) ORDER BY id LIMIT 1",
         (NEWEST, since, PROMPT_HEAD, f"{tag}{marker_id}]", f"{tag}{marker_id}]", tag)).fetchone()
     if asked is None:
-        return None
+        return [], False
+    # A message that Hermes "redirected" into a running round follows a piece of that round, not the end of one.
+    before = db.execute("SELECT role, finish_reason, display_kind FROM messages WHERE session_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                        (asked["session_id"], asked["id"])).fetchone()
+    own = before is None or before["role"] == "assistant" and (before["finish_reason"] == "stop" or before["display_kind"] == CLOSED_BY_HERMES)
     rows = []
     for row in db.execute(
             "SELECT role, content, tool_calls, finish_reason, display_kind FROM messages WHERE session_id = ? AND id >= ?"
             " ORDER BY id LIMIT 5000", (asked["session_id"], asked["id"])):
-        # The next message of a person begins another round. (One typed into a running round has a mark of its own.)
+        # The next message of a person begins another round. (One typed into a running round mostly has a mark of its own. One that
+        # Hermes "redirected" into it has none: this round then ends here without an answer, and nothing is said about it.)
         if rows and row["role"] == "user" and row["display_kind"] is None:
-            break
+            return rows, False
         rows.append(row)
-    return rows
+    return rows, own and len(rows) < 5000
+
+
+def _layout(db: sqlite3.Connection) -> int:
+    try:
+        return int(db.execute("SELECT max(version) FROM schema_version").fetchone()[0])
+    except (sqlite3.Error, TypeError, ValueError):
+        return 0
+
+
+def _without_markers(rows: list[sqlite3.Row]) -> str:
+    """The words of the answer that ended this round, though the agent forgot the markers; "" when that isn't certain.
+
+    Certain is: exactly one message of a person in the round, no closing row and no closing line of Hermes's. (That the answer is
+    the agent's own and finished, that the round is this request's own and that nothing follows it, has been looked at before.)
+    As with Claude Code, a pair with another id gives its inside: what stands outside was never meant for the person."""
+    text = str(rows[-1]["content"] or "").strip()
+    if any(row["role"] == "user" or row["display_kind"] == CLOSED_BY_HERMES for row in rows[1:]) or text.startswith(CLOSING_LINES):
+        return ""
+    pairs = ANY_PAIR.findall(text)
+    lines = [(line, REMNANT.sub("", line)) for line in (pairs[-1][1] if pairs else text).splitlines()]
+    return "\n".join(line if rest == line else rest.strip() for line, rest in lines if rest == line or rest.strip()).strip()
 
 
 def _said_nothing(rows: list[sqlite3.Row], marker_id: str) -> bool:
@@ -136,20 +172,22 @@ def _said_nothing(rows: list[sqlite3.Row], marker_id: str) -> bool:
 
 
 def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
-    """("answered", its text), ("said-nothing", ""), ("not-processed", "") or ("incomplete", ""); None while it can't be told.
+    """("answered", its text), ("unmarked", its words), ("said-nothing", ""), ("not-processed", "") or ("incomplete", ""); None
+    while it can't be told.
 
     `since`: when the request was sent, as time.time(). Raises Unavailable when there is no record to read."""
     try:
         db = _open(home)
         try:
             db.execute("BEGIN")  # one state of the record for both questions
-            rows = _round(db, marker_id, since - 5)
+            rows, by_itself = _round(db, marker_id, since - 5)
+            known_rows = _layout(db) >= LAYOUT
         finally:
             db.close()
     except sqlite3.Error as exc:
         # Hermes is just tidying up its files, or the look took too long: there will be another one.
         raise Unavailable(f"state.db couldn't be read just now ({type(exc).__name__})") from exc
-    if not rows or len(rows) < 2:
+    if len(rows) < 2:
         return None
     last, between = rows[-1], rows[1:-1]
     if last["role"] != "assistant":
@@ -157,6 +195,12 @@ def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
     if last["display_kind"] == CLOSED_BY_HERMES:
         nothing = not between and not last["tool_calls"] and str(last["content"] or "").startswith(NOT_PROCESSED)
         return ("not-processed" if nothing else "incomplete"), ""
+    # "stop" is only on the model's own finished answers: what Hermes writes there itself, for an error say, has no finish_reason.
     if last["display_kind"] is None and not last["tool_calls"] and last["finish_reason"] == "stop":
-        return ("said-nothing", "") if _said_nothing(rows, marker_id) else ("answered", str(last["content"] or ""))
+        if _said_nothing(rows, marker_id):
+            return "said-nothing", ""
+        text = str(last["content"] or "")
+        own = any(marker == marker_id for marker, _ in ANY_PAIR.findall(text))
+        words = _without_markers(rows) if not own and by_itself and known_rows else ""
+        return ("unmarked", words) if words else ("answered", text)
     return None

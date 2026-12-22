@@ -188,6 +188,99 @@ class HermesRecordTests(unittest.TestCase):
         t0 = time.monotonic(); self.assertEqual(self.end(), ("answered", "done")); self.assertLess(time.monotonic() - t0, 0.4)
 
 
+class WithoutMarkersTests(unittest.TestCase):
+    """A finished answer whose agent forgot this request's markers. The letters are the conditions it was allowed under."""
+    write, end = HermesRecordTests.write, HermesRecordTests.end
+
+    def setUp(self):
+        HermesRecordTests.setUp(self)
+        self.db.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+        self.layout(35)
+
+    def layout(self, number):
+        self.db.execute("DELETE FROM schema_version"); self.db.execute("INSERT INTO schema_version VALUES (?)", (number,))
+
+    def expect(self, want, *rows):
+        """`want`: the words that may be delivered; None when they may not, whatever else is said about the round."""
+        with self.subTest(rows=rows):
+            self.db.execute("DELETE FROM messages"); self.write(*rows)
+            got = self.end()
+            self.assertEqual(got[1] if got and got[0] == "unmarked" else None, want)
+
+    def test_the_answer_that_ended_this_requests_round(self):
+        self.expect("Revenue rose.", asks(), says("Revenue rose."))
+        self.expect("Revenue rose.", asks(), {**TOOL, "content": "I'll look."}, RESULT, says("Revenue rose."))
+        self.expect("I've started it. More in an hour.", asks(), says("I've started it. More in an hour."))         # an interim note as well
+        self.expect("mine", asks(OTHER), says("for someone else"), asks(), says("mine"))
+        self.expect("mine", asks(OTHER), TOOL, closes(INCOMPLETE), asks(), says("mine"))
+
+    def test_a_never_another_persons_round(self):
+        quoted = asks(OTHER, after=f" what did you say to [OpenBot pilot request {MINE}]?")
+        self.expect(None, quoted, says("a private answer"))
+        self.expect(None, {"role": "user", "content": f"x [OpenBot pilot request {OTHER}] [OpenBot pilot request {MINE}]"}, says("a private answer"))
+        self.expect(None, asks(OTHER), says("a private answer"))
+        self.expect("mine", quoted, says("a private answer"), asks(), says("mine"))
+        self.expect("mine", asks(), says("mine"))
+        self.write(asks(OTHER), says("a private answer"), session="s2")                                         # in another conversation, later
+        self.assertEqual(self.end(), ("unmarked", "mine"))
+
+    def test_b_exactly_one_persons_message(self):
+        steer = {"role": "user", "content": "also the costs", "display_kind": "steer"}
+        more = {"role": "user", "content": "also the costs"}
+        self.expect(None, asks(), TOOL, RESULT, steer, says("Both."))                                            # typed into it
+        for piece in ({"role": "assistant", "content": "Reven"}, {"role": "assistant", "content": "", "display_kind": "hidden"}):
+            self.expect(None, asks(), piece, more, says("Both."))                                               # "redirected" into it
+            self.expect(None, asks(OTHER), piece, asks(), says("Both."))                                        # and this one into another's
+        self.expect(None, asks(OTHER), TOOL, RESULT, asks(), says("Both."))
+        self.expect(None, asks(OTHER), asks(), says("Both."))
+        self.expect(None, asks(), says("Mine."), more)                                                         # queued behind it, or the next one
+        self.expect(None, asks(), says("Mine."), more, says("The costs."))
+
+    def test_c_never_text_between_steps(self):
+        self.expect(None, asks(), {**TOOL, "content": "Revenue rose, I think."})
+        self.expect(None, asks(), {**TOOL, "content": "Revenue rose, I think."}, RESULT)
+        self.expect(None, asks(), says("Revenue rose, I think."), TOOL)                                         # Hermes sent it on after an answer
+        self.expect(None, asks(), says("Revenue rose, I think."), TOOL, RESULT)
+        self.expect("Costs rose.", asks(), says("Revenue rose, I think."), TOOL, RESULT, says("Costs rose."))
+        self.expect(None, asks(), says("Revenue ro", finish_reason="length"))
+        self.expect(None, asks(), says("Revenue ro", finish_reason="interrupted"))
+        self.expect(None, asks(), says("Revenue rose.", display_kind="hidden"))
+
+    def test_d_never_an_error_or_hermess_own_line(self):
+        self.expect(None, asks(), {"role": "assistant", "content": "API call failed: someone@example.test"})       # Hermes's own text has no finish_reason
+        for line in (NOT_PROCESSED, INCOMPLETE, "An automated delivery was interrupted and was not run again."):
+            self.expect(None, asks(), closes(line))
+            self.expect(None, asks(), {"role": "assistant", "content": line})                                    # as older versions wrote it
+            self.expect(None, asks(), says(line))
+            self.expect(None, asks(), says(f"  {line} Sorry."))
+        self.expect(None, asks(), closes(INCOMPLETE), says("Revenue rose."))
+
+    def test_e_what_is_left_of_a_marker_is_taken_off(self):
+        begin, end = f"OPENBOT_BEGIN_{MINE}", f"OPENBOT_END_{MINE}"
+        for text in (f"{begin}\nRevenue rose.", f"Revenue rose.\n{end}", f"{begin} Revenue rose.", f"Revenue rose. {end}", f"`{begin}`\n\nRevenue rose.\n\n**OPENBOT_END**", "OPENBOT_BEGIN_A1B2\nRevenue rose.",
+                     f"{end}\nRevenue rose.\n{begin}", f"[OpenBot pilot request {MINE}]\nRevenue rose.", "Revenue rose.\n<your response>",
+                     f"A note.\nOPENBOT_BEGIN_{OTHER}\nRevenue rose.\nOPENBOT_END_{OTHER}\nDone."):
+            self.expect("Revenue rose.", asks(), says(text))
+        self.expect("Revenue rose.\n\n    code\n\nCosts fell.  \nDone.", asks(), says(f"Revenue rose.\n\n    code\n\nCosts fell.  \nDone.\n{end}"))
+        for text in ("", "  \n", begin, f"{end}\n{begin}", "<your response>", f"OPENBOT_BEGIN_{OTHER}\nOPENBOT_END_{OTHER}", f"Revenue rose.\n{begin}\n{end}"): self.expect(None, asks(), says(text))
+
+    def test_f_an_older_or_unreadable_record_is_as_before(self):
+        rows = asks(), says("Revenue rose.")
+        for number in (34, 30, 0, None, "x"):
+            with self.subTest(number=number):
+                self.db.execute("DROP TABLE schema_version"); self.db.execute("CREATE TABLE schema_version (version)"); self.layout(number)
+                self.expect(None, *rows)
+        self.db.execute("DROP TABLE schema_version"); self.expect(None, *rows)
+        self.db.execute("CREATE TABLE schema_version (version)"); self.layout(36); self.expect("Revenue rose.", *rows)
+        self.db.execute("ALTER TABLE messages RENAME COLUMN display_kind TO kind")
+        with self.assertRaises(Unavailable): self.end()
+
+    def test_with_markers_nothing_changes(self):
+        for text in (f"OPENBOT_BEGIN_{MINE}\nRevenue rose.\nOPENBOT_END_{MINE}", f"Revenue rose.\nOPENBOT_BEGIN_{MINE}\nOPENBOT_END_{MINE}"):
+            self.db.execute("DELETE FROM messages"); self.write(asks(), says(text))
+            self.assertEqual(self.end(), ("answered", text))
+
+
 class HomeTests(unittest.TestCase):
     def proc(self, **environments):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)

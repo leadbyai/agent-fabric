@@ -35,6 +35,23 @@ either way: the run ends with the first one found.
   with nothing in it, and nothing else; no other pair of this request has words in it.
 - **Never Hermes's own words.** They can name an account. Only the two sentences above go out, also in the log.
 
+## The switch: an answer without markers
+
+`OPENBOT_BRIDGE_HERMES_WITHOUT_MARKERS=1` in the settings of that gateway's service, then a restart. Without it, or with any
+other value, it is off. The files are the same either way.
+
+When it's on, a finished answer whose agent forgot the markers is delivered, but only when all of this holds:
+- The round began with this request, and holds exactly one message of a person: nobody typed or queued anything else into it, it
+  wasn't put into another round itself, and nothing follows it.
+- It is the answer that ended the round. Hermes can send its agent on after an answer that looks finished, and leaves no note of
+  that. So the pane must be idle, and the same answer must still be the last word at the next look, two seconds later. With
+  `OPENBOT_BRIDGE_RECOVERY_SECONDS=0` there is no next look, and the switch does nothing.
+- Hermes noted no failure in the round, and the text isn't one of its own closing lines.
+- The record has the layout this was checked with (35, Hermes 1.0.6) or a newer one.
+
+What is left of a marker is taken off. An interim note ("I've started it, more later") counts as an answer. An error that a
+model's provider sends as an ordinary answer can't be told from one.
+
 ## What it can't do to Hermes
 
 It opens the file read-only, for one look of at most half a second, and closes it again. Hermes keeps it in SQLite's WAL form,
@@ -45,10 +62,7 @@ are checked first) is noted once per request in the gateway's log, and everythin
 `HERDR_MACHINE` it is off as well: the record is then on another machine.
 
 **Known limits.**
-- **A finished answer without this request's markers is as before. That is one switch:** `WITHOUT_MARKERS` in
-  `hermes_record.py`, off for now. With `True` it is delivered, by the rule the gateway has for Claude Code (a pair with another
-  id gives its inside, otherwise the whole last text). Turning it gives that file another hash, in `ops/safe-patch` too;
-  `bridge.py` stays the same.
+- A finished answer without this request's markers is as before, unless its switch is on (below).
 - An answer with nothing between the markers is as before when there are no files, or when words stand beside the empty pair or in
   an earlier one: they must not be lost without an error. The switch doesn't change that.
 - Hermes marks its closing row since its version 0.21.5 (v2026.9.24). Rounds that an older one closes are as before.
@@ -65,16 +79,16 @@ in: `hermes_record.py` is there, and `bridge.py` has a line that starts `import 
 
 | Line | `bridge.py` before (after `ops/files-without-words`) | after |
 |---|---|---|
-| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `84234a6908593eb5ea0a8fcedc0a98a84e333e9a00ba699e14906116bc167b2f` |
-| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `f6cfff54256f7311f2d0c0b9cc9868b967d68817864539fcf53707902bcac16b` |
-| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `58a936de1c69f912a247e95bb2ab15924f09dbc844d665a56f80ee0151f7d3ce` |
-| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `30734622967437ec2d4b762d2cefaca4d053452c142eb43dde576e0e6604a34c` |
-| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `2fad440118c92cc60a370b871df6ec92f0775c7e56c35bbe3d58135cc7113eb3` |
-| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `0eb63301aa81dd026222b188f8e357deaa731539594edfd590d6ea4b091a66d4` |
-| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `5de3e7f90cdb2c121696e419572b124b53800dd9c839d4d254294c3d1b694f10` |
-| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `65015e1314e84bcb3d86be276444b264df550b217a19b5803129407537776468` |
-| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `7e95cec72a9c43c60e05b43078f3942b21d17711baf4c0b6daa5eec151e982d2` |
-| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `de20ef2b15e9a2a4530528128977363106c5c9b8cb45b5bc22c257a15ef0002e` |
+| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c` |
+| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff` |
+| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c` |
+| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada` |
+| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318` |
+| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b` |
+| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `6b1891b97ff8c6fbdd0434b14050a5ba077e71757f39bbeca11e719a51df1b51` |
+| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2` |
+| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `1c61c14c3e37c1cba530c03335872cfdd492f344f1a1d53546fc142a7bd0f257` |
+| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2` |
 
 **Tests,** from the repository root:
 - `python3 -I ops/hermes-record/test_hermes_record.py`: the reader, on made-up records.

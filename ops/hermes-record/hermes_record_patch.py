@@ -26,7 +26,8 @@ IMPORT_NEW = "import hermes_record\n" + IMPORT_OLD
 ASK_OLD = '''                    self.reply_source = "transcript"
                     return ""
 '''
-ASK_NEW = ASK_OLD + '''                recorded = self.recorded_reply(session, pane_id, marker_id, initial_agent)
+ASK_NEW = ASK_OLD + '''                # Not while the pane is at work: Hermes can send its agent on after an answer that looks finished.
+                recorded = self.recorded_reply(session, pane_id, marker_id, initial_agent) if state in ("idle", "done") else None
                 if recorded is not None:
                     reply, self.reply_source = recorded
                     return reply
@@ -63,17 +64,19 @@ METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_
         if how == "said-nothing" and self.left_files():
             self.log_message("reply without words, with files pilot=%s", marker_id)
             return "", "transcript"
-        if how != "answered":
-            return None
-        source = "transcript"
-        try:
-            reply = extract_reply(text, marker_id)
-        except RuntimeError:
-            # Without this request's markers, or with nothing between them. The second stays an error, switch or not.
-            reply = transcript_reply._clean(text, marker_id) if hermes_record.WITHOUT_MARKERS else ""
-            source = "transcript_unmarked"
-            if not reply:
+        reply, source = text, "transcript_unmarked"
+        if how == "unmarked" and hermes_record.WITHOUT_MARKERS:
+            # Only when it is still the last word at the next look: then the round has ended with it.
+            seen, self._unmarked = getattr(self, "_unmarked", None), (marker_id, text)
+            if seen != self._unmarked:
                 return None
+        elif how == "answered":
+            try:
+                reply, source = extract_reply(text, marker_id), "transcript"
+            except RuntimeError:
+                return None  # nothing between its markers, or it can't be told: as before
+        else:
+            return None
         self.log_message("reply from the Hermes record pilot=%s", marker_id)
         lines = reply.splitlines()
         if len(lines) > transcript_reply.MAX_REPLY_LINES or len(reply) > transcript_reply.MAX_REPLY_CHARS:
