@@ -35,7 +35,7 @@ import { DatabaseSync } from "node:sqlite";
 import { deliverFiles, filesUrlOk, folderSafe, replyFilesPrompt } from "./agent_files.mjs";
 import { inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
 
-export const VERSION = "0.2.5-sdk-agent";
+export const VERSION = "0.2.5-sdk-agent.1";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 const SETTING_SOURCES = ["user", "project", "local"];

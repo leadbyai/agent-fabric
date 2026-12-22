@@ -40,9 +40,18 @@ export const OPENBOT_INJECTED_TAGS = new Set(["openbot_working_rules", "conversa
 const REMINDER_OPEN = "<system-reminder>", REMINDER_CLOSE = "</system-reminder>";
 const FIRST_TAG = /^\s*<([A-Za-z_][\w-]*)[\s/>]/;
 const DATE_NOTE = /\s*<date_and_time>([^<>\n]{1,200})<\/date_and_time>\s*$/;
+// OpenBot 1.3.x also sends, on a new Bot's second turn, a tool list that starts with this one sentence before
+// <your_tools>. Only this exact sentence, then a line break, then <your_tools>, is accepted ahead of the tag;
+// any other text in front keeps the block.
+export const OPENBOT_TOOLS_CHANGED =
+  "What you can use has changed since earlier in this conversation. This list replaces the earlier one.";
+const TOOLS_CHANGED = new RegExp(
+  "^\\s*" + OPENBOT_TOOLS_CHANGED.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "\\n{1,2}<your_tools>\\n");
 const openbotBlock = (inner) => {
+  if (inner.includes(REMINDER_OPEN)) return false;
+  if (TOOLS_CHANGED.test(inner)) return true;
   const m = FIRST_TAG.exec(inner);
-  return !!m && OPENBOT_INJECTED_TAGS.has(m[1]) && !inner.includes(REMINDER_OPEN);
+  return !!m && OPENBOT_INJECTED_TAGS.has(m[1]);
 };
 
 /** Remove OpenBot's own first-turn blocks: { text, dateHint } (dateHint null when none). */
