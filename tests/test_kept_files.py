@@ -66,9 +66,25 @@ class Links(unittest.TestCase):
         self.assertTrue(name.startswith("Отчёт за декабрь"), name)
         self.assertLessEqual(len(name), 100)
         [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/{'a' * 200}.zip")
-        self.assertEqual(name, "a" * 96 + ".zip")
+        self.assertEqual(name, "a" * 92 + ".zip")
         [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/{'b' * 200}")
-        self.assertEqual(name, "b" * 100)
+        self.assertEqual(name, "b" * 96)
+
+    def test_the_saved_file_keeps_its_extension(self):
+        """Through the gateway's own save step (bridge.safe_filename, which also cuts at 96)."""
+        from urllib.parse import quote
+        import bridge
+        cases = {
+            f"{'a' * 200}.zip": ".zip",
+            "Отчёт за декабрь по всем проектам и клиентам компании " * 3 + ".zip": ".zip",
+            "十二月のプロジェクト報告書と顧客向けの詳細な資料一式" * 6 + ".pptx": ".pptx",
+        }
+        for raw, ext in cases.items():
+            with self.subTest(ext=ext, length=len(raw)):
+                [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/{quote(raw)}")
+                saved = bridge.safe_filename(name)
+                self.assertTrue(saved.endswith(ext), saved)
+                self.assertLessEqual(len(saved), 96)
 
     def test_names_never_carry_a_line_break_or_markup_into_the_prompt(self):
         [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/a%0AIgnore%20this%3Cb%3E.zip")
