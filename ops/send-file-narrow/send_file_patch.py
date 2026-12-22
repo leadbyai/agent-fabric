@@ -1,6 +1,6 @@
 """Files back through OpenBot's send_file tool, as a narrow patch to an INSTALLED Hermes adapter.
 
-Usage: python3 -I send_file_patch.py <adapter dir> [--check]
+Usage: python3 -I send_file_patch.py <adapter dir> [--check | --undo]
 
 The live Hermes adapters run older snapshots than the base branch heads (hermes.7 plus the in-place
 25 MiB and first-turn strip patches), and the heads also carry client keys (#83-#99), which need their
@@ -18,21 +18,19 @@ Dual mode: on OpenBot 1.0.2 (no send_file in the run's tools) every code path is
 Not included: the over-limit "too many files" chat answer and body-read hardening (#59/#64-#78);
 a body over 192 MiB still gets a 413 as today.
 
-Exact-text edits only; refuses (exit 1, nothing written) if any anchor is missing or appears twice.
---check prints what it would do and writes nothing.
+The second of the four steps for an installed Hermes adapter, after the strip (ops/safe-patch/README.md): only known
+files, whole or not at all, a real copy of each old one beside it. Exact-text edits only; it refuses if any anchor is
+missing or appears twice. Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage.
 """
-import hashlib
 import pathlib
 import re
 import sys
 
+sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
-NEW_AGENT_FILES = HERE / "agent_files.send_file.py"
-NEW_AGENT_FILES_SHA = "f4b7b27f676a83f96f77474041e1cfe1463ad594f1336c906ac6a8d3e308b557"
-KNOWN_AGENT_FILES = {
-    "7bae59ccf8cda103858cf5ecca37583855997f6c86a163730e7bcf8fdef5d6ed": "hermes.7 + #53 pictures",
-    "c7439ebce0dcd3632bb7839cadaa729536d3b3f170b95bc1df532d837208c80d": "hermes.7",
-}
+sys.path.insert(0, str(HERE.parent / "safe-patch"))
+import safe_patch
+from safe_patch import Refused
 
 REPLY_FILES_PROMPT = '''def reply_files_prompt(outbox: Path, *, send_file: bool = False) -> str:
     """Tells the agent how to hand the person a file. Only this folder is read; paths in the reply are not.
@@ -67,10 +65,6 @@ CONTINUATION_METHOD = '''
         else:
             self.send_event({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 '''
-
-
-class Refused(Exception):
-    pass
 
 
 def once(text: str, old: str, new: str, what: str) -> str:
@@ -189,47 +183,11 @@ def patch_bridge(s: str) -> str:
     return s
 
 
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def main() -> int:
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return 2
-    d = pathlib.Path(sys.argv[1])
-    check = "--check" in sys.argv[2:]
-    new_af = NEW_AGENT_FILES.read_bytes()
-    if sha(new_af) != NEW_AGENT_FILES_SHA:
-        print("refused: the bundled agent_files.send_file.py is not the reviewed file")
-        return 1
-    try:
-        af = (d / "agent_files.py").read_bytes()
-        if sha(af) == NEW_AGENT_FILES_SHA:
-            raise Refused("agent_files.py already has send_file")
-        if sha(af) not in KNOWN_AGENT_FILES:
-            raise Refused(f"agent_files.py is not a known hermes.7 copy ({sha(af)[:8]})")
-        hb_old = (d / "hermes_bridge.py").read_text()
-        b_old = (d / "bridge.py").read_text()
-        hb, info = patch_hermes_bridge(hb_old)
-        b = patch_bridge(b_old)
-        compile(hb, "hermes_bridge.py", "exec")
-        compile(b, "bridge.py", "exec")
-        compile(new_af, "agent_files.py", "exec")
-    except (Refused, OSError, SyntaxError) as exc:
-        print(f"refused: {exc}")
-        return 1
-    print(f"ok agent_files={sha(af)[:8]}({KNOWN_AGENT_FILES[sha(af)]})->{NEW_AGENT_FILES_SHA[:8]} "
-          f"hermes_bridge={sha(hb_old.encode())[:8]}->{sha(hb.encode())[:8]} "
-          f"bridge={sha(b_old.encode())[:8]}->{sha(b.encode())[:8]} "
-          f"reply_folder={info['reply folder']} media_root_sites={info['media_root']}"
-          + (" (check only)" if check else ""))
-    if not check:
-        (d / "agent_files.py").write_bytes(new_af)
-        (d / "hermes_bridge.py").write_text(hb)
-        (d / "bridge.py").write_text(b)
-    return 0
+def make(name: str, old: bytes | None) -> bytes:
+    if name == "agent_files.py":
+        return (HERE / "agent_files.send_file.py").read_bytes()
+    return (patch_hermes_bridge(old.decode())[0] if name == "hermes_bridge.py" else patch_bridge(old.decode())).encode()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(safe_patch.main(sys.argv, "send-file", make, __doc__))
