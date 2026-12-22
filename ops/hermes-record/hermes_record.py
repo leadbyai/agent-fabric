@@ -41,6 +41,9 @@ CLOSED_BY_HERMES = "failed_turn"
 # Hermes's own line when no tool ran. Not to recognise the row (its mark does that), only to tell this ending from others it
 # marks the same way, an interrupted automatic run for one.
 NOT_PROCESSED = "Your request was not processed."
+# THE SWITCH: is a finished answer delivered when the agent forgot this request's markers? True does what the gateway has always
+# done for Claude Code. False: as before, the person waits and then reads that the reply couldn't be fetched.
+WITHOUT_MARKERS = False
 
 _known: dict[tuple, str | None] = {}  # a file, as it was: None, or what it lacks
 

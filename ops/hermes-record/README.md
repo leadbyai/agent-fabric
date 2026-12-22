@@ -45,8 +45,12 @@ are checked first) is noted once per request in the gateway's log, and everythin
 `HERDR_MACHINE` it is off as well: the record is then on another machine.
 
 **Known limits.**
-- An answer without this request's markers is as before. So is one with nothing between them when there are no files, or when
-  words stand beside the empty pair or in an earlier one: they must not be lost without an error.
+- **A finished answer without this request's markers is as before. That is one switch:** `WITHOUT_MARKERS` in
+  `hermes_record.py`, off for now. With `True` it is delivered, by the rule the gateway has for Claude Code (a pair with another
+  id gives its inside, otherwise the whole last text). Turning it gives that file another hash, in `ops/safe-patch` too;
+  `bridge.py` stays the same.
+- An answer with nothing between the markers is as before when there are no files, or when words stand beside the empty pair or in
+  an earlier one: they must not be lost without an error. The switch doesn't change that.
 - Hermes marks its closing row since its version 0.21.5 (v2026.9.24). Rounds that an older one closes are as before.
 - Some rounds that fail get no closing row from Hermes, for example when its context is full. They are as before.
 - It can only end a round that the pane shows as ended. While Herdr says "working", the gateway waits as before.
@@ -61,16 +65,16 @@ in: `hermes_record.py` is there, and `bridge.py` has a line that starts `import 
 
 | Line | `bridge.py` before (after `ops/files-without-words`) | after |
 |---|---|---|
-| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `97bf633539d6257d4c90a84cf9f5d2f2e9d6607efccf95901e17d13489388633` |
-| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `07c9683fbca82126a7b8756a79e8c9405e852316398954bfcefe7c672c441036` |
-| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `73f4f9db81cf7aa2ef9123e4189d5b60d59d817809ab70fc317f01f510729532` |
-| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `a10c709d2b64860e1b3f435054b78383619ccd78134489904d697826faa7d7fb` |
-| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `dd2978e23792ac02f3b8897928be7f015e40f07d0e9287e867f52959ffcd43d8` |
-| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `9ccda1e5c0108ba9570ae0965e259a8cd582c344d181ff25cf148c87321bb957` |
-| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `afe92e7c8e00d9975c0ee1f5f4124184564541d1a69b2297bea007c1bd16b0ae` |
-| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `95d5df7a5b17b108e3279549575b2f38529ec154760d49254d195f61213b5448` |
-| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `64af09edf1c0d6d4af9cd7a0c432363169b8ddce01a0bf498a07264c8e249c5a` |
-| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `1f14463e2c85956873ee56970b69d32836b7435e59b5a57347073fe30998f565` |
+| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `84234a6908593eb5ea0a8fcedc0a98a84e333e9a00ba699e14906116bc167b2f` |
+| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `f6cfff54256f7311f2d0c0b9cc9868b967d68817864539fcf53707902bcac16b` |
+| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `58a936de1c69f912a247e95bb2ab15924f09dbc844d665a56f80ee0151f7d3ce` |
+| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `30734622967437ec2d4b762d2cefaca4d053452c142eb43dde576e0e6604a34c` |
+| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `2fad440118c92cc60a370b871df6ec92f0775c7e56c35bbe3d58135cc7113eb3` |
+| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `0eb63301aa81dd026222b188f8e357deaa731539594edfd590d6ea4b091a66d4` |
+| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `5de3e7f90cdb2c121696e419572b124b53800dd9c839d4d254294c3d1b694f10` |
+| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `65015e1314e84bcb3d86be276444b264df550b217a19b5803129407537776468` |
+| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `7e95cec72a9c43c60e05b43078f3942b21d17711baf4c0b6daa5eec151e982d2` |
+| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `de20ef2b15e9a2a4530528128977363106c5c9b8cb45b5bc22c257a15ef0002e` |
 
 **Tests,** from the repository root:
 - `python3 -I ops/hermes-record/test_hermes_record.py`: the reader, on made-up records.

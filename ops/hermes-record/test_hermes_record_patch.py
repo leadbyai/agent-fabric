@@ -92,6 +92,7 @@ def play(tree: str, turns: list) -> list:
             process = subprocess.Popen(["sleep", "60"], env=names)
             case.process_info = {"foreground_processes": [{"pid": process.pid, "name": "node"}]}
             pane["agent"] = turn.get("agent", "hermes")
+            if hasattr(bridge, "hermes_record") and "switch" in turn: bridge.hermes_record.WITHOUT_MARKERS = turn["switch"]
             bridge.RECOVERY_SECONDS = turn.get("recovery", 0.5 if turn.get("record_at") or turn.get("screen_at") else usual)
             bridge.MACHINE, bridge.TRANSCRIPT_FALLBACK = "another machine" if turn.get("off") == "machine" else "", turn.get("off") != "switch"
             waiting, looks = [], []
@@ -263,6 +264,27 @@ class TheTurns(Base):
                             repeated = {"body": new["again"]}
                             self.assertEqual(texts(repeated), texts(new))
                             if not texts(new): self.assertRegex(new["again"], "(is|was) already submitted or (is )?uncertain")
+
+    def test_the_switch_for_an_answer_without_markers(self):
+        turn = lambda *rows, on, **more: {"screen": ONLY_PROMPT, "record": [ASKED, *rows], "switch": on, "again": True, **more}
+        wrong_id = says("A note.\nOPENBOT_BEGIN_0000000000000000\nRevenue rose.\nOPENBOT_END_0000000000000000")
+        DELIVERED = [(says("Revenue rose."),), (TOOL, RESULT, says("Revenue rose.")), (wrong_id,), (says("{B}\nRevenue rose."),)]
+        NEVER = [(NO_WORDS,), (says("Revenue rose.\n{B}\n{E}"),), (says(""),), (TOOL, RESULT), (says("Revenue rose.", finish_reason="length"),)]
+        turns = [turn(*rows, on=on) for on in (True, False) for rows in DELIVERED + NEVER] + [turn(FAILED, on=True), turn(WORDS, on=True)]
+        for label in ("c6bbd1d, installed", "20a4409, installed"):
+            with self.subTest(label):
+                d = self.form(label); self.assertEqual(run(d).returncode, 0)
+                got = in_tree(d, turns)
+                texts = [[e["delta"] for e in first.said(g["body"]) if e["type"] == "TEXT_MESSAGE_CONTENT"] for g in got]
+                delivered, never = len(DELIVERED), len(NEVER)
+                self.assertEqual(texts, [["Revenue rose."]] * delivered + [[]] * (never + delivered + never + 1) + [[THE_ANSWER]])
+                self.assertIn("Hermes did not process this request, nothing was done.", got[-2]["body"])
+                sources = [next((re.search(r"reply_source=(\w+)", line)[1] for line in g["log"] if "reply_source=" in line), None) for g in got]
+                self.assertEqual(sources, ["transcript_unmarked"] * delivered + [None] * (never + delivered + never + 1) + ["transcript"])
+                self.assertEqual([g["row"] for g in got], ["finished"] * delivered + ["uncertain"] * (never + delivered + never + 1) + ["finished"])
+        sys.path.insert(0, str(HERE))
+        import hermes_record
+        self.assertIs(hermes_record.WITHOUT_MARKERS, False, "off until it is decided")
 
     def test_a_very_long_answer_is_cut_as_one_from_a_transcript(self):
         d = self.form("c6bbd1d, installed"); self.assertEqual(run(d).returncode, 0)

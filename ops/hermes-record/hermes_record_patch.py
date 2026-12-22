@@ -28,15 +28,15 @@ ASK_OLD = '''                    self.reply_source = "transcript"
 '''
 ASK_NEW = ASK_OLD + '''                recorded = self.recorded_reply(session, pane_id, marker_id, initial_agent)
                 if recorded is not None:
-                    self.reply_source = "transcript"
-                    return recorded
+                    reply, self.reply_source = recorded
+                    return reply
 '''
 
 METHOD_OLD = '''    def only_files(self, session: str, pane_id: str, marker_id: str, herdr_session_id: str | None) -> bool:
 '''
-METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_id: str, known: dict) -> str | None:
-        """A Hermes agent's finished reply from its own record, when its pane doesn't show it. None while it can't be told.
-        Empty when its whole answer is the files it left.
+METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_id: str, known: dict) -> tuple[str, str] | None:
+        """(reply, source) from a Hermes agent's own record, when its pane doesn't show it. None while it can't be told.
+        The reply is empty when its whole answer is the files it left.
 
         Raises the run's error when Hermes closed the round itself: no reply will come. Only in the gateway's words, since
         Hermes's own can name an account."""
@@ -62,19 +62,24 @@ METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_
             raise RuntimeError(f"Hermes run did not complete (TurnIncomplete). {check}")
         if how == "said-nothing" and self.left_files():
             self.log_message("reply without words, with files pilot=%s", marker_id)
-            return ""
+            return "", "transcript"
         if how != "answered":
             return None
+        source = "transcript"
         try:
             reply = extract_reply(text, marker_id)
         except RuntimeError:
-            return None  # without this request's markers, or with nothing between them: as before
+            # Without this request's markers, or with nothing between them. The second stays an error, switch or not.
+            reply = transcript_reply._clean(text, marker_id) if hermes_record.WITHOUT_MARKERS else ""
+            source = "transcript_unmarked"
+            if not reply:
+                return None
         self.log_message("reply from the Hermes record pilot=%s", marker_id)
         lines = reply.splitlines()
         if len(lines) > transcript_reply.MAX_REPLY_LINES or len(reply) > transcript_reply.MAX_REPLY_CHARS:
             reply = ("\\n".join(lines[:transcript_reply.MAX_REPLY_LINES])[:transcript_reply.MAX_REPLY_CHARS].rstrip()
                      + transcript_reply.CUT_NOTE)
-        return reply
+        return reply, source
 
 ''' + METHOD_OLD
 
