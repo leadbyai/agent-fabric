@@ -89,7 +89,8 @@ WAITING_SLOTS = threading.BoundedSemaphore(64)
 # OpenBot may inline up to 32 MiB of recent attachments; base64 plus history
 # makes a full AG-UI request larger than those original bytes.
 # OpenBot 1.2+ replays each send_file call's arguments (the file's base64) in every later turn of a
-# conversation, so a turn's body grows with the files sent before it (24 MB per reply at most).
+# conversation, so a turn's body grows with the files sent before it (32 MB per reply at most; files the
+# LeadByAI companion keeps instead never reach OpenBot).
 MAX_BODY = 192 * 1024 * 1024
 # The Herdr CLI prompt is an OS argument. Longer text is saved as a private
 # file for the agent to read, rather than being rejected or truncated.
