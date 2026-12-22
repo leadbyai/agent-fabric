@@ -37,7 +37,7 @@ import { collectForSendFile, continuationText, deliverFiles, filesUrlOk, folderS
 import { MAX_INBOUND_FILES, inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
 import { fetchLinked, keptFilesRoute } from "./kept_files.mjs";
 
-export const VERSION = "0.2.6-sdk-agent.1";
+export const VERSION = "0.2.7-sdk-agent.1";
 export const ALLOWED_HOSTS = ["127.0.0.1", "172.17.0.1"];
 export const PERMISSION_MODES = ["default", "acceptEdits", "dontAsk", "plan", "bypassPermissions"];
 const SETTING_SOURCES = ["user", "project", "local"];
@@ -429,7 +429,8 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       // Files the LeadByAI companion keeps for the person (OpenBot 1.3.x refuses them), linked in the message:
       // fetched for this run, in its own conversation only (kept_files.mjs), then saved like any attached file.
       const kept = await fetchLinked(text, body.forwardedProps, req.headers.authorization, config.keptFilesUrl,
-        { room: MAX_INBOUND_FILES - parsed.files.length, log: (line) => console.log(line) });
+        { room: MAX_INBOUND_FILES - parsed.files.length, used: parsed.files.reduce((n, f) => n + f.data.length, 0),
+          log: (line) => console.log(line) });
       const inbound = { id: key.slice(0, 24), files: [...parsed.files, ...kept.files], refused: [...parsed.refused, ...kept.refused] };
       let reply;
       if (text) reply = await runTurn(thread, text, emit, abort, files, inbound);

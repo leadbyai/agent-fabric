@@ -1,6 +1,6 @@
 {
   "name": "agent-fabric-claude-sdk-bridge",
-  "version": "0.2.6-sdk-agent.1",
+  "version": "0.2.7-sdk-agent.1",
   "private": true,
   "type": "module",
   "description": "Pilot: private AG-UI bridge to Claude Agent SDK sessions (loopback, hash-only bearer).",

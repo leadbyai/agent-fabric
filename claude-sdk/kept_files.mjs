@@ -11,13 +11,23 @@
 // The route: SDK_BRIDGE_KEPT_FILES_URL (…/api/agent-fabric/files), or next to SDK_BRIDGE_FILES_URL
 // (…/api/agent-fabric/attachments). Off when neither is set, and for anything but OpenBot's own signed runs.
 
+import { isIP } from "node:net";
+import { PRIVATE_KEY, looksLikeCredential } from "./agent_files.mjs";
+
 export const MAX_KEPT_FILES = 4;
+export const MAX_KEPT_LINKS = 20;   // links read from one message; any beyond MAX_KEPT_FILES (or the room) get a note
 export const MAX_KEPT_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_KEPT_TOTAL_BYTES = 32 * 1024 * 1024;
 const LINK = /\/api\/lbai\/bigfiles\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^\s)"'<>\]]{1,300})/g;
 const TYPE = /^[a-z0-9.+-]{1,60}\/[a-z0-9.+-]{1,80}$/;
 
-/** The kept-file links in the person's text: [{id, name}], each id once, at most MAX_KEPT_FILES. */
+/** A file name fit for the prompt: the last path part, no line breaks or other control or markup characters. */
+export function safeName(name) {
+  const last = String(name ?? "").replace(/\\/g, "/").split("/").pop();
+  return last.replace(/[^A-Za-z0-9._ -]+/g, "_").replace(/^[ .]+|[ .]+$/g, "").slice(0, 100) || "file";
+}
+
+/** The kept-file links in the person's text: [{id, name}], each id once, at most MAX_KEPT_LINKS. */
 export function keptLinks(text) {
   const out = [], seen = new Set();
   for (const m of String(text ?? "").matchAll(LINK)) {
@@ -25,9 +35,8 @@ export function keptLinks(text) {
     seen.add(m[1]);
     let name;
     try { name = decodeURIComponent(m[2]); } catch { name = "file"; }
-    name = name.replace(/\\/g, "/").split("/").pop() || "file";
-    out.push({ id: m[1], name });
-    if (out.length >= MAX_KEPT_FILES) break;
+    out.push({ id: m[1], name: safeName(name) });
+    if (out.length >= MAX_KEPT_LINKS) break;
   }
   return out;
 }
@@ -40,10 +49,12 @@ function routeOk(value) {
   if (u.protocol === "https:") return true;
   if (u.protocol !== "http:") return false;
   const h = u.hostname.replace(/^\[|\]$/g, "");
-  if (/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h) || h === "::1" || h === "localhost") return true;
-  const m = h.match(/^100\.(\d+)\./);
-  if (m && Number(m[1]) >= 64 && Number(m[1]) <= 127) return true;
-  return !h.includes(".") && !h.includes(":");   // a service name inside the deployment's own network
+  if (isIP(h) === 6) return h === "::1";
+  if (isIP(h) === 4) {
+    const [a, b] = h.split(".").map(Number);
+    return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 100 && b >= 64 && b <= 127);
+  }
+  return !h.includes(".");   // a service name inside the deployment's own network (no dots), never a public name
 }
 
 /** SDK_BRIDGE_KEPT_FILES_URL, else the file route next to the attachments route. */
@@ -66,8 +77,13 @@ export async function fetchKept(url, credential, assertion, id, fetchImpl = fetc
   try {
     r = await fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(60_000),
       headers: { "content-type": "application/json", "x-agent-fabric-credential": credential, "user-agent": "agent-fabric-kept-files/1.0" },
-      body: JSON.stringify({ run: assertion, attachmentId: id }) });
+      body: JSON.stringify({ run: assertion, attachmentId: id }), redirect: "manual" });
   } catch { throw new Error("could not reach the file store"); }
+  // A redirect is refused, never followed: the credential must not go to another address.
+  if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)) {
+    await r.body?.cancel?.().catch?.(() => {});
+    throw new Error("the file store redirected; refused");
+  }
   if (!r.ok) {
     await r.body?.cancel?.().catch?.(() => {});
     throw new Error(r.status === 404 ? "not in this conversation" : `refused (${r.status})`);
@@ -81,16 +97,30 @@ export async function fetchKept(url, credential, assertion, id, fetchImpl = fetc
 }
 
 /** The linked kept files as inbound files [{name, mime, data}], and refusals [{name, reason, code}]. */
-export async function fetchLinked(text, forwardedProps, credential, route, { room = MAX_KEPT_FILES, fetchImpl = fetch, log = () => {} } = {}) {
+// `used`: the bytes the person attached already, so the turn's files stay within MAX_KEPT_TOTAL_BYTES together.
+// A linked file is refused like an attached one when it is named like a credential or holds a private key.
+export async function fetchLinked(text, forwardedProps, credential, route, { room = MAX_KEPT_FILES, used = 0, fetchImpl = fetch, log = () => {} } = {}) {
   const found = keptLinks(text);
   const assertion = forwardedProps?.openbotRun;
   if (!found.length || !route || typeof assertion !== "string" || !assertion || assertion.length > 4096
       || typeof credential !== "string" || !credential || credential.length > 4096) return { files: [], refused: [] };
   const files = [], refused = [];
-  let total = 0;
-  for (const { id, name } of found.slice(0, Math.max(0, room))) {
+  let total = Math.max(0, used);
+  const take = Math.max(0, Math.min(room, MAX_KEPT_FILES));
+  for (const { name } of found.slice(take))
+    refused.push({ name, reason: `the linked file wasn't opened: one message brings at most ${MAX_KEPT_FILES} files`, code: "kept_too_many" });
+  for (const { id, name } of found.slice(0, take)) {
+    if (looksLikeCredential(name)) {
+      refused.push({ name, reason: "it looks like a credential", code: "credential" });
+      continue;
+    }
     try {
       const { mime, data } = await fetchKept(route, credential, assertion, id, fetchImpl);
+      if (PRIVATE_KEY.test(data.toString("latin1"))) {
+        refused.push({ name, reason: "it contains a private key", code: "private_key" });
+        log("kept file refused reason=private_key");
+        continue;
+      }
       if (total + data.length > MAX_KEPT_TOTAL_BYTES) throw new Error("the turn's files would pass 32 MB");
       total += data.length;
       files.push({ name, mime, data });
