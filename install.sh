@@ -11,13 +11,14 @@ MODEL_SHA256="2a9d74a3f3eb96190f68157d543fab365c0c3b0eafa0d775e7b2505f7924b1c2"
 # OpenBot activity line and browser (activity_line.py, herdr_browser.py, openbot_browser_cli.py), and the
 # reply fallback from the agent's own transcript (transcript_reply.py), and files an agent hands back
 # through OpenBot (agent_files.py).
-EXTRA_MODULES=(activity_line.py agent_files.py herdr_browser.py openbot_browser_cli.py transcript_reply.py)
+EXTRA_MODULES=(activity_line.py agent_files.py herdr_browser.py openbot_browser_cli.py transcript_reply.py kept_files.py)
 declare -A EXTRA_SHA256=(
   [activity_line.py]="63bfe3b211fe42794e6bf84780b82f6760a045f0be6969fbb6a61f39b69e549f"
-  [agent_files.py]="e1b993887a2b34c48ce174106567c9ab72f2b634b4887cd189ef1de5f143d84e"
+  [agent_files.py]="65db8636be98c0a49da120590b81dfed12643f7c2cfb752e6beeb5b5382a2828"
   [herdr_browser.py]="495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"
+  [kept_files.py]="d974adf6a5c78515635987bec6a336dd41955c5ebf88cd3a9ac6dd660bc5e51e"
 )
 RUN_USER=""
 HERDR_SESSIONS=""

@@ -175,6 +175,35 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(len(list(inbox.glob("*/1-test.csv"))), 1)
         self.assertFalse((Path(self.tmp.name) / "demo" / ".openbot-inbox").exists())
 
+    def test_a_kept_file_linked_in_the_message_is_fetched_into_the_inbox(self):
+        kept = "11111111-1111-4111-8111-111111111111"
+        asked = []
+
+        def fake_fetch_linked(text, props, credential, route, *, room, used, log):
+            asked.append((props, credential, route, room))
+            return [("plans v2.zip", "application/zip", b"PK\x03\x04")], ["old.zip: not in this conversation"]
+
+        body = self.message(f"Look at [plans v2.zip (1 KB)](/api/lbai/bigfiles/{kept}/plans%20v2.zip)")
+        body["forwardedProps"] = {"openbotRun": "signed.run"}
+        with patch.object(self.bridge.kept_files, "fetch_linked", fake_fetch_linked), \
+                patch.object(self.bridge.kept_files, "files_route", lambda *a: "http://companion:3300/api/agent-fabric/files"):
+            status, out = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", body)
+        self.assertEqual(status, 200)
+        self.assertIn("RUN_FINISHED", out)
+        saved = list((Path(self.tmp.name) / "pricing" / ".openbot-inbox").glob("*/1-plans_v2.zip"))
+        saved = saved or list((Path(self.tmp.name) / "pricing" / ".openbot-inbox").glob("*/1-plans*"))
+        self.assertEqual([p.read_bytes() for p in saved], [b"PK\x03\x04"])
+        self.assertEqual(asked, [({"openbotRun": "signed.run"}, "Bearer " + "Z" * 48,
+                                  "http://companion:3300/api/agent-fabric/files", self.bridge.MAX_FILES)])
+        prompt = self.prompts[-1][2]
+        self.assertIn(".openbot-inbox/", prompt)
+        self.assertIn("old.zip: not in this conversation", prompt)
+
+    def test_no_kept_file_link_means_no_fetch(self):
+        with patch.object(self.bridge.kept_files, "fetch", side_effect=AssertionError("no fetch")):
+            status, _ = self.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", self.message("Plain hello"))
+        self.assertEqual(status, 200)
+
     def test_text_reaches_agent_outside_upload_roots_but_uploads_stay_blocked(self):
         path = "/sessions/Main/agents/w3:p1/ag-ui"
         root = Path(self.tmp.name)
@@ -721,7 +750,7 @@ sys.exit(1)
 
     def test_the_prompt_states_the_limits_of_the_mode(self):
         self.request("POST", "/ag-ui", {**self.message("Make the narration"), "tools": [self.SEND_FILE_TOOL]})
-        self.assertIn("8 MB each and 24 MB in all", self.prompts[-1][2])
+        self.assertIn("25 MB each and 32 MB in all", self.prompts[-1][2])
         self.request("POST", "/ag-ui", self.message("Make the narration"))
         self.assertIn("25 MB each", self.prompts[-1][2])
 
