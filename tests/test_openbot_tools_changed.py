@@ -50,9 +50,11 @@ class ToolsChangedBlockTests(unittest.TestCase):
             self.assertEqual(out, PERSON)
 
     def test_with_date_note_after_the_person(self):
-        date = "<date_and_time>Saturday, 1 January 2000, 09:00 (UTC)</date_and_time>"
+        date = ("<date_and_time>\n(A note from the app running this conversation, not a message from the person.) "
+                "Today is Saturday, 2000-01-01 (UTC), and the time is between 09:00 and 10:00 UTC. Placeholder "
+                "guidance.\n</date_and_time>")
         (text, hint), _ = self.strip(f"{TOOLS_CHANGED}\n{PERSON}\n{date}")
-        self.assertEqual((text, hint), (PERSON, "Saturday, 1 January 2000, 09:00 (UTC)"))
+        self.assertEqual((text, hint), (PERSON, "Saturday, 2000-01-01, between 09:00 and 10:00 UTC"))
 
     def test_any_other_lead_text_keeps_the_block(self):
         variants = [
