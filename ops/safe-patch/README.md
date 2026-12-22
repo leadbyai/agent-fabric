@@ -37,8 +37,9 @@ It restarts nothing, and one run at a time works in a folder.
 | `kept-files` | `ops/kept-files-narrow/kept_files_patch.py` | `kept_files.py` (new), `agent_files.py`, `hermes_bridge.py` |
 | `browser-first` | `ops/browser-first/browser_first_patch.py` | `herdr_browser.py`, `openbot_browser_cli.py` (new), `hermes_bridge.py` |
 | `files-without-words` | `ops/files-without-words/files_without_words_patch.py` | `bridge.py`; Herdr gateways only |
+| `hermes-record` | `ops/hermes-record/hermes_record_patch.py` | `hermes_record.py` (new), `bridge.py`; Herdr gateways only |
 
-The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. On a Hermes adapter `browser-first` is optional and last. On the two Herdr gateway versions it knows, it comes first, and `files-without-words` needs it.
+The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. On a Hermes adapter `browser-first` is optional and last. On the two Herdr gateway versions it knows, it comes first, and the two after it need it.
 
 The tools find `safe_patch.py` at `../safe-patch/`, so a bundle for another machine holds `ops/` as it is here, not one folder by itself.
 
@@ -62,9 +63,9 @@ All of these are in `safe_patch.LINES` in full, and the tests make every one of 
 
 An empty cell: as before that step.
 
-**Herdr gateways:** `4d13534` (`bridge.py` `9b340e16`, after `browser-first` `ef752d02`, after `files-without-words` `557fc67a`) and `20a4409` (`7bde442c`, `b1a9d345`, `7e8ea7c7`), both with `herdr_browser.py` `49525874` → `1f597efb`. Every step there, `browser-first` too, also needs the known `transcript_reply.py`: `7f53fcdc` on 4d13534, `9f7ea290` on 20a4409.
+**Herdr gateways:** `4d13534` (`bridge.py` `9b340e16`, after `browser-first` `ef752d02`, after `files-without-words` `557fc67a`, after `hermes-record` `9ead03ba`) and `20a4409` (`7bde442c`, `b1a9d345`, `7e8ea7c7`, `0a25fa66`), both with `herdr_browser.py` `49525874` → `1f597efb`. Every step there, `browser-first` too, also needs the known `transcript_reply.py`: `7f53fcdc` on 4d13534, `9f7ea290` on 20a4409.
 
-**Herdr gateways that are replaced whole**, `files-without-words` only, before that update or, better, after it: six forms of the c6bbd1d, 0bc49eaa and f54c942 lines. Their hashes are in `ops/files-without-words/README.md`.
+**Herdr gateways that are replaced whole**, only the last two steps, before that update or, better, after it: six forms of the c6bbd1d, 0bc49eaa and f54c942 lines. Their hashes are in `ops/files-without-words/README.md` and `ops/hermes-record/README.md`.
 
 **The updates that replace a gateway whole**, by an installer that brings a commit. The other tools aren't for these gateways and refuse them:
 
