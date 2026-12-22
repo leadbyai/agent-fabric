@@ -39,13 +39,9 @@ SEND_FILE_AGENT_FILES_SHA = "f4b7b27f676a83f96f77474041e1cfe1463ad594f1336c906ac
 
 IMPORT_OLD = "import agent_files\n"
 IMPORT_NEW = "import agent_files\nimport kept_files\n"
-def hook(saved: str) -> tuple[str, str]:
-    """The fetch before the person's files are saved. `saved` names the list the adapter saves: `attachments`
-    on the 7b8deb6 line and the installed hermes.7 copies, `files` on the 579840c line (pictures apart)."""
-    old = f"        prompt = text\n        if {saved}:\n"
-    add = ("attachments = list(attachments) + [item]" if saved == "attachments" else "files.append(item)")
-    return old, f"""        prompt = text
-        # Files the LeadByAI companion keeps for the person (OpenBot 1.3.x refuses them), linked in the
+def fetch_code(add: str) -> str:
+    """The fetch, for the list the adapter saves; `add` puts one fetched file on it."""
+    return f"""        # Files the LeadByAI companion keeps for the person (OpenBot 1.3.x refuses them), linked in the
         # message: fetched for this run, in its own conversation only (kept_files.py), then saved like
         # any attached file. Programs are refused as above.
         kept, kept_notes = kept_files.fetch_linked(
@@ -58,9 +54,30 @@ def hook(saved: str) -> tuple[str, str]:
                 kept_notes.append(f"{{item[0]}}: programs can't be sent to an agent")
             else:
                 {add}
-        prompt += kept_files.note_text(kept_notes)
-        if {saved}:
 """
+
+
+def hook(saved: str) -> tuple[tuple[str, str], ...]:
+    """The fetch before the person's files are saved, as exact-text edits. `saved` names the list the adapter
+    saves: `attachments` on the 7b8deb6 line and the installed hermes.7 copies, `files` on the 579840c line
+    (pictures apart), `file_parts` on the installed form that admits pictures natively and saves the rest
+    inside the turn itself. There the fetch stays where the other lines have it, before the stream starts;
+    only the note is added where the prompt is made. A fetched picture is saved as a file: the person sent it
+    as a link, and it is past the size Hermes takes as an image."""
+    if saved == "file_parts":
+        run = '        forwarded = body.get("forwardedProps")\n        assertion = forwarded.get("openbotRun")'
+        made = "                    prompt = text{}\n                    if file_parts:\n"
+        return ((run, fetch_code("file_parts.append(item)") + run),
+                (made.format(""), made.format(" + kept_files.note_text(kept_notes)")))
+    old = f"        prompt = text\n        if {saved}:\n"
+    add = ("attachments = list(attachments) + [item]" if saved == "attachments" else "files.append(item)")
+    return ((old, f"        prompt = text\n{fetch_code(add)}        prompt += kept_files.note_text(kept_notes)\n"
+                  f"        if {saved}:\n"),)
+
+
+FORMS = ("attachments", "files", "file_parts")
+# How the installed forms save a person's files: their own save_files(), or the bridge's function directly.
+SAVES = ("def save_files(", "saved = bridge.stage_attachments(\n                            file_parts, ")
 
 
 PROMPT_EDITS = (
@@ -89,14 +106,18 @@ def sha(data: bytes) -> str:
 
 
 def patch_hermes_bridge(s: str) -> str:
-    for need in ("def is_program_bytes(", "def save_files(", "bridge.MAX_FILES", "def answer_send_file_continuation("):
+    for need in ("def is_program_bytes(", "bridge.MAX_FILES", "def answer_send_file_continuation("):
         if need not in s:
             raise Refused(f"hermes_bridge.py: {need} missing (send_file narrow patch not applied?)")
+    if sum(save in s for save in SAVES) != 1:
+        raise Refused("hermes_bridge.py: it saves the person's files in no known way")
     s = once(s, IMPORT_OLD, IMPORT_NEW, "hermes_bridge.py import")
-    variants = [v for v in ("attachments", "files") if s.count(hook(v)[0]) == 1]
+    # The last edit of each form is the one that tells the forms apart.
+    variants = [v for v in FORMS if s.count(hook(v)[-1][0]) == 1]
     if len(variants) != 1:
         raise Refused("hermes_bridge.py kept-file fetch: anchor found 0 times or in more than one form")
-    s = once(s, *hook(variants[0]), "hermes_bridge.py kept-file fetch")
+    for old, new in hook(variants[0]):
+        s = once(s, old, new, "hermes_bridge.py kept-file fetch")
     for old, new in PROMPT_EDITS:
         s = once(s, old, new, "hermes_bridge.py reply-folder limits")
     return s
@@ -117,7 +138,7 @@ def main() -> int:
         af = (d / "agent_files.py").read_bytes()
         hb_old = (d / "hermes_bridge.py").read_text()
         present = (d / "kept_files.py").read_bytes() if (d / "kept_files.py").exists() else None
-        hooked = any(hook(v)[1] in hb_old for v in ("attachments", "files"))
+        hooked = any(all(new in hb_old for _, new in hook(v)) for v in FORMS)
         if sha(af) == NEW_AGENT_FILES_SHA and hooked and IMPORT_NEW in hb_old and present == kept:
             print("already patched")
             return 0
