@@ -36,8 +36,9 @@ It restarts nothing, and one run at a time works in a folder.
 | `send-file` | `ops/send-file-narrow/send_file_patch.py` | `agent_files.py`, `bridge.py`, `hermes_bridge.py` |
 | `kept-files` | `ops/kept-files-narrow/kept_files_patch.py` | `kept_files.py` (new), `agent_files.py`, `hermes_bridge.py` |
 | `browser-first` | `ops/browser-first/browser_first_patch.py` | `herdr_browser.py`, `openbot_browser_cli.py` (new), `hermes_bridge.py` |
+| `files-without-words` | `ops/files-without-words/files_without_words_patch.py` | `bridge.py`; Herdr gateways only |
 
-The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. `browser-first` is optional and always last. On the two Herdr gateway versions it knows, it is the only step.
+The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. On a Hermes adapter `browser-first` is optional and last. On the two Herdr gateway versions it knows, it comes first, and `files-without-words` needs it.
 
 The tools find `safe_patch.py` at `../safe-patch/`, so a bundle for another machine holds `ops/` as it is here, not one folder by itself.
 
@@ -61,9 +62,11 @@ All of these are in `safe_patch.LINES` in full, and the tests make every one of 
 
 An empty cell: as before that step.
 
-**Herdr gateways**, `browser-first` only: `4d13534` (`bridge.py` `9b340e16` → `ef752d02`) and `20a4409` (`7bde442c` → `b1a9d345`), both with `herdr_browser.py` `49525874` → `1f597efb`.
+**Herdr gateways:** `4d13534` (`bridge.py` `9b340e16`, after `browser-first` `ef752d02`, after `files-without-words` `5c55994d`) and `20a4409` (`7bde442c`, `b1a9d345`, `a4c03b54`), both with `herdr_browser.py` `49525874` → `1f597efb`.
 
-**Gateways that are replaced whole**, by an installer that brings a commit. No patch tool is for them, and all of them are refused here:
+**Herdr gateways that are replaced whole**, `files-without-words` only, before that update or, better, after it: six forms of the c6bbd1d, 0bc49eaa and f54c942 lines. Their hashes are in `ops/files-without-words/README.md`.
+
+**The updates that replace a gateway whole**, by an installer that brings a commit. The other tools aren't for these gateways and refuse them:
 
 | Installed today | Its replacement | `bridge.py` | `agent_files.py` | `kept_files.py` |
 |---|---|---|---|---|

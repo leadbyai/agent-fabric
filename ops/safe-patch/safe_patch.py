@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 # The installers' fixed order. Each tool finds what the one before it left, so each has to come at its place.
-STEPS = ("installed", "strip", "send-file", "kept-files", "browser-first")
+STEPS = ("installed", "strip", "send-file", "kept-files", "browser-first", "files-without-words")
 
 _FILES_7, _FILES_53 = ("c7439ebce0dcd3632bb7839cadaa729536d3b3f170b95bc1df532d837208c80d",      # agent_files.py of hermes.7,
                        "7bae59ccf8cda103858cf5ecca37583855997f6c86a163730e7bcf8fdef5d6ed")      # and with the pictures of #53
@@ -44,11 +44,21 @@ def _hermes(bridge, hermes, installed_files=(_FILES_7, _FILES_53)):
             "hermes_bridge.py": dict(zip(("installed", "send-file", "kept-files", "browser-first"), hermes))}
 
 
-def _herdr(before, after):
+# transcript_reply.py on the Herdr gateways. No step changes it; the code of files-without-words uses its functions.
+_REPLY_1 = {"installed": "7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"}
+_REPLY_2 = {"installed": "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"}
+
+
+def _herdr(before, after, words, reply):
     return {"hermes_bridge.py": {},                                 # never there: that would be an adapter
-            "openbot_browser_cli.py": {"installed": _CLI},
+            "openbot_browser_cli.py": {"installed": _CLI}, "transcript_reply.py": reply,
             "herdr_browser.py": {"installed": "495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb", **_MODULE},
-            "bridge.py": {"installed": before, "browser-first": after}}
+            "bridge.py": {"installed": before, "browser-first": after, "files-without-words": words}}
+
+
+def _whole(before, words, reply):
+    """A Herdr gateway that its installer replaces whole, as it is before that update or after it. Then only files-without-words."""
+    return {"transcript_reply.py": reply, "bridge.py": {"installed": before, "files-without-words": words}}
 
 
 _IN_PLACE = ("not a commit: the hermes.7 snapshot {} patched in place with the 25 MiB limits and the first-turn strip; "
@@ -70,9 +80,23 @@ LINES = [
                       ("6585dec7c3f68c209bc090496d6137275e0fa1eae0dc48747bdaaccfb060db9c", "9e2441ce33b7ef6599ba199cda659ad096de590afd88ed95a362e5d6fa4e5c13",
                        "cbeec3a09fab97084cfb0aeeb84fecff4787cfdc1bba30fe1df637d87bf68969", "430f571d069a5d40faba6b916cdc83a35b7ec5ae492a28e4cbe715760ab55678"))},
     {"line": "Herdr gateway, 4d13534", "source": "commit 4d13534",
-     "files": _herdr("9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2", "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4")},
+     "files": _herdr("9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2", "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4",
+                     "5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0", _REPLY_1)},
     {"line": "Herdr gateway, 20a4409", "source": "commit 20a4409",
-     "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4")},
+     "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4",
+                     "a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622", _REPLY_2)},
+    {"line": "Herdr gateway, c6bbd1d before its update", "source": "commit 6789926",
+     "files": _whole("ccfd41ee2127be7ca3938114a619966ae44e0a44d7169057da9c10cb2869edc8", "b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7", _REPLY_1)},
+    {"line": "Herdr gateway, c6bbd1d with #144 and #145", "source": "commit 9ccf544",
+     "files": _whole("515a2259e6701c04afdb75d413c077e689a94a78d6317f8e2cad5fbf212e5168", "d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae", _REPLY_1)},
+    {"line": "Herdr gateway, 0bc49eaa before its update", "source": "commit 28ee96e",
+     "files": _whole("33ac12193d1264a17dc3b4ce99a17ba36d55093d8c17213e4a437507eb7ed5ee", "10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484", _REPLY_2)},
+    {"line": "Herdr gateway, 0bc49eaa with #142 and #146", "source": "commit 02bd7f2",
+     "files": _whole("1be80f9163d5fcb49bc4cb59337bc44c80468f190cd861be72de5adfd3b18cdc", "16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd", _REPLY_2)},
+    {"line": "Herdr gateway, f54c942 before its update", "source": "commit e432c46",
+     "files": _whole("4a9cef3544789c3f4b9667f737701f7e15d7af5f405c30db1c5a4e26c037e7f2", "3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1", _REPLY_1)},
+    {"line": "Herdr gateway, f54c942 with #141 and #147", "source": "commit 33b4fb7",
+     "files": _whole("32acb57e4d08596c6149f8038796957ed0baa3f532b689b589796e10a2801823", "52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0", _REPLY_1)},
 ]
 RECORD = "patch-record.jsonl"                                       # one line per changed file, beside the files
 RUNS = {"openbot_browser_cli.py"}                                   # added files that are programs

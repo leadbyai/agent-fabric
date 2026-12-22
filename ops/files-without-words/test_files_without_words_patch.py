@@ -1,4 +1,4 @@
-"""files_without_words_patch.py on the real gateway code of every line, as installed and as its pending update leaves it.
+"""files_without_words_patch.py on the real gateway code of the eight forms it is for (ops/safe-patch).
 
 For each: the turns below run through the real HTTP handler on that tree's own fake Herdr, before and after the patch. A turn
 whose agent provably said nothing and left files must end with the files; every other turn must answer the same bytes as before.
@@ -6,12 +6,10 @@ Run from the repository root (needs the git history):  python3 -I ops/files-with
 """
 import base64
 import hashlib
-import importlib.util
 import json
 import os
 import pathlib
 import re
-import resource
 import subprocess
 import sys
 import tempfile
@@ -22,18 +20,20 @@ HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PATCH = pathlib.Path(os.environ.get("FILES_WITHOUT_WORDS_PATCH", HERE / "files_without_words_patch.py"))
 BROWSER_FIRST = ROOT / "ops/browser-first/browser_first_patch.py"
-# label (as in the tool's KNOWN): (commit, apply browser-first too)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE.parent / "safe-patch"))
+import safe_patch
+
+# label (as in safe_patch.LINES, after "Herdr gateway, "): (commit, apply browser-first too)
 LINES = {
-    "c6bbd1d, installed": ("6789926", False),
-    "c6bbd1d, pending (#144, #145)": ("9ccf544", False),
-    "0bc49eaa, installed": ("28ee96e", False),
-    "0bc49eaa, pending (#142, #146)": ("02bd7f2", False),
-    "f54c942, installed": ("e432c46", False),
-    "f54c942, pending (#141, #147)": ("33b4fb7", False),
-    "4d13534, installed": ("4d13534", False),
-    "4d13534, pending (browser first)": ("4d13534", True),
-    "20a4409, installed": ("20a4409", False),
-    "20a4409, pending (browser first)": ("20a4409", True),
+    "c6bbd1d before its update": ("6789926", False),
+    "c6bbd1d with #144 and #145": ("9ccf544", False),
+    "0bc49eaa before its update": ("28ee96e", False),
+    "0bc49eaa with #142 and #146": ("02bd7f2", False),
+    "f54c942 before its update": ("e432c46", False),
+    "f54c942 with #141 and #147": ("33b4fb7", False),
+    "4d13534": ("4d13534", True),
+    "20a4409": ("20a4409", True),
 }
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 PDF = b"%PDF-1.4 a report"
@@ -205,19 +205,14 @@ def in_tree(tree: pathlib.Path, what: str, argument=None, **env) -> list:
 
 # ---------------------------------------------------------------- the tests
 
-def tool():
-    spec = importlib.util.spec_from_file_location("the_patch", PATCH)
-    module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
-    return module
+STEP = "files-without-words"
+# label: bridge.py before this step, and after it
+KNOWN = {line["line"].removeprefix("Herdr gateway, "): ((line["files"]["bridge.py"].get("browser-first") or line["files"]["bridge.py"]["installed"]), line["files"]["bridge.py"][STEP])
+         for line in safe_patch.LINES if STEP in line["files"].get("bridge.py", {})}
 
 
-KNOWN = {line: (before, after) for before, (after, _, line) in tool().KNOWN.items()}
-
-
-def run(directory, *extra: str, largest_file: int | None = None) -> subprocess.CompletedProcess:
-    """`largest_file`: writing past it fails, as on a full disk (part of the file is there by then)."""
-    limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (largest_file, largest_file))) if largest_file else None
-    return subprocess.run([sys.executable, "-I", str(PATCH), *([str(directory)] if directory else []), *extra], capture_output=True, text=True, preexec_fn=limit)
+def run(directory, *extra: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, "-I", str(PATCH), str(directory), *extra], capture_output=True, text=True)
 
 
 def checkout(commit: str, to: pathlib.Path, browser_first: bool = False) -> None:
@@ -242,109 +237,58 @@ def said(body: str) -> list:
 
 
 class TheTool(unittest.TestCase):
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)
-        self.d = pathlib.Path(tmp.name); checkout("6789926", self.d)
-        self.old, self.before = (self.d / "bridge.py").read_bytes(), sha(self.d / "bridge.py")
-        self.kept = self.d / f"bridge.py.before-files-without-words.{self.before[:12]}"
+    """How it writes (a copy, a full disk, a kill at any point, a stop) is tested in ops/safe-patch, there also with this step."""
+    def folder(self, commit, browser_first=False) -> pathlib.Path:
+        d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())); checkout(commit, d, browser_first)
+        return d
 
-    def refused(self, *extra, code=1, **limits):
+    def refused(self, d, *extra, why=""):
         """It says no, and every file in the folder is as it was."""
-        was = everything(self.d)
-        r = run(self.d, *extra, **limits)
-        self.assertEqual((r.returncode, everything(self.d)), (code, was), r.stdout + r.stderr)
-        return r.stdout
+        was = everything(d)
+        r = run(d, *extra)
+        self.assertEqual((r.returncode, everything(d)), (1, was), r.stdout + r.stderr)
+        self.assertIn(why, r.stdout)
 
-    def test_every_line_becomes_this_exact_code_once_and_comes_back(self):
+    def test_every_form_becomes_this_exact_code_once_and_comes_back(self):
+        self.assertEqual(set(LINES), set(KNOWN))
         for label, (commit, browser_first) in LINES.items():
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                d = pathlib.Path(tmp); checkout(commit, d, browser_first)
+            with self.subTest(label):
+                d = self.folder(commit, browser_first)
                 before, after = KNOWN[label]
                 (d / "bridge.py").chmod(0o640)
                 was = everything(d)
                 self.assertEqual(was["bridge.py"][0], before)
-                self.assertEqual((run(d, "--check").returncode, everything(d)), (0, was))
+                self.assertTrue(run(d, "--check").stdout.startswith("ok ")); self.assertEqual(everything(d), was)
                 self.assertEqual((run(d, "--undo").stdout, everything(d)), ("not patched, nothing to undo\n", was))
-                r = run(d); self.assertEqual(r.returncode, 0, r.stdout)
-                kept = f"bridge.py.before-files-without-words.{before[:12]}"
-                patched = {**was, "bridge.py": (after, "0o100640"), kept: was["bridge.py"]}
-                self.assertEqual(everything(d), patched)
-                for again in ((), ("--check",)):
-                    r = run(d, *again)
-                    self.assertEqual((r.returncode, r.stdout, everything(d)), (0, "already patched\n", patched))
-                self.assertEqual((run(d, "--undo").returncode, everything(d)), (0, {**was, kept: was["bridge.py"]}))
-                self.assertEqual((run(d).returncode, everything(d)), (0, patched))                   # and once more, with that copy there
+                r = run(d); self.assertIn(f"ok Herdr gateway, {label}: ", r.stdout)
+                new = everything(d)
+                self.assertEqual({n for n in new if new[n] != was.get(n)}, {"bridge.py", f"bridge.py.before-{STEP}.{before[:12]}", safe_patch.RECORD})
+                self.assertEqual(new["bridge.py"], (after, "0o100640"))
+                self.assertTrue(run(d).stdout.startswith("already patched")); self.assertEqual(everything(d), new)
+                self.assertTrue(run(d, "--undo").stdout.startswith("ok undone")); self.assertEqual(everything(d)["bridge.py"], was["bridge.py"])
 
     def test_the_readme_has_the_same_hashes(self):
         rows = re.findall(r"^\| (.+?) \| `([0-9a-f]{64})` \| `([0-9a-f]{64})` \|$", (HERE / "README.md").read_text(), flags=re.M)
         self.assertEqual({line: (before, after) for line, before, after in rows}, KNOWN)
-        self.assertEqual(set(LINES), set(KNOWN))
+
+    def test_it_goes_after_browser_first_and_comes_off_before_it(self):
+        for commit in ("4d13534", "20a4409"):
+            d = self.folder(commit); (d / "hermes_bridge.py").unlink()
+            self.refused(d, why="the order is browser-first, files-without-words")
+            d = self.folder(commit, True); self.assertEqual(run(d).returncode, 0)
+            was = everything(d)
+            r = subprocess.run([sys.executable, "-I", str(BROWSER_FIRST), str(d), "--undo"], capture_output=True, text=True)
+            self.assertEqual((r.returncode, everything(d)), (1, was)); self.assertIn("undo that first", r.stdout)
 
     def test_code_it_does_not_know_is_refused(self):
-        whole = self.old.decode()
-        # Each still has every passage the patch changes, once.
-        for other in (whole + "\n", whole.replace("STATE_POLL_SECONDS = 2.0", "STATE_POLL_SECONDS = 3.0"), whole.replace("\n", "\r\n"), whole[:-1], ""):
-            (self.d / "bridge.py").write_bytes(other.encode())
-            for extra in ((), ("--check",), ("--undo",)): self.refused(*extra)
-        (self.d / "bridge.py").write_bytes(self.old)
-        reads = self.d / "transcript_reply.py"
-        reads.write_text(reads.read_text() + "\n")
-        self.refused(); self.refused("--check")
-        reads.unlink(); self.refused()
-
-    def test_wrong_options_do_nothing(self):
-        for extra in (("--chek",), ("--check", "--undo"), ("-n",), ("--check", "--check"), ("--Check",), (str(self.d),)): self.refused(*extra, code=2)
-        self.assertEqual(run(None).returncode, 2)
-        self.assertEqual(run(self.d / "nowhere").returncode, 1)
-
-    def test_a_link_in_its_place_is_refused(self):
-        (self.d / "bridge.py").rename(self.d / "real.py"); (self.d / "bridge.py").symlink_to(self.d / "real.py")
-        self.refused()
-
-    def test_a_full_disk_changes_nothing(self):
-        small, between = 100 * 1024, len(self.old) + 100                                               # the new file is larger by more than that
-        self.refused(largest_file=small)
-        r = run(self.d, largest_file=between)                                                        # the old one can be kept, the new one not written
-        self.assertEqual((r.returncode, (self.d / "bridge.py").read_bytes(), self.kept.read_bytes()), (1, self.old, self.old), r.stdout)
-        self.assertEqual([p.name for p in self.d.iterdir() if p.name.endswith(".new")], [])
-        self.assertEqual(run(self.d).returncode, 0)                                                  # room again: it goes on from there
-        self.refused("--undo", largest_file=small)
-        self.assertEqual((run(self.d, "--undo").returncode, (self.d / "bridge.py").read_bytes()), (0, self.old))
-
-    def test_cut_off_at_any_point_leaves_a_whole_file_and_the_next_run_goes_on(self):
-        # Killed at its first opening, renaming, linking or removing of a file, at its second, and so on until it gets through.
-        kill = ("import os, runpy, sys; n = [int(sys.argv.pop(1))]\n"
-                "def hook(event, args):\n"
-                "    if event in ('open', 'os.rename', 'os.link', 'os.remove', 'os.chmod', 'os.chown'):\n"
-                "        n[0] -= 1\n"
-                "        if n[0] == 0: os._exit(9)\n"
-                "tool = sys.argv[0] = sys.argv.pop(1); code = compile(open(tool).read(), tool, 'exec'); sys.addaudithook(hook)\n"
-                "exec(code, {'__name__': '__main__'})")
-        for option in ((), ("--undo",)):
-            for at in range(1, 200):
-                if option: self.assertEqual(run(self.d).returncode, 0)                               # patched, to be undone
-                else: (self.d / "bridge.py").write_bytes(self.old); self.kept.unlink(missing_ok=True)
-                r =subprocess.run([sys.executable, "-I", "-c", kill, str(at), str(PATCH), str(self.d), *option], capture_output=True, text=True)
-                now = sha(self.d / "bridge.py")
-                self.assertIn(now, KNOWN["c6bbd1d, installed"], (option, at))
-                if self.kept.exists(): self.assertEqual(self.kept.read_bytes(), self.old)
-                if r.returncode != 9: break
-                self.assertEqual(run(self.d, *option).returncode, 0, (option, at))
-                self.assertEqual(sha(self.d / "bridge.py"), KNOWN["c6bbd1d, installed"][0 if option else 1])
-            self.assertEqual((r.returncode, at > 5), (0, True), r.stdout + r.stderr)
-
-    def test_undo_only_what_this_patch_did(self):
-        self.assertEqual(run(self.d).returncode, 0)
-        new = (self.d / "bridge.py").read_bytes()
-        (self.d / "bridge.py").write_bytes(new + b"\n"); self.refused("--undo")                        # changed since
-        (self.d / "bridge.py").write_bytes(new)
-        self.kept.write_bytes(self.old + b"\n"); self.refused("--undo")
-        self.kept.unlink(); self.refused("--undo")
-        self.kept.symlink_to(self.d / "transcript_reply.py"); self.refused("--undo")
-
-    def test_a_file_that_isnt_the_old_one_is_never_overwritten(self):
-        self.kept.write_text("mine"); self.refused()
-        self.kept.unlink(); self.kept.symlink_to(self.d / "nowhere"); self.refused()
+        d = self.folder("6789926")
+        for name in ("bridge.py", "transcript_reply.py"):
+            good = (d / name).read_text()
+            for other in (good + "\n", good.replace("\n", "\r\n"), good[:-1], ""):                  # each edit's passage may still be there, once
+                (d / name).write_bytes(other.encode())
+                for extra in ((), ("--check",), ("--undo",)): self.refused(d, *extra, why=name)
+            (d / name).unlink(); self.refused(d, why=name)
+            (d / name).write_text(good)
 
 
 class TheTurns(unittest.TestCase):
@@ -395,9 +339,9 @@ class TheTurns(unittest.TestCase):
 
     def test_without_proof_it_waits_as_long_as_before(self):
         turns = [{"screen": "empty", "files": f, "tools": OFFER, "transcript": k} for f, k in (([], "an empty pair"), (["chart.png"], "nothing yet"), (["chart.png"], "an empty pair"))]
-        for commit in ("6789926", "20a4409"):
+        for commit, browser_first in (("6789926", False), ("20a4409", True)):
             with self.subTest(commit), tempfile.TemporaryDirectory() as tmp:
-                d = pathlib.Path(tmp); checkout(commit, d); self.assertEqual(run(d).returncode, 0)
+                d = pathlib.Path(tmp); checkout(commit, d, browser_first); self.assertEqual(run(d).returncode, 0)
                 nothing, late, files = in_tree(d, "play", turns, OPENBOT_BRIDGE_RECOVERY_SECONDS="2")
                 for waits in (nothing, late):
                     self.assertIn('"type":"RUN_ERROR"', waits["body"])
