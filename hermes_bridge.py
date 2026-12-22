@@ -757,7 +757,8 @@ class HermesHandler(bridge.Handler):
             kept, kept_notes = kept_files.fetch_linked(
                 text, body.get("forwardedProps"), self.headers.get("Authorization", ""),
                 kept_files.files_route(self.config.get("files_url")),
-                room=bridge.MAX_FILES - len(attachments), log=self.log_message)
+                room=bridge.MAX_FILES - len(attachments),
+                used=sum(len(item[2]) for item in attachments), log=self.log_message)
             for item in kept:
                 if is_program_bytes(item[2]):
                     kept_notes.append(f"{item[0]}: programs can't be sent to an agent")
