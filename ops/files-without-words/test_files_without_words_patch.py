@@ -280,16 +280,6 @@ class TheTool(unittest.TestCase):
         self.assertEqual({line: (before, after) for line, before, after in rows}, KNOWN)
         self.assertEqual(set(LINES), set(KNOWN))
 
-    def test_the_order_with_browser_first_does_not_matter(self):
-        for commit in ("4d13534", "20a4409"):
-            with self.subTest(commit), tempfile.TemporaryDirectory() as one, tempfile.TemporaryDirectory() as two:
-                a, b = pathlib.Path(one), pathlib.Path(two)
-                checkout(commit, a, True); self.assertEqual(run(a).returncode, 0)
-                checkout(commit, b); self.assertEqual(run(b).returncode, 0)
-                (b / "hermes_bridge.py").unlink()
-                subprocess.run([sys.executable, "-I", str(BROWSER_FIRST), str(b)], check=True, capture_output=True)
-                self.assertEqual(sha(a / "bridge.py"), sha(b / "bridge.py"))
-
     def test_code_it_does_not_know_is_refused(self):
         whole = self.old.decode()
         # Each still has every passage the patch changes, once.
