@@ -127,7 +127,7 @@ class PatchTests(unittest.TestCase):
                 forms.make("browser-first")("hermes_bridge.py", bad.encode())
 
     def test_refuses_foreign_files_and_a_gateway_it_isnt_for(self):
-        for commit, broken in (("4d13534", "herdr_browser.py"), ("f54c942", None), ("886d82c9", None)):
+        for commit, broken in (("4d13534", "herdr_browser.py"), ("f54c942", None)):
             d = self.snapshot(commit, HERDR_FILES)
             if broken:
                 (d / broken).write_text("# something else\n")

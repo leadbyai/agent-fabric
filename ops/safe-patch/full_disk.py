@@ -40,11 +40,10 @@ def fresh(source: Path) -> None:
 
 
 def fill(free: int) -> None:
-    with open(FILL, "wb") as f:
+    with open(FILL, "wb", buffering=0) as f:
         with contextlib.suppress(OSError):
             while True:
                 f.write(b"\0" * PAGE)
-                f.flush()
     with open(FILL, "r+b") as f:
         f.truncate(max(0, f.seek(0, 2) - free))
 

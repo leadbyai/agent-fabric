@@ -142,7 +142,7 @@ def whole(folder: Path, name: str, data: bytes, like: os.stat_result, mode: int 
             raise OSError(f"{name} could not be written whole")
         return path
     except BaseException:
-        path.unlink(missing_ok=True)
+        clear([path])
         raise
 
 
@@ -159,11 +159,28 @@ def kept(folder: Path, name: str, label: str, h: str) -> bytes | None:
     return data
 
 
+def clear(paths) -> None:
+    """Our own spare files go. One that can't be removed is no reason to call the work failed, or undone when it isn't."""
+    for path in paths:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def add(folder: Path, name: str, data: bytes, like: os.stat_result, mode: int | None = None) -> None:
+    """A file that isn't there yet, whole or not at all."""
+    new = whole(folder, name, data, like, mode)
+    try:
+        os.rename(new, folder / name)
+    except BaseException:
+        clear([new])
+        raise
+
+
 def keep(folder: Path, name: str, label: str, data: bytes) -> str:
     """A real copy, never a link to the live file: whatever writes over that one later can't cut this one."""
     copy = copy_name(name, label, sha(data))
     if kept(folder, name, label, sha(data)) is None:
-        os.rename(whole(folder, copy, data, (folder / name).stat()), folder / copy)
+        add(folder, copy, data, (folder / name).stat())
         kept(folder, name, label, sha(data))
     return copy
 
@@ -227,8 +244,7 @@ def change(folder: Path, tool: str, what: str, todo: dict[str, bytes | None], wa
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, signals)
     finally:
-        for path in (*new.values(), *back.values()):
-            path.unlink(missing_ok=True)
+        clear((*new.values(), *back.values()))
 
 
 @contextlib.contextmanager
@@ -345,7 +361,7 @@ def keep_set(folder: Path, label: str, names: list[str]) -> str:
         if data is not None:
             keep(folder, n, label, data)
     if listed is None:                                              # last: a list says that all its copies are there
-        os.rename(whole(folder, f"before-{label}.json", text, folder.stat(), 0o644), folder / f"before-{label}.json")
+        add(folder, f"before-{label}.json", text, folder.stat(), 0o644)
     settle(folder)
     return f"ok kept as before-{label}: " + ", ".join(f"{n} {short(sha(data), '(not there)')}" for n, data in was.items())
 

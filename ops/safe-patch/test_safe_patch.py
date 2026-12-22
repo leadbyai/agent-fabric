@@ -260,13 +260,16 @@ class CutOff(Base):
 
     def counted(self, stop_at, act):
         """os.* as they are, but the call number `stop_at` does act() instead."""
-        seen = [0]
-        def wrap(real):
+        seen = [0, None]                                            # how many so far, and which one was stopped
+        def wrap(real, name):
             def f(*a, **k):
                 seen[0] += 1
-                return act(real, a, k) if seen[0] == stop_at else real(*a, **k)
+                if seen[0] != stop_at:
+                    return real(*a, **k)
+                seen[1] = name
+                return act(real, a, k)
             return f
-        return seen, [unittest.mock.patch.object(os, c, wrap(getattr(os, c))) for c in self.CALLS]
+        return seen, [unittest.mock.patch.object(os, c, wrap(getattr(os, c), c)) for c in self.CALLS]
 
     def every_point(self, name, step, undo, each):
         d, work = self.job(name, step, undo)
@@ -292,7 +295,7 @@ class CutOff(Base):
                 d, work = self.job(name, step, undo)
                 before = programs(d)
                 log = (d / sp.RECORD).read_bytes() if (d / sp.RECORD).exists() else None
-                _, patches = self.counted(at, full)
+                seen, patches = self.counted(at, full)
                 for p in patches: p.start()
                 try: work(); done = True
                 except (OSError, sp.Refused): done = False
@@ -301,7 +304,8 @@ class CutOff(Base):
                 if not done:
                     self.assertEqual(programs(d), before)
                     self.assertEqual((d / sp.RECORD).read_bytes() if (d / sp.RECORD).exists() else None, log)
-                self.nothing_left(d)
+                if seen[1] != "unlink":                             # a spare file that can't be removed stays, and nothing else
+                    self.nothing_left(d)
                 work()                                              # and it can be done now
                 self.assertEqual(programs(d), programs(self.after(name, step, not undo)))
             self.every_point(name, step, undo, each)
