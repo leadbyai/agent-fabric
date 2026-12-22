@@ -54,9 +54,9 @@ export function looksLikeCredential(name) {
 }
 
 export function replyFilesPrompt(outbox, { sendFile = false } = {}) {
-  // The limits depend on the server: OpenBot 1.2+ (send_file) takes 4 pictures and 4 other files, 8 MB each
-  // and 24 MB per reply; 1.0.x takes 4 files of 25 MB each.
-  const limits = sendFile ? "up to 4 pictures and 4 other files, 8 MB each and 24 MB in all" : "up to 4 files of 25 MB each";
+  // The limits depend on the server: OpenBot 1.2+ (send_file) takes 4 pictures and 4 other files, 25 MB each
+  // and 32 MB per reply (the LeadByAI companion keeps what 1.3.x refuses); 1.0.x takes 4 files of 25 MB each.
+  const limits = sendFile ? "up to 4 pictures and 4 other files, 25 MB each and 32 MB in all" : "up to 4 files of 25 MB each";
   return "\n\nGiving the person a file (Word, PDF, spreadsheet, audio, pictures and screenshots too, anything they "
     + `should see or download): save a copy directly in ${outbox}/ before you finish. Every file there is attached `
     + `to your reply, ${limits}. The person may be on a phone and cannot reach this server, so `
@@ -157,11 +157,12 @@ export async function deliverFiles(reply, outbox, { url, credential, assertion, 
 // Without `send_file` in the tools (OpenBot 1.0.x) the file route above is used unchanged.
 // ---------------------------------------------------------------------------------------------------
 export const SEND_FILE = "send_file";
-// One reply: up to 4 pictures and 4 other files, 8 MB each (OpenBot's limit for pictures and PDFs), 24 MB in all.
+// One reply: up to 4 pictures and 4 other files, 25 MB each, 32 MB in all. OpenBot 1.3.x keeps only 8 MB and refuses
+// zip, audio and video; the LeadByAI companion in front of it keeps those and the reply carries a link instead.
 export const SEND_FILE_MAX_IMAGES = 4;
 export const SEND_FILE_MAX_OTHER = 4;
-export const SEND_FILE_MAX_BYTES = 8 * 1024 * 1024;
-export const SEND_FILE_MAX_TOTAL = 24 * 1024 * 1024;
+export const SEND_FILE_MAX_BYTES = 25 * 1024 * 1024;
+export const SEND_FILE_MAX_TOTAL = 32 * 1024 * 1024;
 const IMAGE_SUFFIXES = [".png", ".jpg", ".jpeg", ".webp"];
 const isImage = (name) => IMAGE_SUFFIXES.some((s) => name.toLowerCase().endsWith(s));
 
@@ -243,8 +244,8 @@ export function collectForSendFile(reply, outbox, { log = () => {} } = {}) {
     if (!image && other >= SEND_FILE_MAX_OTHER) { notes.push(`${name}: a reply can carry at most ${SEND_FILE_MAX_OTHER} files besides pictures`); continue; }
     try {
       const data = readSafely(outbox, name);
-      if (data.length > SEND_FILE_MAX_BYTES) throw new Error("larger than 8 MB");
-      if (total + data.length > SEND_FILE_MAX_TOTAL) throw new Error("the reply's files would pass 24 MB");
+      if (data.length > SEND_FILE_MAX_BYTES) throw new Error("larger than 25 MB");
+      if (total + data.length > SEND_FILE_MAX_TOTAL) throw new Error("the reply's files would pass 32 MB");
       total += data.length; if (image) images += 1; else other += 1;
       files.push({ name, data });
       log(`agent file to send_file name=${JSON.stringify(name)} bytes=${data.length}`);

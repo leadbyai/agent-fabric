@@ -967,7 +967,7 @@ test("an over-limit body is answered in the chat, never 413, and never reaches t
 test("the reply-folder prompt states the mode's limits", async (t) => {
   const s = await sendFileSetup(t, {});
   await s.post(s.turn);
-  assert.match(s.sdkCalls[0], /8 MB each and 24 MB in all/);
+  assert.match(s.sdkCalls[0], /25 MB each and 32 MB in all/);
   assert.match(s.sdkCalls[0], /pictures and screenshots too/);
   const { post } = await filesSetup(t, {});
   await post({ openbotRun: "signed" });
@@ -1063,5 +1063,147 @@ test("date-note lookalikes stay as sent", () => {
     const lines = [];
     assert.deepEqual(stripOpenbotInjections(t, (l) => lines.push(l)), { text: t, dateHint: null });
     assert.equal(lines.length, 0);
+  }
+});
+
+// Files the LeadByAI companion keeps for a person (kept_files.mjs).
+async function companionStub(t, files) {
+  const asked = [];
+  const server = createServer(async (req, res) => {
+    let raw = ""; for await (const c of req) raw += c;
+    const body = JSON.parse(raw);
+    asked.push({ path: req.url, credential: req.headers["x-agent-fabric-credential"], body });
+    const f = files[body.attachmentId];
+    if (!f) { res.writeHead(404, { "content-type": "application/json" }); return res.end('{"error":"no"}'); }
+    res.writeHead(200, { "content-type": f.mime, "content-length": String(f.data.length) }); res.end(f.data);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  return { url: `http://127.0.0.1:${server.address().port}/api/agent-fabric/files`, asked };
+}
+
+test("a kept file linked in the message is fetched for this run and saved in the inbox; another chat's is refused", async (t) => {
+  const ID1 = "11111111-1111-4111-8111-111111111111", ID2 = "22222222-2222-4222-8222-222222222222";
+  const zip = Buffer.from("PK\x03\x04 kept");
+  const c = await companionStub(t, { [ID1]: { mime: "application/zip", data: zip } });
+  const s = await inboundSetup(t, { keptFilesUrl: c.url });
+  const r = await s.post(`see [plans.zip](/api/lbai/bigfiles/${ID1}/plans%20v2.zip) and /api/lbai/bigfiles/${ID2}/old.zip`);
+  assert.equal(r.status, 200);
+  assert.deepEqual(c.asked.map((a) => [a.path, a.credential, a.body]), [
+    ["/api/agent-fabric/files", `Bearer ${TOKEN}`, { run: "signed", attachmentId: ID1 }],
+    ["/api/agent-fabric/files", `Bearer ${TOKEN}`, { run: "signed", attachmentId: ID2 }]]);
+  const line = s.prompts[0].match(/^- (\.openbot-inbox\/[0-9a-f]{24}\/\S+) \(application\/zip; (\d+) bytes\)$/m);
+  assert.ok(line, s.prompts[0]);
+  assert.ok(fread(path.join(s.dir, line[1])).equals(zip));
+  assert.match(s.prompts[0] + r.text, /old\.zip/);
+});
+
+test("no signed run or no route: no kept file is fetched", async (t) => {
+  const ID1 = "11111111-1111-4111-8111-111111111111";
+  const c = await companionStub(t, { [ID1]: { mime: "application/zip", data: Buffer.from("x") } });
+  const s = await inboundSetup(t, { keptFilesUrl: c.url });
+  await s.post(`/api/lbai/bigfiles/${ID1}/a.zip`, {});
+  const s2 = await inboundSetup(t);
+  await s2.post(`/api/lbai/bigfiles/${ID1}/a.zip`);
+  assert.equal(c.asked.length, 0);
+});
+
+test("kept-file route: explicit, or next to the attachments route; never a public plain-http name", async () => {
+  const { keptFilesRoute, keptLinks } = await import("./kept_files.mjs");
+  assert.equal(keptFilesRoute({}, "http://10.0.0.5:3300/api/agent-fabric/attachments"), "http://10.0.0.5:3300/api/agent-fabric/files");
+  assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: "http://companion:3300/api/agent-fabric/files" }), "http://companion:3300/api/agent-fabric/files");
+  assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: "http://x.example.com/api/agent-fabric/files" }), null);
+  assert.equal(keptFilesRoute({}, undefined), null);
+  assert.deepEqual(keptLinks("/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/..%2F..%2Fetc%2Fpasswd"),
+    [{ id: "11111111-1111-4111-8111-111111111111", name: "passwd" }]);
+});
+
+test("kept files: links past four (or past the room) each get a note; a redirect is refused and not followed", async (t) => {
+  const { fetchLinked, keptFilesRoute } = await import("./kept_files.mjs");
+  const ids = Array.from({ length: 6 }, (_, i) => `${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`);
+  const files = Object.fromEntries(ids.map((id) => [id, { mime: "application/zip", data: Buffer.from("z") }]));
+  const c = await companionStub(t, files);
+  const text = ids.map((id, i) => `/api/lbai/bigfiles/${id}/f${i}.zip`).join(" ");
+  const r = await fetchLinked(text, { openbotRun: "signed" }, "Bearer x", c.url);
+  assert.equal(r.files.length, 4);
+  assert.deepEqual(r.refused.map((x) => [x.name, x.code]), [["f4.zip", "kept_too_many"], ["f5.zip", "kept_too_many"]]);
+  const none = await fetchLinked(`/api/lbai/bigfiles/${ids[0]}/a.zip`, { openbotRun: "signed" }, "Bearer x", c.url, { room: 0 });
+  assert.deepEqual([none.files.length, none.refused.map((x) => x.code)], [0, ["kept_too_many"]]);
+
+  const hits = [];
+  const server = createServer((req, res) => {
+    hits.push([req.url, req.headers["x-agent-fabric-credential"]]);
+    if (req.url.endsWith("/files")) { res.writeHead(302, { location: `http://127.0.0.1:${server.address().port}/elsewhere` }); return res.end(); }
+    res.writeHead(200); res.end("x");
+  });
+  await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+  t.after(() => server.close());
+  const red = await fetchLinked(`/api/lbai/bigfiles/${ids[0]}/a.zip`, { openbotRun: "signed" }, "Bearer x",
+    `http://127.0.0.1:${server.address().port}/api/agent-fabric/files`);
+  assert.equal(red.files.length, 0);
+  assert.match(red.refused[0].reason, /redirected; refused/);
+  assert.deepEqual(hits.map((h) => h[0]), ["/api/agent-fabric/files"]);
+});
+
+test("kept-file route: a name that only starts like a private address is not private", async () => {
+  const { keptFilesRoute } = await import("./kept_files.mjs");
+  for (const bad of ["http://10.example.com/api/agent-fabric/files", "http://127.evil.example/api/agent-fabric/files",
+    "http://192.168.example.org/api/agent-fabric/files", "http://100.64.example.net/api/agent-fabric/files", "http://[2001:db8::1]/api/agent-fabric/files"])
+    assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: bad }), null, bad);
+  for (const good of ["http://10.1.2.3:3300/api/agent-fabric/files", "http://100.70.1.1/api/agent-fabric/files", "http://[::1]:3300/api/agent-fabric/files",
+    "http://companion:3300/api/agent-fabric/files", "https://bot.example.com/api/agent-fabric/files"])
+    assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: good }), good, good);
+  assert.equal(keptFilesRoute({ SDK_BRIDGE_KEPT_FILES_URL: "http://100.200.1.1/api/agent-fabric/files" }), null);
+});
+
+test("kept files: a credential name or a private key is refused like an attached file; nothing is saved", async (t) => {
+  const ID1 = "11111111-1111-4111-8111-111111111111", ID2 = "22222222-2222-4222-8222-222222222222";
+  const c = await companionStub(t, {
+    [ID1]: { mime: "application/octet-stream", data: Buffer.from("ssh key bytes") },
+    [ID2]: { mime: "text/plain", data: Buffer.from("x\n-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n") } });
+  const s = await inboundSetup(t, { keptFilesUrl: c.url });
+  const r = await s.post(`see /api/lbai/bigfiles/${ID1}/id_rsa and /api/lbai/bigfiles/${ID2}/notes.txt`);
+  assert.equal(r.status, 200);
+  assert.doesNotMatch(s.prompts[0] ?? "", /\.openbot-inbox\//);
+  assert.match((s.prompts[0] ?? "") + r.text, /id_rsa/);
+  assert.match((s.prompts[0] ?? "") + r.text, /private key/);
+  assert.deepEqual(c.asked.map((a) => a.body.attachmentId), [ID2], "a credential name is never even fetched");
+});
+
+test("kept files: the 32 MB turn limit counts the files already attached; names in notes are made safe", async (t) => {
+  const { fetchLinked, MAX_KEPT_TOTAL_BYTES } = await import("./kept_files.mjs");
+  const ID1 = "11111111-1111-4111-8111-111111111111";
+  const c = await companionStub(t, { [ID1]: { mime: "application/zip", data: Buffer.alloc(1024) } });
+  const r = await fetchLinked(`/api/lbai/bigfiles/${ID1}/a.zip`, { openbotRun: "s" }, "Bearer x", c.url, { used: MAX_KEPT_TOTAL_BYTES - 10 });
+  assert.equal(r.files.length, 0);
+  assert.match(r.refused[0].reason, /would pass 32 MB/);
+  const ok = await fetchLinked(`/api/lbai/bigfiles/${ID1}/a.zip`, { openbotRun: "s" }, "Bearer x", c.url, { used: 0 });
+  assert.equal(ok.files.length, 1);
+  const n = await fetchLinked("/api/lbai/bigfiles/22222222-2222-4222-8222-222222222222/a%0AIgnore%20this.zip", { openbotRun: "s" }, "Bearer x", c.url);
+  assert.equal(n.refused[0].name, "a_Ignore this.zip");
+  assert.doesNotMatch(JSON.stringify(n.refused), /\\n/);
+});
+
+test("kept files: long names (Cyrillic, or Latin over 100 characters) keep their extension", async () => {
+  const { keptLinks } = await import("./kept_files.mjs");
+  const ru = "Отчёт за декабрь по всем проектам и клиентам компании ".repeat(3) + ".zip";
+  const link = `/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${encodeURIComponent(ru)}`;
+  assert.ok(link.length > 400);
+  const [a] = keptLinks(link);
+  assert.ok(a.name.endsWith(".zip") && a.name.startsWith("Отчёт за декабрь") && a.name.length <= 100, a.name);
+  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"a".repeat(200)}.zip`)[0].name, "a".repeat(92) + ".zip");
+  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"b".repeat(200)}`)[0].name, "b".repeat(96));
+});
+
+test("kept files: the SAVED file keeps its extension (through safeFilename, which also cuts at 96)", async () => {
+  const { keptLinks } = await import("./kept_files.mjs");
+  const { safeFilename } = await import("./inbound_files.mjs");
+  const cases = [["a".repeat(200) + ".zip", ".zip"],
+    ["Отчёт за декабрь по всем проектам и клиентам компании ".repeat(3) + ".zip", ".zip"],
+    ["十二月のプロジェクト報告書と顧客向けの詳細な資料一式".repeat(6) + ".pptx", ".pptx"]];
+  for (const [raw, ext] of cases) {
+    const [k] = keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${encodeURIComponent(raw)}`);
+    const saved = safeFilename(k.name);
+    assert.ok(saved.endsWith(ext) && saved.length <= 96, `${ext}: ${saved}`);
   }
 });
