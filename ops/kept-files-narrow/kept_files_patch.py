@@ -31,7 +31,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 KEPT_FILES = HERE / "kept_files.py"
-KEPT_FILES_SHA = "d974adf6a5c78515635987bec6a336dd41955c5ebf88cd3a9ac6dd660bc5e51e"
+KEPT_FILES_SHA = "7c9bc7a43fba15a50a1a2e596802fefb3608f2490d47763a716a130a2d514d12"
 NEW_AGENT_FILES = HERE / "agent_files.kept.py"
 NEW_AGENT_FILES_SHA = "0bd7a54e8f4661e0d3c7b05b81652d04495902efe9d82e6481b76145a38dcc5e"
 # agent_files.py as the send_file narrow patch leaves it (ops/send-file-narrow/agent_files.send_file.py).
