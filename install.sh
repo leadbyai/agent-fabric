@@ -5,7 +5,7 @@ set -euo pipefail
 
 RELEASE_VERSION="v0.7.0-rc4"
 RELEASE_URL="https://raw.githubusercontent.com/leadbyai/agent-fabric/${RELEASE_VERSION}"
-BRIDGE_SHA256="c6bbd1d446033e05069c7062232a33f65f706e576a1463c97e2ed9b216fbd808"
+BRIDGE_SHA256="e71ad606c7455e19ed70502ecd05d01efc6847f7e92efb64d46638f82c6c4be1"
 LEDGER_SHA256="d29cdac58cf0b17dfc2c8f85e8178671ec490e5483dd0e71eb431bdb517af52f"
 MODEL_SHA256="2a9d74a3f3eb96190f68157d543fab365c0c3b0eafa0d775e7b2505f7924b1c2"
 # OpenBot activity line and browser (activity_line.py, herdr_browser.py, openbot_browser_cli.py), and the
@@ -18,7 +18,7 @@ declare -A EXTRA_SHA256=(
   [herdr_browser.py]="495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"
-  [kept_files.py]="d974adf6a5c78515635987bec6a336dd41955c5ebf88cd3a9ac6dd660bc5e51e"
+  [kept_files.py]="7c9bc7a43fba15a50a1a2e596802fefb3608f2490d47763a716a130a2d514d12"
 )
 RUN_USER=""
 HERDR_SESSIONS=""

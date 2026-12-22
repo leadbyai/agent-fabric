@@ -37,15 +37,20 @@ MAX_TOTAL_BYTES = 32 * 1024 * 1024
 TIMEOUT_SECONDS = 60
 USER_AGENT = "agent-fabric-kept-files/1.0"
 LINK = re.compile(
-    r"/api/lbai/bigfiles/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([^\s)\"'<>\]]{1,300})")
+    r"/api/lbai/bigfiles/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/([^\s)\"'<>\]]{1,4096})")
 TYPE = re.compile(r"[a-z0-9.+-]{1,60}/[a-z0-9.+-]{1,80}\Z")
-UNSAFE = re.compile(r"[^A-Za-z0-9._ -]+")
+UNSAFE = re.compile(r"[^\w. -]+")   # letters and digits of any script, "_", ".", " ", "-"; nothing else
 
 
 def safe_name(name: str) -> str:
     """A file name fit for the prompt: the last path part, no line breaks or other control or markup characters."""
     name = os.path.basename(name.replace("\\", "/"))
-    name = UNSAFE.sub("_", name).strip(" .")[:100]
+    name = UNSAFE.sub("_", name).strip(" .")
+    if len(name) > 100:
+        # Keep the last extension (up to 12 characters), as the companion's cleanName does.
+        dot = name.rfind(".")
+        ext = name[dot:] if 0 < dot and len(name) - dot <= 12 else ""
+        name = name[:100 - len(ext)].rstrip(" .") + ext
     return name or "file"
 
 
