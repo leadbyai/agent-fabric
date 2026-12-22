@@ -17,7 +17,10 @@ sys.path.insert(0, str(HERE))
 import safe_patch
 
 TOOLS = {"strip": OPS / "strip-tools-changed/strip_tools_changed_patch.py", "send-file": OPS / "send-file-narrow/send_file_patch.py",
-         "kept-files": OPS / "kept-files-narrow/kept_files_patch.py", "browser-first": OPS / "browser-first/browser_first_patch.py"}
+         "kept-files": OPS / "kept-files-narrow/kept_files_patch.py", "browser-first": OPS / "browser-first/browser_first_patch.py",
+         "files-without-words": OPS / "files-without-words/files_without_words_patch.py",
+         "hermes-record": OPS / "hermes-record/hermes_record_patch.py"}
+FOR_ADAPTERS = tuple(TOOLS)[:4]
 # line: (the snapshot, before and after the two changes on its line, where its agent_files.py comes from)
 HERMES = {"579840c": ("1158a0b", "a2ef4e3", "a9aa9b2", "791ad1a"), "7b8deb6": ("cbfbd11", "bb928bd", "37e9d39", "cbfbd11")}
 HERDR = ("4d13534", "20a4409")
@@ -51,7 +54,7 @@ def as_installed(bridge: str) -> str:
 
 def installed(line: str) -> dict[str, bytes]:
     if line in HERDR:
-        return {n: show(line, n) for n in ("bridge.py", "herdr_browser.py", "openbot_browser_cli.py", *OTHERS)}
+        return {n: show(line, n) for n in ("bridge.py", "herdr_browser.py", "openbot_browser_cli.py", "transcript_reply.py", *OTHERS)}
     snapshot, before, after, agent_files = HERMES[line]
     return {"bridge.py": as_installed(in_place(snapshot, before, after, "bridge.py")).encode(), "hermes_bridge.py": in_place(snapshot, before, after, "hermes_bridge.py").encode(),
             "agent_files.py": show(agent_files, "agent_files.py"), **{n: show(snapshot, n) for n in OTHERS}}
@@ -59,9 +62,9 @@ def installed(line: str) -> dict[str, bytes]:
 
 def forms() -> dict[str, tuple[dict[str, bytes], tuple[str, ...]]]:
     """{name: (its files, the steps that are for it)}: all that this repository can make, and the folders in SAFE_PATCH_DIRS."""
-    out = {f"Hermes {n}": (installed(n), tuple(TOOLS)) for n in HERMES} | {f"Herdr {n}": (installed(n), ("browser-first",)) for n in HERDR}
+    out = {f"Hermes {n}": (installed(n), FOR_ADAPTERS) for n in HERMES} | {f"Herdr {n}": (installed(n), ("browser-first", "files-without-words", "hermes-record")) for n in HERDR}
     for i, folder in enumerate(d for d in os.environ.get("SAFE_PATCH_DIRS", "").split(":") if d):
-        out[f"a folder from outside, {i + 1}"] = ({p.name: p.read_bytes() for p in Path(folder).glob("*.py")}, tuple(TOOLS))
+        out[f"a folder from outside, {i + 1}"] = ({p.name: p.read_bytes() for p in Path(folder).glob("*.py")}, FOR_ADAPTERS)
     return out
 
 

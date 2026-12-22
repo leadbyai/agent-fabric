@@ -22,7 +22,9 @@ Our patch tools change gateways and adapters that are installed, not checked out
 | 2 | wrong options, nothing done |
 | 3 | failed, and the way back failed too. It names the files; their copies are beside them |
 
-**A run that is killed between two renames** leaves whole files, some old and some new. The same command goes on from there, and `--undo` goes back. The record then only has the lines of the second run.
+**A run that is killed between two renames** leaves whole files, some old and some new. The same command goes on from there, and `--undo` goes back. The record then only has the lines of the second run. The spare files that the killed run left (`.<file>.<8 signs>.new`) are removed by whichever run comes next, but only by their full names, and only once every file is known to be a good one: until then a spare file may be needed. `--check` and `where` never remove anything.
+
+**Ctrl-C, a stop or a closed terminal** in the middle waits until the work is done, which takes about a second. The command then says what was done and "asked to stop meanwhile: it was finished first", with exit 0.
 
 It restarts nothing, and one run at a time works in a folder.
 
@@ -34,9 +36,10 @@ It restarts nothing, and one run at a time works in a folder.
 | `send-file` | `ops/send-file-narrow/send_file_patch.py` | `agent_files.py`, `bridge.py`, `hermes_bridge.py` |
 | `kept-files` | `ops/kept-files-narrow/kept_files_patch.py` | `kept_files.py` (new), `agent_files.py`, `hermes_bridge.py` |
 | `browser-first` | `ops/browser-first/browser_first_patch.py` | `herdr_browser.py`, `openbot_browser_cli.py` (new), `hermes_bridge.py` |
+| `files-without-words` | `ops/files-without-words/files_without_words_patch.py` | `bridge.py`; Herdr gateways only |
 | `hermes-record` | `ops/hermes-record/hermes_record_patch.py` | `hermes_record.py` (new), `bridge.py`; Herdr gateways only |
 
-The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. `browser-first` is optional and always last. On the two Herdr gateway versions it knows, it is the only step.
+The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. On a Hermes adapter `browser-first` is optional and last. On the two Herdr gateway versions it knows, it comes first, and the two after it need it.
 
 The tools find `safe_patch.py` at `../safe-patch/`, so a bundle for another machine holds `ops/` as it is here, not one folder by itself.
 
@@ -60,11 +63,11 @@ All of these are in `safe_patch.LINES` in full, and the tests make every one of 
 
 An empty cell: as before that step.
 
-**Herdr gateways**, `browser-first` only: `4d13534` (`bridge.py` `9b340e16` → `ef752d02`) and `20a4409` (`7bde442c` → `b1a9d345`), both with `herdr_browser.py` `49525874` → `1f597efb`.
+**Herdr gateways:** `4d13534` (`bridge.py` `9b340e16`, after `browser-first` `ef752d02`, after `files-without-words` `5c55994d`, after `hermes-record` `10acbec6`) and `20a4409` (`7bde442c`, `b1a9d345`, `a4c03b54`, `d2eefcde`), both with `herdr_browser.py` `49525874` → `1f597efb`.
 
-**Herdr gateways with `ops/files-without-words`**, `hermes-record` only: the ten forms that tool leaves, whether their update is in place or not. That tool is older than this file, writes by itself and knows its forms from a table of its own, so it isn't a step here; `where` knows these gateways only after it. Their hashes are in `ops/hermes-record/README.md`.
+**Herdr gateways that are replaced whole**, only the last two steps, before that update or, better, after it: six forms of the c6bbd1d, 0bc49eaa and f54c942 lines. Their hashes are in `ops/files-without-words/README.md` and `ops/hermes-record/README.md`.
 
-**Gateways that are replaced whole**, by an installer that brings a commit. No patch tool is for them, and all of them are refused here:
+**The updates that replace a gateway whole**, by an installer that brings a commit. The other tools aren't for these gateways and refuse them:
 
 | Installed today | Its replacement | `bridge.py` | `agent_files.py` | `kept_files.py` |
 |---|---|---|---|---|

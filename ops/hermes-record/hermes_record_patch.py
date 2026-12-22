@@ -6,7 +6,7 @@ Usage: python3 -I hermes_record_patch.py <dir holding bridge.py> [--check | --un
   bridge.py          exact-text edits: where a reply couldn't be read from the pane of a Hermes agent, its record is asked.
   hermes_record.py   added: it finds that record and reads it, and nothing else.
 
-It goes after ops/files-without-words, on the ten forms that one leaves. Only known files, whole or not at all, a real copy of
+It goes after ops/files-without-words, on the eight forms that one leaves. Only known files, whole or not at all, a real copy of
 the old one beside it (ops/safe-patch). Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage.
 Restarts nothing.
 """

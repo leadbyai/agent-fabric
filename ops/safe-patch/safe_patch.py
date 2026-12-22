@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 # The installers' fixed order. Each tool finds what the one before it left, so each has to come at its place.
-STEPS = ("installed", "strip", "send-file", "kept-files", "browser-first", "hermes-record")
+STEPS = ("installed", "strip", "send-file", "kept-files", "browser-first", "files-without-words", "hermes-record")
 
 _FILES_7, _FILES_53 = ("c7439ebce0dcd3632bb7839cadaa729536d3b3f170b95bc1df532d837208c80d",      # agent_files.py of hermes.7,
                        "7bae59ccf8cda103858cf5ecca37583855997f6c86a163730e7bcf8fdef5d6ed")      # and with the pictures of #53
@@ -44,23 +44,25 @@ def _hermes(bridge, hermes, installed_files=(_FILES_7, _FILES_53)):
             "hermes_bridge.py": dict(zip(("installed", "send-file", "kept-files", "browser-first"), hermes))}
 
 
-def _herdr(before, after):
+# transcript_reply.py on the Herdr gateways. No step changes it; the code of the last two steps uses its functions.
+_REPLY_1 = {"installed": "7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"}
+_REPLY_2 = {"installed": "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"}
+_READER = {"hermes-record": "32cc7fa707ae3e27fec148378f616cf5e8bf63c440940d6278c80468da3603d3"}
+
+
+def _herdr(before, after, words, record, reply):
     return {"hermes_bridge.py": {},                                 # never there: that would be an adapter
-            "openbot_browser_cli.py": {"installed": _CLI},
+            "openbot_browser_cli.py": {"installed": _CLI}, "transcript_reply.py": reply, "hermes_record.py": _READER,
             "herdr_browser.py": {"installed": "495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb", **_MODULE},
-            "bridge.py": {"installed": before, "browser-first": after}}
+            "bridge.py": {"installed": before, "browser-first": after, "files-without-words": words, "hermes-record": record}}
 
 
-def _recorded(form, before, after, transcript):
-    """A Herdr gateway as ops/files-without-words leaves it. That tool is older than this file and has a table of its own."""
-    return {"line": f"Herdr gateway with files without words, {form}", "source": "made by ops/files-without-words from the form it names so",
-            "files": {"transcript_reply.py": {"installed": transcript},     # its limits and its note are used, so it has to be the known one
-                      "hermes_record.py": {"hermes-record": "32cc7fa707ae3e27fec148378f616cf5e8bf63c440940d6278c80468da3603d3"},
-                      "bridge.py": {"installed": before, "hermes-record": after}}}
+def _whole(before, words, record, reply):
+    """A Herdr gateway that its installer replaces whole, as it is before that update or after it. Then only the last two steps."""
+    return {"transcript_reply.py": reply, "hermes_record.py": _READER,
+            "bridge.py": {"installed": before, "files-without-words": words, "hermes-record": record}}
 
 
-_REPLY_1, _REPLY_2 = ("7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc",
-                      "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd")
 _IN_PLACE = ("not a commit: the hermes.7 snapshot {} patched in place with the 25 MiB limits and the first-turn strip; "
              "recorded in ops/send-file-narrow/README.md")
 _BRIDGE_5798 = ("ee9bd2328047cf94b5a142b71694b264f8051fd69236d0396398728bef9bd5d0", "6370602968f0efa47ed4d196c9e43870626d25b4ce293faf9598df02a7e43b7b",
@@ -80,32 +82,34 @@ LINES = [
                       ("6585dec7c3f68c209bc090496d6137275e0fa1eae0dc48747bdaaccfb060db9c", "9e2441ce33b7ef6599ba199cda659ad096de590afd88ed95a362e5d6fa4e5c13",
                        "cbeec3a09fab97084cfb0aeeb84fecff4787cfdc1bba30fe1df637d87bf68969", "430f571d069a5d40faba6b916cdc83a35b7ec5ae492a28e4cbe715760ab55678"))},
     {"line": "Herdr gateway, 4d13534", "source": "commit 4d13534",
-     "files": _herdr("9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2", "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4")},
+     "files": _herdr("9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2", "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4",
+                     "5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0", "10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2", _REPLY_1)},
     {"line": "Herdr gateway, 20a4409", "source": "commit 20a4409",
-     "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4")},
-    _recorded("c6bbd1d, installed", "b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7",
-              "06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c", _REPLY_1),
-    _recorded("c6bbd1d, pending (#144, #145)", "d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae",
-              "9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff", _REPLY_1),
-    _recorded("0bc49eaa, installed", "10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484",
-              "a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c", _REPLY_2),
-    _recorded("0bc49eaa, pending (#142, #146)", "16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd",
-              "495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada", _REPLY_2),
-    _recorded("f54c942, installed", "3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1",
-              "dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318", _REPLY_1),
-    _recorded("f54c942, pending (#141, #147)", "52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0",
-              "8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b", _REPLY_1),
-    _recorded("4d13534, installed", "39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099",
-              "6b1891b97ff8c6fbdd0434b14050a5ba077e71757f39bbeca11e719a51df1b51", _REPLY_1),
-    _recorded("4d13534, pending (browser first)", "5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0",
-              "10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2", _REPLY_1),
-    _recorded("20a4409, installed", "9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55",
-              "1c61c14c3e37c1cba530c03335872cfdd492f344f1a1d53546fc142a7bd0f257", _REPLY_2),
-    _recorded("20a4409, pending (browser first)", "a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622",
-              "d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2", _REPLY_2),
+     "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4",
+                     "a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622", "d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2", _REPLY_2)},
+    {"line": "Herdr gateway, c6bbd1d before its update", "source": "commit 6789926",
+     "files": _whole("ccfd41ee2127be7ca3938114a619966ae44e0a44d7169057da9c10cb2869edc8", "b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7",
+                     "06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c", _REPLY_1)},
+    {"line": "Herdr gateway, c6bbd1d with #144 and #145", "source": "commit 9ccf544",
+     "files": _whole("515a2259e6701c04afdb75d413c077e689a94a78d6317f8e2cad5fbf212e5168", "d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae",
+                     "9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff", _REPLY_1)},
+    {"line": "Herdr gateway, 0bc49eaa before its update", "source": "commit 28ee96e",
+     "files": _whole("33ac12193d1264a17dc3b4ce99a17ba36d55093d8c17213e4a437507eb7ed5ee", "10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484",
+                     "a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c", _REPLY_2)},
+    {"line": "Herdr gateway, 0bc49eaa with #142 and #146", "source": "commit 02bd7f2",
+     "files": _whole("1be80f9163d5fcb49bc4cb59337bc44c80468f190cd861be72de5adfd3b18cdc", "16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd",
+                     "495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada", _REPLY_2)},
+    {"line": "Herdr gateway, f54c942 before its update", "source": "commit e432c46",
+     "files": _whole("4a9cef3544789c3f4b9667f737701f7e15d7af5f405c30db1c5a4e26c037e7f2", "3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1",
+                     "dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318", _REPLY_1)},
+    {"line": "Herdr gateway, f54c942 with #141 and #147", "source": "commit 33b4fb7",
+     "files": _whole("32acb57e4d08596c6149f8038796957ed0baa3f532b689b589796e10a2801823", "52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0",
+                     "8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b", _REPLY_1)},
 ]
 RECORD = "patch-record.jsonl"                                       # one line per changed file, beside the files
 RUNS = {"openbot_browser_cli.py"}                                   # added files that are programs
+LABEL = "[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}"
+STOPS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 
 
 class Refused(Exception):
@@ -196,6 +200,13 @@ def clear(paths) -> None:
             path.unlink(missing_ok=True)
 
 
+def sweep(folder: Path, names) -> None:
+    """The spare files that a killed run left behind: only by their full names, as whole() makes them for these files, their copies and
+    their lists. Under the folder's lock, and only once every file that counts is known to be a good one: until then a spare may be needed."""
+    ours = re.compile(rf"\.(?:{'|'.join(map(re.escape, names))})(?:\.before-{LABEL}\.[0-9a-f]{{12}})?\.[a-z0-9_]{{8}}\.new")
+    clear(p for p in folder.iterdir() if ours.fullmatch(p.name) and p.is_file() and not p.is_symlink())
+
+
 def add(folder: Path, name: str, data: bytes, like: os.stat_result, mode: int | None = None) -> None:
     """A file that isn't there yet, whole or not at all."""
     new = whole(folder, name, data, like, mode)
@@ -243,7 +254,7 @@ def change(folder: Path, tool: str, what: str, todo: dict[str, bytes | None], wa
                 back[n] = whole(folder, n, was[n], (folder / n).stat())
         if any(read(folder, n) != was[n] for n in todo):
             raise Refused("a file was changed by someone else meanwhile")
-        signals = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+        signals = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
         try:
             for n, data in todo.items():
                 done.append(n)
@@ -325,6 +336,8 @@ def patch(folder: Path, step: int, make, check: bool) -> str:
     for line in lines:
         for i in steps_of(line):
             if i >= step and stands(line, i, now):
+                if not check:
+                    sweep(folder, (*line["files"], RECORD))
                 return f"already patched ({line['line']}{'' if i == step else ', and ' + STEPS[i] + ' after it'})"
     line = next((line for line in lines if between(line, step, now)), None)
     if line is None:
@@ -340,6 +353,7 @@ def patch(folder: Path, step: int, make, check: bool) -> str:
     said = f"{line['line']}: " + ", ".join(f"{n} {short(now[n], 'new')} -> {short(sha(todo[n]), '')}" for n in todo)
     if check:
         return f"ok {said} (check only, nothing written)"
+    sweep(folder, (*line["files"], RECORD))
     for n in todo:
         if was[n] is not None:
             keep(folder, n, STEPS[step], was[n])
@@ -350,7 +364,8 @@ def patch(folder: Path, step: int, make, check: bool) -> str:
 
 def undo(folder: Path, step: int) -> str:
     lines, was, now = look(folder, step)
-    if any(stands(line, i, now) for line in lines for i in steps_of(line) if i < step):
+    if line := next((line for line in lines for i in steps_of(line) if i < step and stands(line, i, now)), None):
+        sweep(folder, (*line["files"], RECORD))
         return "not patched, nothing to undo"
     line = next((line for line in lines if between(line, step, now)), None)
     if line is None:
@@ -366,6 +381,7 @@ def undo(folder: Path, step: int) -> str:
             if old and len(copies) != 1:
                 raise Refused(f"{'no copy' if not copies else 'more than one copy'} of the old {n} beside it ({copy_name(n, STEPS[step], '…')})")
             todo[n] = copies[0] if old else None
+    sweep(folder, (*line["files"], RECORD))
     change(folder, STEPS[step], "undo", todo, was)
     return f"ok undone, {line['line']}: " + ", ".join(f"{n} {short(now[n], 'missing')} -> {short(sha(todo[n]), 'removed')}" for n in todo)
 
@@ -387,6 +403,7 @@ def keep_set(folder: Path, label: str, names: list[str]) -> str:
     listed = read(folder, f"before-{label}.json")
     if listed not in (None, text):
         raise Refused(f"before-{label}.json is there already, for other files: take another label")
+    sweep(folder, (*(copy_name(n, label, sha(data)) for n, data in was.items() if data is not None), f"before-{label}.json"))     # only of copies: nobody knows here whether the files are good
     for n, data in was.items():
         if data is not None:
             keep(folder, n, label, data)
@@ -406,6 +423,7 @@ def restore_set(folder: Path, label: str) -> str:
         raise Refused("a copy is missing: " + " ".join(copy_name(n, label, h) for n, h in files.items() if h and old[n] is None))
     was = {n: read(folder, n) for n in files}
     todo = {n: old[n] for n in files if was[n] != old[n]}
+    sweep(folder, (*files, RECORD, f"before-{label}.json"))         # each file's copy was compared above
     if not todo:
         return "nothing to restore: every file is as it was then"
     change(folder, label, "restore", todo, was, aside=label)
@@ -415,18 +433,25 @@ def restore_set(folder: Path, label: str) -> str:
 # --- the way in ---------------------------------------------------------------------------------------------------------
 
 def run(folder: str, work) -> int:
+    signals = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)       # it takes about a second: a stop meanwhile waits, and what is said is what was done
     try:
-        if not Path(folder).is_dir():
-            raise Refused(f"no such folder: {folder}")
-        with alone(Path(folder)):
-            print(work(Path(folder)))
-        return 0
-    except NotWhole as err:
-        print(f"FAILED AND NOT TAKEN BACK: {err}. The old files are in the copies beside them: *.before-*, and .*.new")
-        return 3
-    except (Refused, OSError, ValueError, KeyError, TypeError, SyntaxError) as err:
-        print(f"refused, every file is as it was: {err}")
-        return 1
+        try:
+            if not Path(folder).is_dir():
+                raise Refused(f"no such folder: {folder}")
+            with alone(Path(folder)):
+                said, code = work(Path(folder)), 0
+        except NotWhole as err:
+            said, code = f"FAILED AND NOT TAKEN BACK: {err}. The old files are in the copies beside them: *.before-*, and .*.new", 3
+        except (Refused, OSError, ValueError, KeyError, TypeError, SyntaxError) as err:
+            said, code = f"refused, every file is as it was: {err}", 1
+        late = signal.sigpending() & STOPS
+        for s in late:
+            signal.sigwait({s})
+        with contextlib.suppress(OSError):                          # nobody may be listening any more
+            print(said + (" (asked to stop meanwhile: it was finished first)" if late and code == 0 else ""), flush=True)
+        return code
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, signals)
 
 
 def main(argv: list[str], step: str, make, doc: str) -> int:
@@ -440,7 +465,7 @@ def main(argv: list[str], step: str, make, doc: str) -> int:
 
 
 def own(argv: list[str]) -> int:
-    word = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}\Z")
+    word = re.compile(LABEL + r"\Z")
     what, folder, rest = (argv[1:2] or [""])[0], (argv[2:3] or [""])[0], argv[3:]
     jobs = {"where": (len(rest) == 0, lambda place: where(place)), "keep": (len(rest) > 1, lambda place: keep_set(place, rest[0], rest[1:])),
             "restore": (len(rest) == 1, lambda place: restore_set(place, rest[0]))}

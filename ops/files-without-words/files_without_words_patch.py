@@ -1,50 +1,19 @@
 #!/usr/bin/env python3
-"""Exact patch for an installed Herdr gateway: an agent may answer with files and no words (README.md).
+"""An agent on an installed Herdr gateway may answer with files and no words (README.md).
 
-Usage: files_without_words_patch.py <dir holding bridge.py> [--check | --undo]
+Usage: python3 -I files_without_words_patch.py <dir holding bridge.py> [--check | --undo]
 
-  (nothing)  patches bridge.py. Keeps the old one first, beside it: bridge.py.before-files-without-words.<start of its hash>
-  --check    says what would be done and writes nothing
-  --undo     puts the old one back, if bridge.py is still exactly as this patch left it
-
-It knows the forms in KNOWN and touches nothing else: the whole file's hash must match, before and after. Every file is
-written completely under another name, read back, and only then put in place, so bridge.py is always the old one or the new
-one, whole, also when the disk is full or the run is cut off. It restarts nothing.
-Exit 0: done, or nothing to do. Exit 1: refused or failed, and bridge.py is as it was. Exit 2: wrong options, nothing done.
+Exact-text edits to bridge.py, on the eight forms in ops/safe-patch. It goes last: after the pending update, and on the two
+gateways that get it, after ops/browser-first. Only known files, whole or not at all, a real copy of the old one beside it.
+Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage. 3: see ops/safe-patch. Restarts nothing.
 """
-import hashlib
-import os
-import stat
 import sys
-import tempfile
 from pathlib import Path
 
-# The two versions of transcript_reply.py on the installed lines. The new code reads the transcript with its functions.
-T1 = "7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"
-T2 = "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"
-# bridge.py before: (after, the transcript_reply.py beside it, which line this is)
-KNOWN = {
-    "ccfd41ee2127be7ca3938114a619966ae44e0a44d7169057da9c10cb2869edc8":
-        ("b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7", T1, "c6bbd1d, installed"),
-    "515a2259e6701c04afdb75d413c077e689a94a78d6317f8e2cad5fbf212e5168":
-        ("d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae", T1, "c6bbd1d, pending (#144, #145)"),
-    "33ac12193d1264a17dc3b4ce99a17ba36d55093d8c17213e4a437507eb7ed5ee":
-        ("10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484", T2, "0bc49eaa, installed"),
-    "1be80f9163d5fcb49bc4cb59337bc44c80468f190cd861be72de5adfd3b18cdc":
-        ("16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd", T2, "0bc49eaa, pending (#142, #146)"),
-    "4a9cef3544789c3f4b9667f737701f7e15d7af5f405c30db1c5a4e26c037e7f2":
-        ("3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1", T1, "f54c942, installed"),
-    "32acb57e4d08596c6149f8038796957ed0baa3f532b689b589796e10a2801823":
-        ("52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0", T1, "f54c942, pending (#141, #147)"),
-    "9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2":
-        ("39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099", T1, "4d13534, installed"),
-    "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4":
-        ("5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0", T1, "4d13534, pending (browser first)"),
-    "7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5":
-        ("9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55", T2, "20a4409, installed"),
-    "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4":
-        ("a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622", T2, "20a4409, pending (browser first)"),
-}
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "safe-patch"))
+import safe_patch
+from safe_patch import Refused
 
 NOTHING_OLD = '''def extract_reply(transcript: str, marker_id: str) -> str:
 '''
@@ -162,113 +131,16 @@ EDITS = [("said_nothing", NOTHING_OLD, NOTHING_NEW, None),
          ("send_reply", SEND_OLD, SEND_NEW, "agent_files.send_file_events(")]
 
 
-class Refused(Exception):
-    pass
-
-
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def patched(text: str) -> str:
-    for what, old, new, part in EDITS:
+def make(name: str, old: bytes | None) -> bytes:
+    text = old.decode()
+    for what, before, after, part in EDITS:
         if part is not None and part not in text:
             continue
-        if text.count(old) != 1:
-            raise Refused(f"{what}: its text was found {text.count(old)} times, not once")
-        text = text.replace(old, new)
-    return text
-
-
-def put(path: Path, data: bytes, like: os.stat_result, instead_of: str | None) -> None:
-    """All of `data` at `path`, or no change at all. `instead_of`: the hash of what stands there; None when nothing may."""
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".new", dir=path.parent)
-    new = Path(name)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            mine = os.fstat(fd)
-            if (mine.st_uid, mine.st_gid) != (like.st_uid, like.st_gid):
-                os.fchown(fd, like.st_uid, like.st_gid)
-            os.fchmod(fd, stat.S_IMODE(like.st_mode))
-            os.fsync(fd)
-        if new.read_bytes() != data:
-            raise OSError(f"{path.name} could not be written whole")
-        if instead_of is None:
-            os.link(new, path)                                      # fails when something stands there by now
-        else:
-            if sha(path.read_bytes()) != instead_of:
-                raise Refused(f"{path.name} was changed by someone else meanwhile")
-            os.replace(new, path)
-    finally:
-        new.unlink(missing_ok=True)
-    folder = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(folder)
-    finally:
-        os.close(folder)
-
-
-def kept(path: Path, before: str) -> Path:
-    return path.with_name(f"{path.name}.before-files-without-words.{before[:12]}")
-
-
-def patch(path: Path, check: bool) -> str:
-    old = path.read_bytes()
-    before = sha(old)
-    if before in {after for after, _, _ in KNOWN.values()}:
-        return "already patched"
-    if before not in KNOWN:
-        raise Refused(f"this isn't a bridge.py the patch was made for: {before}")
-    after, transcript, line = KNOWN[before]
-    if sha((path.parent / "transcript_reply.py").read_bytes()) != transcript:
-        raise Refused("transcript_reply.py beside it isn't the one this was made for")
-    new = patched(old.decode("utf-8")).encode("utf-8")
-    compile(new, str(path), "exec")
-    if sha(new) != after:
-        raise Refused(f"the result would be {sha(new)}, not {after}")
-    said = f"bridge.py {before} -> {after} ({line})"
-    if check:
-        return f"ok {said} (check only, nothing written)"
-    like, backup = path.stat(), kept(path, before)
-    if not os.path.lexists(backup):
-        put(backup, old, like, None)
-    elif backup.is_symlink() or sha(backup.read_bytes()) != before:
-        raise Refused(f"{backup.name} is there already and isn't this bridge.py")
-    put(path, new, like, before)
-    return f"ok {said}, the old one is {backup.name}"
-
-
-def undo(path: Path) -> str:
-    now = sha(path.read_bytes())
-    if now in KNOWN:
-        return "not patched, nothing to undo"
-    before = next((b for b, (after, _, _) in KNOWN.items() if after == now), None)
-    if before is None:
-        raise Refused(f"bridge.py isn't as this patch left it: {now}")
-    backup = kept(path, before)
-    if backup.is_symlink() or not backup.is_file() or sha(backup.read_bytes()) != before:
-        raise Refused(f"{backup.name} is missing or isn't the old bridge.py")
-    put(path, backup.read_bytes(), path.stat(), now)
-    return f"ok undone, bridge.py {now} -> {before}"
-
-
-def main(argv: list[str]) -> int:
-    places, options = [a for a in argv[1:] if not a.startswith("-")], [a for a in argv[1:] if a.startswith("-")]
-    if len(places) != 1 or options not in ([], ["--check"], ["--undo"]):
-        print(__doc__)
-        return 2
-    path = Path(places[0]) / "bridge.py"
-    try:
-        if path.is_symlink() or not path.is_file():
-            raise Refused(f"{path} isn't a file")
-        print(undo(path) if options == ["--undo"] else patch(path, options == ["--check"]))
-        return 0
-    except (Refused, OSError, ValueError, SyntaxError) as exc:
-        print(f"refused, bridge.py is as it was: {exc}")
-        return 1
+        if text.count(before) != 1:
+            raise Refused(f"bridge.py {what}: its text was found {text.count(before)} times, not once")
+        text = text.replace(before, after)
+    return text.encode()
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(safe_patch.main(sys.argv, "files-without-words", make, __doc__))

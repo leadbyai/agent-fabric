@@ -77,20 +77,18 @@ It changes `bridge.py` and adds `hermes_record.py`, through `ops/safe-patch`: kn
 copy and a tested way back. It restarts nothing. **It goes last, after `ops/files-without-words`.** To see on a machine that it's
 in: `hermes_record.py` is there, and `bridge.py` has a line that starts `import hermes_record`.
 
-| Line | `bridge.py` before (after `ops/files-without-words`) | after |
+| Form | `bridge.py` before (after `ops/files-without-words`) | after |
 |---|---|---|
-| c6bbd1d, installed | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c` |
-| c6bbd1d, pending (#144, #145) | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff` |
-| 0bc49eaa, installed | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c` |
-| 0bc49eaa, pending (#142, #146) | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada` |
-| f54c942, installed | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318` |
-| f54c942, pending (#141, #147) | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b` |
-| 4d13534, installed | `39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099` | `6b1891b97ff8c6fbdd0434b14050a5ba077e71757f39bbeca11e719a51df1b51` |
-| 4d13534, pending (browser first) | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2` |
-| 20a4409, installed | `9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55` | `1c61c14c3e37c1cba530c03335872cfdd492f344f1a1d53546fc142a7bd0f257` |
-| 20a4409, pending (browser first) | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2` |
+| c6bbd1d before its update | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c` |
+| c6bbd1d with #144 and #145 | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff` |
+| 0bc49eaa before its update | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c` |
+| 0bc49eaa with #142 and #146 | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada` |
+| f54c942 before its update | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318` |
+| f54c942 with #141 and #147 | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b` |
+| 4d13534 | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2` |
+| 20a4409 | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2` |
 
 **Tests,** from the repository root:
 - `python3 -I ops/hermes-record/test_hermes_record.py`: the reader, on made-up records.
-- `python3 -I ops/hermes-record/test_hermes_record_patch.py` (needs the git history): the real gateway code of all ten forms on
+- `python3 -I ops/hermes-record/test_hermes_record_patch.py` (needs the git history): the real gateway code of all eight forms on
   its own fake Herdr, before and after, and the tool.

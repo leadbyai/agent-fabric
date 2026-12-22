@@ -180,15 +180,16 @@ class TheTool(Base):
                 self.assertEqual({n for n in new if new[n] != was.get(n)}, {"bridge.py", "hermes_record.py"})
                 self.assertEqual(new["hermes_record.py"][0], sha(HERE / "hermes_record.py"))
                 self.assertTrue(run(d).stdout.startswith("already patched"))
-                self.assertEqual(first.run(d, "--undo").returncode, 1, "the one before can't be undone first")
+                self.assertIn("undo that first", first.run(d, "--undo").stdout)
                 self.assertTrue(run(d, "--undo").stdout.startswith("ok undone"))
                 self.assertEqual(programs(d), was)
 
     def test_without_the_one_before_or_with_other_code_it_is_refused(self):
         d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())); first.checkout("6789926", d)
         was = programs(d)
-        self.assertEqual((run(d).returncode, programs(d)), (1, was))
-        d = self.form("c6bbd1d, installed")
+        self.assertIn("the order is files-without-words, hermes-record", run(d).stdout)
+        self.assertEqual(programs(d), was)
+        d = self.form("c6bbd1d before its update")
         for name in ("bridge.py", "transcript_reply.py"):
             good = (d / name).read_bytes()
             (d / name).write_bytes(good + b"\n")
@@ -202,10 +203,9 @@ class TheTool(Base):
         rows = re.findall(r"^\| (.+?) \| `([0-9a-f]{64})` \| `([0-9a-f]{64})` \|$", (HERE / "README.md").read_text(), flags=re.M)
         sys.path.insert(0, str(HERE.parent / "safe-patch"))
         import safe_patch
-        table = {line["line"].split("words, ", 1)[1]: line["files"]["bridge.py"] for line in safe_patch.LINES if "hermes_record.py" in line["files"]}
-        self.assertEqual({line: {"installed": before, "hermes-record": after} for line, before, after in rows}, table)
+        table = {line["line"].removeprefix("Herdr gateway, "): line["files"]["bridge.py"] for line in safe_patch.LINES if "hermes_record.py" in line["files"]}
+        self.assertEqual({line: (before, after) for line, before, after in rows}, {line: (hashes["files-without-words"], hashes["hermes-record"]) for line, hashes in table.items()})
         self.assertEqual(set(table), set(first.LINES))
-        self.assertEqual({k: v["installed"] for k, v in table.items()}, {k: after for k, (before, after) in first.KNOWN.items()})
 
 
 class TheTurns(Base):
@@ -266,6 +266,9 @@ class TheTurns(Base):
                             if what.get("home"): self.assertEqual(sum("Hermes record unavailable" in line for line in new["log"]), what["screen"] != SHOWN)
                         if what.get("again"):                                           # the same run once more: the same answer, or "already submitted"
                             repeated = {"body": new["again"]}
+                            if what in FILES and not texts(new):                        # a repeat never carries the files again, it names them
+                                self.assertTrue(texts(repeated)[0].strip().startswith("(Files sent with this reply: chart.png"), texts(repeated))
+                                continue
                             self.assertEqual(texts(repeated), texts(new))
                             if not texts(new): self.assertRegex(new["again"], "(is|was) already submitted or (is )?uncertain")
 
@@ -278,7 +281,7 @@ class TheTurns(Base):
         NEVER = [turn(NO_WORDS), turn(says("Revenue rose.\n{B}\n{E}")), turn(TOOL, RESULT), turn(ROSE, recovery=0), turn(ROSE, then=[{"role": "user", "content": "more"}]),
                  turn(ROSE, off="switch"), turn(ROSE, agent="claude"), turn(ROSE, status="working", recovery=0), turn(says(NOT_PROCESSED)), turn(says("An answer that looks finished."), then=[TOOL])]
         ERROR = "got your message, but its reply couldn't be fetched"
-        for label in ("c6bbd1d, installed", "20a4409, installed"):
+        for label in ("c6bbd1d before its update", "20a4409"):
             d = self.form(label); self.assertEqual(run(d).returncode, 0)
             for switch, delivered in (("1", DELIVERED), ("0", []), ("", []), ("true", []), (None, [])):
                 never = NEVER + DELIVERED if switch == "0" else DELIVERED[:1] if switch != "1" else NEVER
@@ -299,7 +302,7 @@ class TheTurns(Base):
                     self.assertIn("Hermes did not process this request, nothing was done.", failed["body"])
 
     def test_a_very_long_answer_is_cut_as_one_from_a_transcript(self):
-        d = self.form("c6bbd1d, installed"); self.assertEqual(run(d).returncode, 0)
+        d = self.form("c6bbd1d before its update"); self.assertEqual(run(d).returncode, 0)
         (got,) = in_tree(d, [{"screen": ONLY_PROMPT, "record": [ASKED, says("{B}\n" + "line\n" * 500 + "{E}")]}])
         (text,) = [e["delta"] for e in first.said(got["body"]) if e["type"] == "TEXT_MESSAGE_CONTENT"]
         self.assertEqual((text.count("line\n"), text.endswith("on the agent's own screen in Herdr.)")), (200, True))

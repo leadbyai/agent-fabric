@@ -1,4 +1,4 @@
-"""The four tools, their --undo and restore on a disk that is really full (full_disk.sh starts this in a container).
+"""The six tools, their --undo and restore on a disk that is really full (full_disk.sh starts this in a container).
 
 /small is a file system of 2 MB of its own. For each installed form and each step it is filled up to 0, 4, 8 … KB free, and the
 work is done each time until there is room enough. Until then it must fail, with every file, mode and the record as before and
