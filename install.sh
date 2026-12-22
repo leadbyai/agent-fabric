@@ -18,7 +18,7 @@ declare -A EXTRA_SHA256=(
   [herdr_browser.py]="495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"
-  [kept_files.py]="7c9bc7a43fba15a50a1a2e596802fefb3608f2490d47763a716a130a2d514d12"
+  [kept_files.py]="3e7bdc819385f9b029eacf9359e86a6ec00a7e76014abe4e78534975c5978dae"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
