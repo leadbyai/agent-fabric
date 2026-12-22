@@ -2341,7 +2341,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     browser_turn = herdr_browser.open_turn(body.get("forwardedProps"),
                                                            self.headers.get("Authorization"),
-                                                           outbox, self.gateway_address())
+                                                           outbox, self.gateway_address(), body.get("messages"))
                 except OSError as exc:
                     self.log_message("OpenBot browser unavailable for this request (%s)", type(exc).__name__)
                 if browser_turn is not None:
