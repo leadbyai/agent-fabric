@@ -1,7 +1,7 @@
 """OpenBot 1.3.x first-turn blocks are stripped; everything a person typed is kept.
 
 Synthetic fixtures only: the same shape as OpenBot's first turn (an extra user message holding its
-working rules; instruction and tool blocks before the person's text; a date note after it), with
+working rules; instruction and tool blocks before the person's text; its multi-line date note after it), with
 placeholder wording. Offline; no gateway or OpenBot is touched.
 """
 
@@ -21,7 +21,11 @@ RULES = f"<system-reminder><openbot_working_rules>\n{FILLER}\n</openbot_working_
 INSTRUCTIONS = (f"<system-reminder>\n<conversation_instructions>\n{FILLER}\n</conversation_instructions>\n"
                 "</system-reminder>")
 TOOLS = f"<system-reminder><your_tools>\n- example_tool_one: placeholder.\n{FILLER}\n</your_tools></system-reminder>"
-DATE = "<date_and_time>Saturday, 1 January 2000, 09:00 (UTC)</date_and_time>"
+DATE = ("<date_and_time>\n(A note from the app running this conversation, not a message from the person.) "
+        "Today is Saturday, 2000-01-01 (UTC), and the time is between 09:00 and 10:00 UTC. Use this placeholder date "
+        "for anything relative to now.\n\nThat time is when this run began. For the exact time now, call "
+        "openbot_current_time.\n</date_and_time>")
+DATE_HINT = "Saturday, 2000-01-01, between 09:00 and 10:00 UTC"
 PERSON = "Please summarise the attached plan in three bullets."
 
 
@@ -48,11 +52,11 @@ class OpenBotInjectionTests(unittest.TestCase):
         for as_parts in (False, True):
             with contextlib.redirect_stderr(io.StringIO()):
                 text, files = self.bridge.parse_user_message(first_turn_body(as_parts=as_parts))
-            self.assertEqual(text, f"{PERSON}\n(Sent Saturday, 1 January 2000, 09:00 (UTC))")
+            self.assertEqual(text, f"{PERSON}\n(Sent {DATE_HINT})")
             self.assertEqual(files, [])
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(self.bridge.last_user_text(first_turn_body()),
-                             f"{PERSON}\n(Sent Saturday, 1 January 2000, 09:00 (UTC))")
+                             f"{PERSON}\n(Sent {DATE_HINT})")
 
     def test_log_line_names_counts_never_content(self):
         (_, _), log = self.strip(f"{INSTRUCTIONS}\n{PERSON}\n{DATE}")
@@ -94,7 +98,7 @@ class OpenBotInjectionTests(unittest.TestCase):
 
     def test_trailing_allow_listed_block_and_date_note_are_removed(self):
         (out, hint), _ = self.strip(f"{PERSON}\n{TOOLS}\n{DATE}")
-        self.assertEqual((out, hint), (PERSON, "Saturday, 1 January 2000, 09:00 (UTC)"))
+        self.assertEqual((out, hint), (PERSON, DATE_HINT))
 
     def test_date_note_not_at_the_end_is_kept(self):
         text = f"{DATE} is when it was sent, says {PERSON}"
