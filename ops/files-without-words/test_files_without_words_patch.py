@@ -56,6 +56,7 @@ EMPTY, WORDS = "{B}\n{E}", "{B}\nRevenue rose.\n{E}"
 SAID_NOTHING = {
     "an empty pair": [ASKED, agent(EMPTY), ENDED],
     "an empty pair, no end record yet": [ASKED, agent(EMPTY)],
+    "an empty pair without an end of its own, then the end record": [ASKED, agent(EMPTY, stop=None), ENDED],
     "an empty pair, then the next message": [ASKED, agent(EMPTY, stop=None), NEXT, agent("Hello, peer.")],
     "what it does, a tool, an empty pair": [ASKED, agent("I'll make the chart now.", TOOL, stop="tool_use"), RESULT, agent({"type": "thinking", "thinking": "Done."}, EMPTY), ENDED],
 }
@@ -109,7 +110,8 @@ def play(tree: str, turns: list) -> list:
     """Each turn {screen, files, tools, transcript, late} through this tree's real handler. Random ids become letters."""
     os.environ["OPENBOT_BROWSER_CALLBACK_URL"] = "http://127.0.0.1:9/api/agent-fabric/browser"
     case = gateway(tree)
-    bridge, herdr, answers, uploaded = case.bridge, case.fake_command, [], []
+    bridge, herdr, answers, uploaded, logged = case.bridge, case.fake_command, [], [], []
+    bridge.Handler.log_message = lambda self, form, *args: logged.append(form % args)
     def upload(url, credential, assertion, name, data, *_, **__):
         uploaded.append([name, len(data)])
         return {"id": "00000000-0000-4000-8000-000000000000", "mimeType": "application/pdf"}
@@ -141,14 +143,14 @@ def play(tree: str, turns: list) -> list:
                 if write and len(reads) >= late: write.pop()()
                 return out
             bridge.command = command
-            uploaded.clear()
+            uploaded.clear(); logged.clear()
             started = time.monotonic()
             status, body = case.request("POST", "/sessions/Main/agents/w3:p1/ag-ui", {
                 "threadId": "t", "runId": f"r{len(answers)}", "messages": [{"id": "u", "role": "user", "content": "the chart please"}],
                 "tools": turn["tools"], "state": {}, "context": [], "forwardedProps": {"openbotRun": "signed.run"}})
             took, names = time.monotonic() - started, {}
             body = re.sub(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|call_[0-9a-f]{24}", lambda m: names.setdefault(m[0], f"id{len(names)}"), body)
-            answers.append({"status": status, "body": body, "took": took, "uploaded": list(uploaded)})
+            answers.append({"status": status, "body": body, "took": took, "uploaded": list(uploaded), "log": [line for line in logged if "reply" in line]})
     finally:
         case.doCleanups()
     return answers
@@ -324,6 +326,7 @@ class TheTurns(unittest.TestCase):
                             continue
                         self.assertIn(ERROR, old["body"])                       # today: an error, and the file is lost
                         self.assertNotIn(ERROR, new["body"])
+                        for said_so in ("reply without words, with files", "reply_source=transcript "): self.assertEqual(sum(said_so in line for line in new["log"]), 1, new["log"])
                         self.assertEqual((new["status"], events[0]["type"], events[-1]["type"]), (200, "RUN_STARTED", "RUN_FINISHED"))
                         calls = [json.loads(e["delta"]) for e in events if e["type"] == "TOOL_CALL_ARGS"]
                         if sends and tools:                                     # OpenBot 1.2 and later: send_file, no empty message
