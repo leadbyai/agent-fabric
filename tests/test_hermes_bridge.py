@@ -300,7 +300,7 @@ class HermesBridgeTests(unittest.TestCase):
         kept = "11111111-1111-4111-8111-111111111111"
         asked = []
 
-        def fake(text, props, credential, route, *, room, log):
+        def fake(text, props, credential, route, *, room, used, log):
             asked.append((props, credential, room))
             return ([("plans.zip", "application/zip", b"PK\x03\x04"), ("x.bin", "application/octet-stream", b"\x7fELF\x02")],
                     ["old.zip: not in this conversation"])

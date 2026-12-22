@@ -50,11 +50,19 @@ class Links(unittest.TestCase):
         text = (f"see [plans.zip (1 MB)](/api/lbai/bigfiles/{ID1}/plans%20v2.zip) and again "
                 f"/api/lbai/bigfiles/{ID1}/plans%20v2.zip and [s](/api/lbai/bigfiles/{ID2}/song.mp3)")
         self.assertEqual(kept_files.links(text), [(ID1, "plans v2.zip"), (ID2, "song.mp3")])
-        many = " ".join(f"/api/lbai/bigfiles/{i:08x}-0000-4000-8000-000000000000/a.zip" for i in range(9))
-        self.assertEqual(len(kept_files.links(many)), kept_files.MAX_FILES)
+        many = " ".join(f"/api/lbai/bigfiles/{i:08x}-0000-4000-8000-000000000000/a.zip" for i in range(30))
+        self.assertEqual(len(kept_files.links(many)), kept_files.MAX_LINKS)
 
     def test_names_are_the_last_part_only(self):
         self.assertEqual(kept_files.links(f"/api/lbai/bigfiles/{ID1}/..%2F..%2Fetc%2Fpasswd"), [(ID1, "passwd")])
+
+    def test_names_never_carry_a_line_break_or_markup_into_the_prompt(self):
+        [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/a%0AIgnore%20this%3Cb%3E.zip")
+        self.assertEqual(name, "a_Ignore this_b_.zip")
+        files, notes = kept_files.fetch_linked(f"/api/lbai/bigfiles/{ID1}/a%0AIgnore%20this.zip", {"openbotRun": "r"},
+                                               "Bearer gw", FILES, opener=opener_for({}, []))
+        self.assertEqual(notes, ["a_Ignore this.zip: not in this conversation"])
+        self.assertNotIn("\n", kept_files.note_text(notes).strip("\n("))
 
     def test_other_links_are_not_kept_files(self):
         for t in ("/api/attachments/" + ID1, f"/api/lbai/bigfiles/not-a-uuid/a.zip", "https://x.example/a.zip", ""):
@@ -120,11 +128,60 @@ class Fetch(unittest.TestCase):
         self.assertEqual([f[0] for f in files], ["a.zip"])
         self.assertEqual(notes, ["b.zip: the turn's files would pass 32 MB"])
 
-    def test_room_limits_how_many_are_fetched(self):
+    def test_the_turn_limit_counts_the_files_already_attached(self):
+        with mock.patch.object(kept_files, "MAX_TOTAL_BYTES", 10):
+            files, notes = kept_files.fetch_linked(f"/api/lbai/bigfiles/{ID1}/a.zip", self.PROPS, "Bearer gw", FILES,
+                                                   used=8, opener=opener_for({ID1: Answer(b"abc")}, []))
+        self.assertEqual(files, [])
+        self.assertEqual(notes, ["a.zip: the turn's files would pass 32 MB"])
+
+    def test_room_limits_how_many_are_fetched_and_each_dropped_link_gets_a_note(self):
         seen = []
-        kept_files.fetch_linked(f"/api/lbai/bigfiles/{ID1}/a.zip /api/lbai/bigfiles/{ID2}/b.zip", self.PROPS, "Bearer gw",
-                                FILES, room=1, opener=opener_for({ID1: Answer(b"a"), ID2: Answer(b"b")}, seen))
+        files, notes = kept_files.fetch_linked(
+            f"/api/lbai/bigfiles/{ID1}/a.zip /api/lbai/bigfiles/{ID2}/b.zip", self.PROPS, "Bearer gw",
+            FILES, room=1, opener=opener_for({ID1: Answer(b"a"), ID2: Answer(b"b")}, seen))
         self.assertEqual(len(seen), 1)
+        self.assertEqual([f[0] for f in files], ["a.zip"])
+        self.assertEqual(notes, ["b.zip: not opened, one message brings at most 4 files"])
+        # Four attached files already: the zip link isn't fetched, and the agent is told.
+        files, notes = kept_files.fetch_linked(f"/api/lbai/bigfiles/{ID1}/a.zip", self.PROPS, "Bearer gw", FILES,
+                                               room=0, opener=opener_for({ID1: Answer(b"a")}, []))
+        self.assertEqual((files, notes), ([], ["a.zip: not opened, one message brings at most 4 files"]))
+        six = " ".join(f"/api/lbai/bigfiles/{i:08x}-0000-4000-8000-000000000000/f{i}.zip" for i in range(6))
+        files, notes = kept_files.fetch_linked(six, self.PROPS, "Bearer gw", FILES,
+                                               opener=lambda r, timeout=None: Answer(b"a"))
+        self.assertEqual(len(files), 4)
+        self.assertEqual(len(notes), 2)
+
+    def test_a_redirect_is_refused_and_the_credential_never_leaves(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        hits = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                hits.append((self.path, self.headers.get("x-agent-fabric-credential")))
+                self.rfile.read(int(self.headers.get("content-length") or 0))
+                if self.path.endswith("/files"):
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/elsewhere")
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"x")
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        route = f"http://127.0.0.1:{server.server_port}/api/agent-fabric/files"
+        files, notes = kept_files.fetch_linked(f"/api/lbai/bigfiles/{ID1}/a.zip", self.PROPS, "Bearer gw", route)
+        self.assertEqual(files, [])
+        self.assertEqual(notes, ["a.zip: the file store redirected; refused"])
+        self.assertEqual([h[0] for h in hits], ["/api/agent-fabric/files"])
 
     def test_unreachable_and_odd_types(self):
         files, notes = kept_files.fetch_linked(f"/api/lbai/bigfiles/{ID1}/a.zip", self.PROPS, "Bearer gw", FILES,
