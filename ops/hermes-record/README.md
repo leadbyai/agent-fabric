@@ -27,6 +27,8 @@ either way: the run ends with the first one found.
   searched for. It must be a real file of the user the gateway runs as.
 - **The right round.** The person's message must begin with this request's id, which the gateway made up for this request alone,
   and must be newer than the request. An id that somebody quoted stands behind that message's own id, and doesn't count.
+  The oldest message with this id counts. When Hermes compresses a conversation, it writes copies, and the copy of a request can
+  stand right in front of the answer to an earlier one.
 - **Closed by Hermes, not by the agent.** Hermes marks its own closing row (`display_kind = failed_turn`). The mark decides, not
   the words: an agent can write the same line in an ordinary answer.
 - **Never "nothing was done".** Hermes's closing line can say that the request was not processed, and that isn't proof. When it lets
@@ -73,6 +75,8 @@ are checked first) is noted once per request in the gateway's log, and everythin
 - Hermes marks its closing row since its version 0.21.5 (v2026.9.24). Rounds that an older one closes are as before.
 - An answer from a round that Hermes let Codex run is never taken from the record, so it is as before. Hermes stores it without a
   `finish_reason`, and a row without one can also be Hermes's own error text.
+- When Hermes compresses the conversation during the round, in the same session (its default) or into a new one, the answer isn't
+  found, and it is as before. Later rounds of that conversation are found again.
 - Some rounds that fail get no closing row from Hermes, for example when its context is full. They are as before.
 - It can only end a round that the pane shows as ended. While Herdr says "working", the gateway waits as before.
 

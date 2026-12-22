@@ -236,6 +236,17 @@ class WithoutMarkersTests(unittest.TestCase):
         self.write(asks(OTHER), says("a private answer"), session="s2")                                         # in another conversation, later
         self.assertEqual(self.end(), ("unmarked", "mine"))
 
+    def test_a_not_even_when_hermes_compressed_the_conversation_in_the_middle(self):
+        # As Hermes 1.0.6 wrote it: behind the round's beginning a summary, as a person's message without a mark, and then copies. The copy of this request
+        # stands right in front of the answer to the one before, or of Hermes's closing line for it, which has lost its mark in the copy.
+        summary, now = {"role": "user", "content": "[CONTEXT COMPACTION] Earlier turns were compacted into this summary."}, time.time()
+        marked = lambda marker, text: says(f"OPENBOT_BEGIN_{marker}\n{text}\nOPENBOT_END_{marker}")
+        for earlier in (marked(OTHER, "a private answer"), says("a private answer"), {"role": "assistant", "content": NOT_PROCESSED}, closes(NOT_PROCESSED)):
+            for later in ([], [marked(MINE, "mine")], [says("mine")]):
+                with self.subTest(earlier=earlier, later=later):
+                    self.db.execute("DELETE FROM messages"); self.write(asks(), TOOL, RESULT, summary, asks(), earlier, *later, at=now)
+                    self.assertIsNone(self.end())
+
     def test_b_exactly_one_persons_message(self):
         steer = {"role": "user", "content": "also the costs", "display_kind": "steer"}
         more = {"role": "user", "content": "also the costs"}

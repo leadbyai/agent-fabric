@@ -47,7 +47,7 @@ def _hermes(bridge, hermes, installed_files=(_FILES_7, _FILES_53)):
 # transcript_reply.py on the Herdr gateways. No step changes it; the code of the last two steps uses its functions.
 _REPLY_1 = {"installed": "7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"}
 _REPLY_2 = {"installed": "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"}
-_READER = {"hermes-record": "e9b25a99bb611db582bfbdfb241d43194a79f2c95c6f8b2f1dd7201b3b6eea52"}
+_READER = {"hermes-record": "cad039547d2397faba8d7288688a688d326d391a6f05e3f94a8bb177df5a3a98"}
 
 
 def _herdr(before, after, words, record, reply):

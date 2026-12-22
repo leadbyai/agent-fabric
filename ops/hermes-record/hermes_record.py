@@ -112,8 +112,9 @@ def _round(db: sqlite3.Connection, marker_id: str, since: float) -> tuple[list[s
     Empty when the request isn't there (yet)."""
     db.row_factory = sqlite3.Row
     # This gateway puts its own id in front of the person's words, so it is the FIRST one in the message. One that somebody
-    # quoted stands behind it.
-    tag = "[OpenBot pilot request "
+    # quoted stands behind it. The OLDEST such message counts: when Hermes compresses a conversation in the middle of a round, it
+    # writes copies behind it, not in their old order. A copy can stand right in front of the answer to an earlier request.
+    tag ="[OpenBot pilot request "
     asked = db.execute(
         "SELECT id, session_id FROM messages WHERE id > (SELECT max(id) FROM messages) - ? AND role = 'user' AND timestamp >= ?"
         " AND display_kind IS NULL AND instr(substr(content, 1, ?), ?) > 0 AND instr(content, ?) = instr(content, ?) ORDER BY id LIMIT 1",
