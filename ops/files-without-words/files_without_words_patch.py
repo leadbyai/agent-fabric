@@ -21,9 +21,10 @@ NOTHING_NEW = '''def said_nothing(path: Path, marker_id: str) -> bool:
     """Does the agent's own transcript PROVE that it ended this request's turn without a word for the person?
 
     The turn has ended, and since its last tool call the agent wrote this request's marker pair with nothing in it and nothing
-    else; no other pair of this request has words in it. Anything less is no proof: the transcript may be a moment late, and
-    words beside an empty pair must not be lost without an error."""
+    else. In the whole turn every marker, with whatever id, belongs to an empty pair: words at one were meant for the person.
+    Anything less is no proof: the transcript may be a moment late, and no words may be lost without an error."""
     pair = re.compile(rf"OPENBOT_BEGIN_{re.escape(marker_id)}\\s*(.*?)\\s*OPENBOT_END_{re.escape(marker_id)}", flags=re.DOTALL)
+    empty = re.compile(r"OPENBOT_BEGIN\\w*\\s*OPENBOT_END\\w*")
     begun = ended = False
     said: list[str] = []  # in the whole turn
     last: list[str] = []  # since its last tool call
@@ -47,7 +48,7 @@ NOTHING_NEW = '''def said_nothing(path: Path, marker_id: str) -> bool:
                     said.append(part.get("text", ""))
                     last.append(part.get("text", ""))
     return (ended and any(pair.search(text) for text in last) and not pair.sub("", "\\n".join(last)).strip()
-            and not any(inner.strip() for text in said for inner in pair.findall(text)))
+            and not any(re.search("OPENBOT_(?:BEGIN|END)", empty.sub("", text)) for text in said))
 
 
 ''' + NOTHING_OLD

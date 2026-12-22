@@ -52,11 +52,16 @@ def agent(*parts, stop="end_turn"):
 TOOL, RESULT = {"type": "tool_use", "id": "t1", "name": "Write", "input": {}}, {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}}
 ASKED, ENDED, NEXT = {"type": "user", "message": {"content": "{P}"}}, {"type": "system", "subtype": "turn_duration"}, {"type": "user", "message": {"content": "A peer's next message"}}
 EMPTY, WORDS = "{B}\n{E}", "{B}\nRevenue rose.\n{E}"
+WRONG = "OPENBOT_BEGIN_0000000000000000", "OPENBOT_END_0000000000000000"
+# Words at a marker before the last tool call, and then this request's empty pair: they were meant for the person.
+EARLIER = {"a pair with a wrong id": f"{WRONG[0]}\nRevenue rose.\n{WRONG[1]}", "a pair with two ids": f"{WRONG[0]}\nRevenue rose.\n" + "{E}", "a pair that is never closed": "{B}\nRevenue rose.",
+           "only the end of one": "Revenue rose.\n{E}", "a marker without an id": "OPENBOT_BEGIN\nRevenue rose.\nOPENBOT_END", "an empty pair and one with words": EMPTY + "\n" + WORDS}
 # The agent's own transcript of the turn. The first ones prove that it said nothing.
 SAID_NOTHING = {
     "an empty pair": [ASKED, agent(EMPTY), ENDED],
     "an empty pair, no end record yet": [ASKED, agent(EMPTY)],
     "an empty pair without an end of its own, then the end record": [ASKED, agent(EMPTY, stop=None), ENDED],
+    "an empty pair with a wrong id, a tool, an empty pair": [ASKED, agent("\n".join(WRONG), TOOL, stop="tool_use"), RESULT, agent(EMPTY), ENDED],
     "an empty pair, then the next message": [ASKED, agent(EMPTY, stop=None), NEXT, agent("Hello, peer.")],
     "what it does, a tool, an empty pair": [ASKED, agent("I'll make the chart now.", TOOL, stop="tool_use"), RESULT, agent({"type": "thinking", "thinking": "Done."}, EMPTY), ENDED],
 }
@@ -65,6 +70,7 @@ NO_PROOF = {
     "words just before it, as a text of their own": [ASKED, agent(TOOL, stop="tool_use"), RESULT, agent("Revenue rose.", stop=None), agent(EMPTY), ENDED],
     "words after the pair": [ASKED, agent(EMPTY + "\nRevenue rose."), ENDED],
     "words in an earlier pair": [ASKED, agent(WORDS, TOOL, stop="tool_use"), RESULT, agent(EMPTY), ENDED],
+    **{f"earlier, {what}": [ASKED, agent(text, TOOL, stop="tool_use"), RESULT, agent(EMPTY), ENDED] for what, text in EARLIER.items()},
     "a pair, then a tool, then no more": [ASKED, agent(EMPTY, TOOL, stop="tool_use"), RESULT, ENDED],
     "still at work": [ASKED, agent(EMPTY, stop=None)],
     "still at work, after a tool": [ASKED, agent(EMPTY), agent(TOOL, stop="tool_use"), RESULT],

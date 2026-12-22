@@ -47,7 +47,7 @@ def _hermes(bridge, hermes, installed_files=(_FILES_7, _FILES_53)):
 # transcript_reply.py on the Herdr gateways. No step changes it; the code of the last two steps uses its functions.
 _REPLY_1 = {"installed": "7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"}
 _REPLY_2 = {"installed": "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd"}
-_READER = {"hermes-record": "32cc7fa707ae3e27fec148378f616cf5e8bf63c440940d6278c80468da3603d3"}
+_READER = {"hermes-record": "e533932aba8c0ec13ddf94efa8cbbbf0b3ae77006cb660f839814cd6ab8b6969"}
 
 
 def _herdr(before, after, words, record, reply):
@@ -83,28 +83,28 @@ LINES = [
                        "cbeec3a09fab97084cfb0aeeb84fecff4787cfdc1bba30fe1df637d87bf68969", "430f571d069a5d40faba6b916cdc83a35b7ec5ae492a28e4cbe715760ab55678"))},
     {"line": "Herdr gateway, 4d13534", "source": "commit 4d13534",
      "files": _herdr("9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2", "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4",
-                     "5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0", "10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2", _REPLY_1)},
+                     "33ecb4710c292d3461f0afd27b874da1e7386d94d51b39b5df9bab5ece02a343", "8a77b1d335a39722a6fe6ad15b5c4b26db48f098fba7edf62e620717a19fdeba", _REPLY_1)},
     {"line": "Herdr gateway, 20a4409", "source": "commit 20a4409",
      "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4",
-                     "a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622", "d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2", _REPLY_2)},
+                     "74638b3477e0598d00370e4487fd197aec9e1159ab5e903c20e5654d95ccd6f4", "35928de0d97260c60d3f1e97766d2aad3498079f3a7dca9282e6f1a98dd76659", _REPLY_2)},
     {"line": "Herdr gateway, c6bbd1d before its update", "source": "commit 6789926",
-     "files": _whole("ccfd41ee2127be7ca3938114a619966ae44e0a44d7169057da9c10cb2869edc8", "b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7",
-                     "06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c", _REPLY_1)},
+     "files": _whole("ccfd41ee2127be7ca3938114a619966ae44e0a44d7169057da9c10cb2869edc8", "42d432bed663df9effe028b84a43007428f5120ccf63d9454eaf1224c1812777",
+                     "80d1692a219b7fb48071dc584b2b921be26c0119db18fca2e8e62d42857ed855", _REPLY_1)},
     {"line": "Herdr gateway, c6bbd1d with #144 and #145", "source": "commit 9ccf544",
-     "files": _whole("515a2259e6701c04afdb75d413c077e689a94a78d6317f8e2cad5fbf212e5168", "d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae",
-                     "9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff", _REPLY_1)},
+     "files": _whole("515a2259e6701c04afdb75d413c077e689a94a78d6317f8e2cad5fbf212e5168", "58389d2a4c3769bd83391c992321a96ffad80f445d43a9eea774abeec3542673",
+                     "8d5a6b15c9c59ebcd484b067f9b3e23417415175dedd7026709cdb1020092ee8", _REPLY_1)},
     {"line": "Herdr gateway, 0bc49eaa before its update", "source": "commit 28ee96e",
-     "files": _whole("33ac12193d1264a17dc3b4ce99a17ba36d55093d8c17213e4a437507eb7ed5ee", "10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484",
-                     "a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c", _REPLY_2)},
+     "files": _whole("33ac12193d1264a17dc3b4ce99a17ba36d55093d8c17213e4a437507eb7ed5ee", "b2d6e98a423a942b5a063d8f0ff581850adb8548f59de4b828a1e607d05026d5",
+                     "b7acc73c6cf42ccad6370714c338560990e955c8f910f3af8a3c10abdd107f90", _REPLY_2)},
     {"line": "Herdr gateway, 0bc49eaa with #142 and #146", "source": "commit 02bd7f2",
-     "files": _whole("1be80f9163d5fcb49bc4cb59337bc44c80468f190cd861be72de5adfd3b18cdc", "16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd",
-                     "495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada", _REPLY_2)},
+     "files": _whole("1be80f9163d5fcb49bc4cb59337bc44c80468f190cd861be72de5adfd3b18cdc", "2b18da42383ce1db6d0791ade1537a3316af28847c60889713dbe86f823ea1ec",
+                     "459a66d7da4d1103a80f0f33fe7e8eab07a3adb5d708e95346e01acca282043a", _REPLY_2)},
     {"line": "Herdr gateway, f54c942 before its update", "source": "commit e432c46",
-     "files": _whole("4a9cef3544789c3f4b9667f737701f7e15d7af5f405c30db1c5a4e26c037e7f2", "3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1",
-                     "dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318", _REPLY_1)},
+     "files": _whole("4a9cef3544789c3f4b9667f737701f7e15d7af5f405c30db1c5a4e26c037e7f2", "c74cb52e4cb2189965e35e91945f979939cac470dc3d5ffcd00df19ad03cc45b",
+                     "a2b984ad13896362d4bfc2ea5185309bef94459e516af4e9559d15471c523e9a", _REPLY_1)},
     {"line": "Herdr gateway, f54c942 with #141 and #147", "source": "commit 33b4fb7",
-     "files": _whole("32acb57e4d08596c6149f8038796957ed0baa3f532b689b589796e10a2801823", "52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0",
-                     "8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b", _REPLY_1)},
+     "files": _whole("32acb57e4d08596c6149f8038796957ed0baa3f532b689b589796e10a2801823", "f10ab31d82d100c1507077fc71a15859c08464f3615486e61ddc56ee99581e9d",
+                     "e610270ceecc1b4cf25e5de9a7dd5adda0da8ea33e86e2d6d5469ee1119428db", _REPLY_1)},
 ]
 RECORD = "patch-record.jsonl"                                       # one line per changed file, beside the files
 RUNS = {"openbot_browser_cli.py"}                                   # added files that are programs

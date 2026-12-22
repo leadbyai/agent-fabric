@@ -32,7 +32,7 @@ either way: the run ends with the first one found.
   the words: an agent can write the same line in an ordinary answer. "Nothing was done" is only said when nothing at all stands
   between the person's message and that row.
 - **No words, only with proof.** The round is finished, and since its last tool call the agent wrote this request's marker pair
-  with nothing in it, and nothing else; no other pair of this request has words in it.
+  with nothing in it, and nothing else; in the whole round every marker, with whatever id, belongs to an empty pair.
 - **Never Hermes's own words.** They can name an account. Only the two sentences above go out, also in the log.
 
 ## The switch: an answer without markers
@@ -46,6 +46,7 @@ When it's on, a finished answer whose agent forgot the markers is delivered, but
 - It is the answer that ended the round. Hermes can send its agent on after an answer that looks finished, and leaves no note of
   that. So the pane must be idle, and the same answer must still be the last word at the next look, two seconds later. With
   `OPENBOT_BRIDGE_RECOVERY_SECONDS=0` there is no next look, and the switch does nothing.
+- No words stand at a marker earlier in the round: they were meant for the person and mustn't be passed over.
 - Hermes noted no failure in the round, and the text isn't one of its own closing lines.
 - The record has the layout this was checked with (35, Hermes 1.0.6) or a newer one.
 
@@ -79,14 +80,14 @@ in: `hermes_record.py` is there, and `bridge.py` has a line that starts `import 
 
 | Form | `bridge.py` before (after `ops/files-without-words`) | after |
 |---|---|---|
-| c6bbd1d before its update | `b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7` | `06934c21aa694698b1e817e121c75e368d24821c51fbe98accb2c78f3ebfe01c` |
-| c6bbd1d with #144 and #145 | `d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae` | `9ea7c3be8c0f55ce897abb35f51ceaf7c8280f65d04130d2debb56aec23235ff` |
-| 0bc49eaa before its update | `10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484` | `a79d26ca29500fb3fd113ae881681e0c06d9c8673aa185abd6bf71e08db8d99c` |
-| 0bc49eaa with #142 and #146 | `16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd` | `495ac79a102b3e48c4b060300fe7638ce02f5eea149ad1c14c3648e79e923ada` |
-| f54c942 before its update | `3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1` | `dae42352b7501bebf11095843871275981192d0d31cfedb015aed9f0056f4318` |
-| f54c942 with #141 and #147 | `52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0` | `8b6d507a574e1d0c2be3a92e479a7812d991cc201bb21c18c4308ed1f0237e8b` |
-| 4d13534 | `5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0` | `10acbec69f231a32a86d94fdab2f3c7ba143ae3f63fecb647a7ab5bd20d0a1e2` |
-| 20a4409 | `a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622` | `d2eefcdea176f5adcc91520b2f24d59373061d48029e865dbdda7b55cc3839d2` |
+| c6bbd1d before its update | `42d432bed663df9effe028b84a43007428f5120ccf63d9454eaf1224c1812777` | `80d1692a219b7fb48071dc584b2b921be26c0119db18fca2e8e62d42857ed855` |
+| c6bbd1d with #144 and #145 | `58389d2a4c3769bd83391c992321a96ffad80f445d43a9eea774abeec3542673` | `8d5a6b15c9c59ebcd484b067f9b3e23417415175dedd7026709cdb1020092ee8` |
+| 0bc49eaa before its update | `b2d6e98a423a942b5a063d8f0ff581850adb8548f59de4b828a1e607d05026d5` | `b7acc73c6cf42ccad6370714c338560990e955c8f910f3af8a3c10abdd107f90` |
+| 0bc49eaa with #142 and #146 | `2b18da42383ce1db6d0791ade1537a3316af28847c60889713dbe86f823ea1ec` | `459a66d7da4d1103a80f0f33fe7e8eab07a3adb5d708e95346e01acca282043a` |
+| f54c942 before its update | `c74cb52e4cb2189965e35e91945f979939cac470dc3d5ffcd00df19ad03cc45b` | `a2b984ad13896362d4bfc2ea5185309bef94459e516af4e9559d15471c523e9a` |
+| f54c942 with #141 and #147 | `f10ab31d82d100c1507077fc71a15859c08464f3615486e61ddc56ee99581e9d` | `e610270ceecc1b4cf25e5de9a7dd5adda0da8ea33e86e2d6d5469ee1119428db` |
+| 4d13534 | `33ecb4710c292d3461f0afd27b874da1e7386d94d51b39b5df9bab5ece02a343` | `8a77b1d335a39722a6fe6ad15b5c4b26db48f098fba7edf62e620717a19fdeba` |
+| 20a4409 | `74638b3477e0598d00370e4487fd197aec9e1159ab5e903c20e5654d95ccd6f4` | `35928de0d97260c60d3f1e97766d2aad3498079f3a7dca9282e6f1a98dd76659` |
 
 **Tests,** from the repository root:
 - `python3 -I ops/hermes-record/test_hermes_record.py`: the reader, on made-up records.

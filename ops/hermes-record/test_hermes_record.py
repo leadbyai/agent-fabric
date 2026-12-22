@@ -35,6 +35,9 @@ def closes(text, **more):
     return {"role": "assistant", "content": text, "display_kind": "failed_turn", **more}
 
 
+# Words for the person at a marker that isn't this request's own whole pair.
+AT_A_MARKER = [f"OPENBOT_BEGIN_{OTHER}\nRevenue rose.\nOPENBOT_END_{OTHER}", f"OPENBOT_BEGIN_{OTHER}\nRevenue rose.\nOPENBOT_END_{MINE}", f"OPENBOT_BEGIN_{MINE}\nRevenue rose.",
+               f"Revenue rose.\nOPENBOT_END_{MINE}", "OPENBOT_BEGIN\nRevenue rose.\nOPENBOT_END"]
 TOOL, RESULT = {"role": "assistant", "content": "", "tool_calls": CALL, "finish_reason": "tool_calls"}, {"role": "tool", "content": "ok"}
 
 
@@ -68,7 +71,8 @@ class HermesRecordTests(unittest.TestCase):
                 self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)
                 self.assertEqual(self.end(), ("said-nothing", ""))
         for rows in ([says("Revenue rose.\n" + empty)], [says(empty + "\nRevenue rose.")], [{**TOOL, "content": words}, RESULT, says(empty)], [TOOL, RESULT, says("Revenue rose."), says(empty)],
-                     [says("")], [says(f"OPENBOT_BEGIN_{OTHER}\nOPENBOT_END_{OTHER}")], [says(begin)], [says(empty + words)]):
+                     [says("")], [says(f"OPENBOT_BEGIN_{OTHER}\nOPENBOT_END_{OTHER}")], [says(begin)], [says(empty + words)],
+                     *([{**TOOL, "content": text}, RESULT, says(empty)] for text in AT_A_MARKER)):
             with self.subTest(rows=rows):
                 self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)
                 self.assertEqual(self.end(), ("answered", rows[-1]["content"]))
@@ -242,6 +246,9 @@ class WithoutMarkersTests(unittest.TestCase):
         self.expect(None, asks(), says("Revenue rose, I think."), TOOL)                                         # Hermes sent it on after an answer
         self.expect(None, asks(), says("Revenue rose, I think."), TOOL, RESULT)
         self.expect("Costs rose.", asks(), says("Revenue rose, I think."), TOOL, RESULT, says("Costs rose."))
+        for text in (*AT_A_MARKER, f"OPENBOT_BEGIN_{MINE}\nRevenue rose.\nOPENBOT_END_{MINE}"):                    # nor may words for the person be passed over
+            self.expect(None, asks(), {**TOOL, "content": text}, RESULT, says("Done."))
+        self.expect("Done.", asks(), {**TOOL, "content": f"OPENBOT_BEGIN_{MINE}\nOPENBOT_END_{MINE}"}, RESULT, says("Done."))
         self.expect(None, asks(), says("Revenue ro", finish_reason="length"))
         self.expect(None, asks(), says("Revenue ro", finish_reason="interrupted"))
         self.expect(None, asks(), says("Revenue rose.", display_kind="hidden"))
