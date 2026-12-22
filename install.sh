@@ -5,22 +5,23 @@ set -euo pipefail
 
 RELEASE_VERSION="v0.7.0-rc4"
 RELEASE_URL="https://raw.githubusercontent.com/leadbyai/agent-fabric/${RELEASE_VERSION}"
-BRIDGE_SHA256="05dfb27276b2051bda28d406a640791813ee9caf55d17b0863189791afec74f2"
+BRIDGE_SHA256="58ea82499072d6f3639126b52944a76a147daef9b635d5ab3961c1f7d72c7fda"
 LEDGER_SHA256="c3a940080d419f264d7067e02b9747d1dd2838327b3985c629daa6ec11738790"
 MODEL_SHA256="3a97e9ff84c9662091851e481fc79da00e6c805fc20bb3465928b1f0a686ed52"
 # OpenBot activity line and browser (activity_line.py, herdr_browser.py, openbot_browser_cli.py), and the
 # reply fallback from the agent's own transcript (transcript_reply.py), and files an agent hands back
 # through OpenBot (agent_files.py), and answering a pane's question from the owner's chat when switched
 # on (question_answer.py, off by default).
-EXTRA_MODULES=(activity_line.py agent_files.py herdr_browser.py openbot_browser_cli.py transcript_reply.py client_keys.py question_answer.py)
+EXTRA_MODULES=(activity_line.py agent_files.py herdr_browser.py openbot_browser_cli.py transcript_reply.py client_keys.py question_answer.py kept_files.py)
 declare -A EXTRA_SHA256=(
   [activity_line.py]="63bfe3b211fe42794e6bf84780b82f6760a045f0be6969fbb6a61f39b69e549f"
-  [agent_files.py]="804594fc4d70cfc3840ea40eb8258faf8e127da6782054e5a8517d2baf19de80"
+  [agent_files.py]="ce99604e69d5a8b63587632c4a7e4010e4e6302ac0908f18ccecb40d73386a22"
   [herdr_browser.py]="c2fd95f826bbfc608d7e270a7f60e1244a3bf6c9f05aab09984b5743f5367573"
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"
   [client_keys.py]="96b64f1b93d0d4efd1033dfd7807aa1c830b8c4ad93cfc75bffeed82017ffe28"
   [question_answer.py]="ed8a6c558db5edc770cb763d0bf907a66ad04ebc8db3278c0a90ac90ebd6b7f4"
+  [kept_files.py]="3e7bdc819385f9b029eacf9359e86a6ec00a7e76014abe4e78534975c5978dae"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
