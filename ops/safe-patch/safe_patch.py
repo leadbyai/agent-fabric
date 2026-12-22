@@ -76,6 +76,8 @@ LINES = [
 ]
 RECORD = "patch-record.jsonl"                                       # one line per changed file, beside the files
 RUNS = {"openbot_browser_cli.py"}                                   # added files that are programs
+LABEL = "[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}"
+STOPS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
 
 
 class Refused(Exception):
@@ -166,6 +168,13 @@ def clear(paths) -> None:
             path.unlink(missing_ok=True)
 
 
+def sweep(folder: Path, names) -> None:
+    """The spare files that a killed run left behind: only by their full names, as whole() makes them for these files, their copies and
+    their lists. Under the folder's lock, and only once every file that counts is known to be a good one: until then a spare may be needed."""
+    ours = re.compile(rf"\.(?:{'|'.join(map(re.escape, names))})(?:\.before-{LABEL}\.[0-9a-f]{{12}})?\.[a-z0-9_]{{8}}\.new")
+    clear(p for p in folder.iterdir() if ours.fullmatch(p.name) and p.is_file() and not p.is_symlink())
+
+
 def add(folder: Path, name: str, data: bytes, like: os.stat_result, mode: int | None = None) -> None:
     """A file that isn't there yet, whole or not at all."""
     new = whole(folder, name, data, like, mode)
@@ -213,7 +222,7 @@ def change(folder: Path, tool: str, what: str, todo: dict[str, bytes | None], wa
                 back[n] = whole(folder, n, was[n], (folder / n).stat())
         if any(read(folder, n) != was[n] for n in todo):
             raise Refused("a file was changed by someone else meanwhile")
-        signals = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+        signals = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)
         try:
             for n, data in todo.items():
                 done.append(n)
@@ -295,6 +304,8 @@ def patch(folder: Path, step: int, make, check: bool) -> str:
     for line in lines:
         for i in steps_of(line):
             if i >= step and stands(line, i, now):
+                if not check:
+                    sweep(folder, (*line["files"], RECORD))
                 return f"already patched ({line['line']}{'' if i == step else ', and ' + STEPS[i] + ' after it'})"
     line = next((line for line in lines if between(line, step, now)), None)
     if line is None:
@@ -310,6 +321,7 @@ def patch(folder: Path, step: int, make, check: bool) -> str:
     said = f"{line['line']}: " + ", ".join(f"{n} {short(now[n], 'new')} -> {short(sha(todo[n]), '')}" for n in todo)
     if check:
         return f"ok {said} (check only, nothing written)"
+    sweep(folder, (*line["files"], RECORD))
     for n in todo:
         if was[n] is not None:
             keep(folder, n, STEPS[step], was[n])
@@ -320,7 +332,8 @@ def patch(folder: Path, step: int, make, check: bool) -> str:
 
 def undo(folder: Path, step: int) -> str:
     lines, was, now = look(folder, step)
-    if any(stands(line, i, now) for line in lines for i in steps_of(line) if i < step):
+    if line := next((line for line in lines for i in steps_of(line) if i < step and stands(line, i, now)), None):
+        sweep(folder, (*line["files"], RECORD))
         return "not patched, nothing to undo"
     line = next((line for line in lines if between(line, step, now)), None)
     if line is None:
@@ -336,6 +349,7 @@ def undo(folder: Path, step: int) -> str:
             if old and len(copies) != 1:
                 raise Refused(f"{'no copy' if not copies else 'more than one copy'} of the old {n} beside it ({copy_name(n, STEPS[step], '…')})")
             todo[n] = copies[0] if old else None
+    sweep(folder, (*line["files"], RECORD))
     change(folder, STEPS[step], "undo", todo, was)
     return f"ok undone, {line['line']}: " + ", ".join(f"{n} {short(now[n], 'missing')} -> {short(sha(todo[n]), 'removed')}" for n in todo)
 
@@ -357,6 +371,7 @@ def keep_set(folder: Path, label: str, names: list[str]) -> str:
     listed = read(folder, f"before-{label}.json")
     if listed not in (None, text):
         raise Refused(f"before-{label}.json is there already, for other files: take another label")
+    sweep(folder, (*(copy_name(n, label, sha(data)) for n, data in was.items() if data is not None), f"before-{label}.json"))     # only of copies: nobody knows here whether the files are good
     for n, data in was.items():
         if data is not None:
             keep(folder, n, label, data)
@@ -376,6 +391,7 @@ def restore_set(folder: Path, label: str) -> str:
         raise Refused("a copy is missing: " + " ".join(copy_name(n, label, h) for n, h in files.items() if h and old[n] is None))
     was = {n: read(folder, n) for n in files}
     todo = {n: old[n] for n in files if was[n] != old[n]}
+    sweep(folder, (*files, RECORD, f"before-{label}.json"))         # each file's copy was compared above
     if not todo:
         return "nothing to restore: every file is as it was then"
     change(folder, label, "restore", todo, was, aside=label)
@@ -385,18 +401,25 @@ def restore_set(folder: Path, label: str) -> str:
 # --- the way in ---------------------------------------------------------------------------------------------------------
 
 def run(folder: str, work) -> int:
+    signals = signal.pthread_sigmask(signal.SIG_BLOCK, STOPS)       # it takes about a second: a stop meanwhile waits, and what is said is what was done
     try:
-        if not Path(folder).is_dir():
-            raise Refused(f"no such folder: {folder}")
-        with alone(Path(folder)):
-            print(work(Path(folder)))
-        return 0
-    except NotWhole as err:
-        print(f"FAILED AND NOT TAKEN BACK: {err}. The old files are in the copies beside them: *.before-*, and .*.new")
-        return 3
-    except (Refused, OSError, ValueError, KeyError, TypeError, SyntaxError) as err:
-        print(f"refused, every file is as it was: {err}")
-        return 1
+        try:
+            if not Path(folder).is_dir():
+                raise Refused(f"no such folder: {folder}")
+            with alone(Path(folder)):
+                said, code = work(Path(folder)), 0
+        except NotWhole as err:
+            said, code = f"FAILED AND NOT TAKEN BACK: {err}. The old files are in the copies beside them: *.before-*, and .*.new", 3
+        except (Refused, OSError, ValueError, KeyError, TypeError, SyntaxError) as err:
+            said, code = f"refused, every file is as it was: {err}", 1
+        late = signal.sigpending() & STOPS
+        for s in late:
+            signal.sigwait({s})
+        with contextlib.suppress(OSError):                          # nobody may be listening any more
+            print(said + (" (asked to stop meanwhile: it was finished first)" if late and code == 0 else ""), flush=True)
+        return code
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, signals)
 
 
 def main(argv: list[str], step: str, make, doc: str) -> int:
@@ -410,7 +433,7 @@ def main(argv: list[str], step: str, make, doc: str) -> int:
 
 
 def own(argv: list[str]) -> int:
-    word = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,80}\Z")
+    word = re.compile(LABEL + r"\Z")
     what, folder, rest = (argv[1:2] or [""])[0], (argv[2:3] or [""])[0], argv[3:]
     jobs = {"where": (len(rest) == 0, lambda place: where(place)), "keep": (len(rest) > 1, lambda place: keep_set(place, rest[0], rest[1:])),
             "restore": (len(rest) == 1, lambda place: restore_set(place, rest[0]))}

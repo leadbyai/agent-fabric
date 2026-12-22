@@ -3,8 +3,10 @@
 Run from the repository root (needs the git history):  python3 -I ops/safe-patch/test_safe_patch.py
 SAFE_PATCH_DIRS=<dir>[:<dir>] adds copies of installed adapters. A really full disk: ops/safe-patch/full_disk.sh.
 """
+import contextlib
 import fcntl
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -308,6 +310,7 @@ class CutOff(Base):
                     self.nothing_left(d)
                 work()                                              # and it can be done now
                 self.assertEqual(programs(d), programs(self.after(name, step, not undo)))
+                self.nothing_left(d)
             self.every_point(name, step, undo, each)
 
     def test_a_process_that_dies_anywhere_can_go_on_or_go_back(self):
@@ -327,7 +330,61 @@ class CutOff(Base):
                     i, make = sp.STEPS.index(step), forms.make(step)
                     sp.undo(d, i) if then else sp.patch(d, i, make, False)
                     self.assertEqual(programs(d), programs(self.after(name, step, not then)))
+                    self.nothing_left(d)                            # the killed run's spare files are gone, too
             self.every_point(name, step, undo, each)
+
+    def test_only_our_own_spare_files_go_and_only_when_nobody_needs_them(self):
+        ours = [".bridge.py.a1b2c3d4.new", ".kept_files.py.________.new", ".patch-record.jsonl.zzzzzzz9.new", f".bridge.py.before-strip.{'0' * 12}.abcdefgh.new"]
+        theirs = [".bridge.py.a1b2c3d.new", ".bridge.py.a1b2c3d4e.new", ".bridge.py.A1B2C3D4.new", ".bridge.py.a1b2c3d4.new~", "bridge.py.a1b2c3d4.new", ".own.py.a1b2c3d4.new", ".bridge.py.new", ".bridgexpy.a1b2c3d4.new"]
+        step, d = "send-file", self.after("Hermes 7b8deb6", "send-file")
+        def lay():
+            for n in ours + theirs:
+                (d / n).write_bytes(b"x")
+        lay()
+        os.symlink("bridge.py", d / ".bridge.py.linklink.new")
+        (d / ".bridge.py.a_folder.new").mkdir()
+        there = lambda: sorted(p.name for p in d.iterdir() if p.name.endswith((".new", ".new~")))
+        everything = there()
+        self.run_tool(step, d, "--check")                           # it only looks
+        self.own("where", d)
+        good = (d / "bridge.py").read_bytes()
+        (d / "bridge.py").write_bytes(b"cut")                       # a file nobody knows: one of the spare ones may be its only whole copy
+        for extra in ((), ("--undo",)):
+            self.run_tool(step, d, *extra, code=1)
+        self.own("keep", d, "now", "bridge.py")
+        self.assertEqual(there(), everything)
+        (d / "bridge.py").write_bytes(good)
+        stays = sorted(set(everything) - set(ours))
+        for extra in ((), (), ("--undo",), ("--undo",)):            # done, already patched, undone, nothing to undo
+            self.run_tool(step, d, *extra)
+            self.assertEqual(there(), stays)
+            lay()
+
+    def test_a_stop_in_the_middle_waits_and_the_command_says_what_was_done(self):
+        for stop in sorted(sp.STOPS):
+            def each(at):
+                d, work = self.job("Hermes 7b8deb6", "send-file", False)
+                def asked(real, a, k):
+                    os.kill(os.getpid(), stop)
+                    return real(*a, **k)
+                _, patches = self.counted(at, asked)
+                for p in patches: p.start()
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        code = sp.run(str(d), lambda _: work())
+                finally:
+                    for p in patches: p.stop()
+                self.assertEqual((code, programs(d)), (0, programs(self.after("Hermes 7b8deb6", "send-file", True))))
+                self.assertRegex(out.getvalue(), r"^ok .* \(asked to stop meanwhile: it was finished first\)\n$")
+                self.nothing_left(d)
+            self.every_point("Hermes 7b8deb6", "send-file", False, each)
+        self.assertFalse(signal.sigpending() & sp.STOPS)
+        self.assertFalse(signal.pthread_sigmask(signal.SIG_BLOCK, []) & sp.STOPS)
+
+    def test_nobody_listens_any_more(self):
+        d, work = self.job("Hermes 7b8deb6", "send-file", False)
+        with unittest.mock.patch("builtins.print", side_effect=BrokenPipeError()):
+            self.assertEqual(sp.run(str(d), lambda _: work()), 0)
 
     def test_when_the_way_back_fails_too_it_says_so_and_leaves_the_copies(self):
         d, work = self.job("Hermes 7b8deb6", "send-file", False)

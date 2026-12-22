@@ -22,7 +22,9 @@ Our patch tools change gateways and adapters that are installed, not checked out
 | 2 | wrong options, nothing done |
 | 3 | failed, and the way back failed too. It names the files; their copies are beside them |
 
-**A run that is killed between two renames** leaves whole files, some old and some new. The same command goes on from there, and `--undo` goes back. The record then only has the lines of the second run.
+**A run that is killed between two renames** leaves whole files, some old and some new. The same command goes on from there, and `--undo` goes back. The record then only has the lines of the second run. The spare files that the killed run left (`.<file>.<8 signs>.new`) are removed by whichever run comes next, but only by their full names, and only once every file is known to be a good one: until then a spare file may be needed. `--check` and `where` never remove anything.
+
+**Ctrl-C, a stop or a closed terminal** in the middle waits until the work is done, which takes about a second. The command then says what was done and "asked to stop meanwhile: it was finished first", with exit 0.
 
 It restarts nothing, and one run at a time works in a folder.
 
