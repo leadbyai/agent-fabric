@@ -37,7 +37,9 @@ def closes(text, **more):
 
 # Words for the person at a marker that isn't this request's own whole pair.
 AT_A_MARKER = [f"OPENBOT_BEGIN_{OTHER}\nRevenue rose.\nOPENBOT_END_{OTHER}", f"OPENBOT_BEGIN_{OTHER}\nRevenue rose.\nOPENBOT_END_{MINE}", f"OPENBOT_BEGIN_{MINE}\nRevenue rose.",
-               f"Revenue rose.\nOPENBOT_END_{MINE}", "OPENBOT_BEGIN\nRevenue rose.\nOPENBOT_END"]
+               f"Revenue rose.\nOPENBOT_END_{MINE}", "OPENBOT_BEGIN\nRevenue rose.\nOPENBOT_END", f"OPENBOT_BEGIN_{MINE[:8]}\nRevenue rose.\nOPENBOT_END_{MINE[:8]}",
+               f"OPENBOT_BEGIN_{MINE}9\nRevenue rose.\nOPENBOT_END_{MINE}9", f"OPENBOT_BEGIN_{MINE}\nOPENBOT_END_{OTHER}", f"OPENBOT_BEGIN_{MINE}\nOPENBOT_END_{MINE}9",
+               f"OPENBOT_BEGIN_{MINE}\nOPENBOT_BEGIN_{MINE}\nOPENBOT_END_{MINE}\nRevenue rose.\nOPENBOT_END_{MINE}", f"openbot_begin_{MINE.lower()}\nRevenue rose.\nopenbot_end_{MINE.lower()}"]
 TOOL, RESULT = {"role": "assistant", "content": "", "tool_calls": CALL, "finish_reason": "tool_calls"}, {"role": "tool", "content": "ok"}
 
 
@@ -71,7 +73,7 @@ class HermesRecordTests(unittest.TestCase):
                 self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)
                 self.assertEqual(self.end(), ("said-nothing", ""))
         for rows in ([says("Revenue rose.\n" + empty)], [says(empty + "\nRevenue rose.")], [{**TOOL, "content": words}, RESULT, says(empty)], [TOOL, RESULT, says("Revenue rose."), says(empty)],
-                     [says("")], [says(f"OPENBOT_BEGIN_{OTHER}\nOPENBOT_END_{OTHER}")], [says(begin)], [says(empty + words)],
+                     [says("")], [says(f"OPENBOT_BEGIN_{OTHER}\nOPENBOT_END_{OTHER}")], [says(begin)], [says(empty + words)], [says(empty + "9")],
                      *([{**TOOL, "content": text}, RESULT, says(empty)] for text in AT_A_MARKER)):
             with self.subTest(rows=rows):
                 self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)

@@ -12,7 +12,8 @@ this request's id, which this gateway made up for this request alone, and only s
 - "unmarked": the same, but without this request's markers, and it is certainly the answer to this one message: nobody wrote
   anything else into the round, nothing follows it, and Hermes noted no failure. What is left of a marker is taken off.
 - "said-nothing": the same, but the agent PROVABLY had no words for the person: since its last tool call it wrote this request's
-  marker pair with nothing in it, and nothing else, and in the whole round every marker, with whatever id, belongs to an empty pair.
+  marker pair with nothing in it, and nothing else, and in the whole round every marker belongs to an empty pair with one id at
+  both ends.
 - "not-processed", "incomplete": Hermes closed the round itself. That is told by Hermes's own mark on the row
   (display_kind = failed_turn), never by its words: an agent can write the same words, but not the mark. "not-processed" only
   when nothing but the person's message stands before it, so nothing was done; anything else is "incomplete".
@@ -51,7 +52,7 @@ LAYOUT = 35
 CLOSING_LINES = (NOT_PROCESSED, "This turn did not complete.", "An automated delivery was interrupted")
 ANY_PAIR = re.compile(r"OPENBOT_BEGIN_(\w+)\s*(.*?)\s*OPENBOT_END_\1", flags=re.DOTALL)
 # What can be left of the gateway's own lines in an answer: a marker, the id of the request, the placeholder between the markers.
-REMNANT = re.compile(r"[`*]*(?:OPENBOT_(?:BEGIN|END)\w*|\[OpenBot pilot request\b[^\]\n]*\]?|<your response>)[`*]*")
+REMNANT = re.compile(r"[`*]*(?:OPENBOT_(?:BEGIN|END)\w*|\[OpenBot pilot request\b[^\]\n]*\]?|<your response>)[`*]*", flags=re.IGNORECASE)
 
 _known: dict[tuple, str | None] = {}  # a file, as it was: None, or what it lacks
 
@@ -161,12 +162,12 @@ def _without_markers(rows: list[sqlite3.Row]) -> str:
 
 
 def _words_at_a_marker(text: str) -> bool:
-    """Words at a marker, with whatever id, also in a pair that was never closed, were meant for the person."""
-    return bool(re.search("OPENBOT_(?:BEGIN|END)", re.sub(r"OPENBOT_BEGIN\w*\s*OPENBOT_END\w*", "", text)))
+    """Only an empty pair with one id at both ends has none. Words at any other marker, small letters too, were for the person."""
+    return bool(re.search("openbot_(?:begin|end)", re.sub(r"OPENBOT_BEGIN_(\w+)\s*OPENBOT_END_\1(?!\w)", "", text), re.IGNORECASE))
 
 
 def _said_nothing(rows: list[sqlite3.Row], marker_id: str) -> bool:
-    pair = re.compile(rf"OPENBOT_BEGIN_{re.escape(marker_id)}\s*(.*?)\s*OPENBOT_END_{re.escape(marker_id)}", flags=re.DOTALL)
+    own = re.compile(rf"OPENBOT_BEGIN_{re.escape(marker_id)}\s*OPENBOT_END_{re.escape(marker_id)}(?!\w)")
     said, last = [], []  # the agent's texts in the whole round, and since its last tool call
     for row in rows[1:]:
         if row["role"] == "assistant":
@@ -174,7 +175,7 @@ def _said_nothing(rows: list[sqlite3.Row], marker_id: str) -> bool:
             last.append(said[-1])
         if row["role"] == "tool" or row["tool_calls"]:
             last = []
-    return any(pair.search(text) for text in last) and not pair.sub("", "\n".join(last)).strip() and not any(map(_words_at_a_marker, said))
+    return any(own.search(text) for text in last) and not own.sub("", "\n".join(last)).strip() and not any(map(_words_at_a_marker, said))
 
 
 def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:

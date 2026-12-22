@@ -55,7 +55,10 @@ EMPTY, WORDS = "{B}\n{E}", "{B}\nRevenue rose.\n{E}"
 WRONG = "OPENBOT_BEGIN_0000000000000000", "OPENBOT_END_0000000000000000"
 # Words at a marker before the last tool call, and then this request's empty pair: they were meant for the person.
 EARLIER = {"a pair with a wrong id": f"{WRONG[0]}\nRevenue rose.\n{WRONG[1]}", "a pair with two ids": f"{WRONG[0]}\nRevenue rose.\n" + "{E}", "a pair that is never closed": "{B}\nRevenue rose.",
-           "only the end of one": "Revenue rose.\n{E}", "a marker without an id": "OPENBOT_BEGIN\nRevenue rose.\nOPENBOT_END", "an empty pair and one with words": EMPTY + "\n" + WORDS}
+           "only the end of one": "Revenue rose.\n{E}", "a marker without an id": "OPENBOT_BEGIN\nRevenue rose.\nOPENBOT_END", "an empty pair and one with words": EMPTY + "\n" + WORDS,
+           "an id cut short": "OPENBOT_BEGIN_A1B2\nRevenue rose.\nOPENBOT_END_A1B2", "an id one sign too long": "{B}9\nRevenue rose.\n{E}9", "an empty pair with two ids": "{B}\n" + WRONG[1],
+           "a pair in a pair": "{B}\n{B}\n{E}\nRevenue rose.\n{E}", "a pair in a pair with a wrong id": f"{WRONG[0]}\n{EMPTY}\nRevenue rose.\n{WRONG[1]}",
+           "small letters": "openbot_begin_a1b2\nRevenue rose.\nopenbot_end_a1b2"}
 # The agent's own transcript of the turn. The first ones prove that it said nothing.
 SAID_NOTHING = {
     "an empty pair": [ASKED, agent(EMPTY), ENDED],
@@ -71,6 +74,7 @@ NO_PROOF = {
     "words after the pair": [ASKED, agent(EMPTY + "\nRevenue rose."), ENDED],
     "words in an earlier pair": [ASKED, agent(WORDS, TOOL, stop="tool_use"), RESULT, agent(EMPTY), ENDED],
     **{f"earlier, {what}": [ASKED, agent(text, TOOL, stop="tool_use"), RESULT, agent(EMPTY), ENDED] for what, text in EARLIER.items()},
+    "an empty pair whose end has a sign too many": [ASKED, agent(EMPTY + "9"), ENDED],
     "a pair, then a tool, then no more": [ASKED, agent(EMPTY, TOOL, stop="tool_use"), RESULT, ENDED],
     "still at work": [ASKED, agent(EMPTY, stop=None)],
     "still at work, after a tool": [ASKED, agent(EMPTY), agent(TOOL, stop="tool_use"), RESULT],

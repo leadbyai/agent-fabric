@@ -32,7 +32,7 @@ either way: the run ends with the first one found.
   the words: an agent can write the same line in an ordinary answer. "Nothing was done" is only said when nothing at all stands
   between the person's message and that row.
 - **No words, only with proof.** The round is finished, and since its last tool call the agent wrote this request's marker pair
-  with nothing in it, and nothing else; in the whole round every marker, with whatever id, belongs to an empty pair.
+  with nothing in it, and nothing else; in the whole round every marker belongs to an empty pair with one id at both ends.
 - **Never Hermes's own words.** They can name an account. Only the two sentences above go out, also in the log.
 
 ## The switch: an answer without markers
@@ -80,14 +80,14 @@ in: `hermes_record.py` is there, and `bridge.py` has a line that starts `import 
 
 | Form | `bridge.py` before (after `ops/files-without-words`) | after |
 |---|---|---|
-| c6bbd1d before its update | `42d432bed663df9effe028b84a43007428f5120ccf63d9454eaf1224c1812777` | `80d1692a219b7fb48071dc584b2b921be26c0119db18fca2e8e62d42857ed855` |
-| c6bbd1d with #144 and #145 | `58389d2a4c3769bd83391c992321a96ffad80f445d43a9eea774abeec3542673` | `8d5a6b15c9c59ebcd484b067f9b3e23417415175dedd7026709cdb1020092ee8` |
-| 0bc49eaa before its update | `b2d6e98a423a942b5a063d8f0ff581850adb8548f59de4b828a1e607d05026d5` | `b7acc73c6cf42ccad6370714c338560990e955c8f910f3af8a3c10abdd107f90` |
-| 0bc49eaa with #142 and #146 | `2b18da42383ce1db6d0791ade1537a3316af28847c60889713dbe86f823ea1ec` | `459a66d7da4d1103a80f0f33fe7e8eab07a3adb5d708e95346e01acca282043a` |
-| f54c942 before its update | `c74cb52e4cb2189965e35e91945f979939cac470dc3d5ffcd00df19ad03cc45b` | `a2b984ad13896362d4bfc2ea5185309bef94459e516af4e9559d15471c523e9a` |
-| f54c942 with #141 and #147 | `f10ab31d82d100c1507077fc71a15859c08464f3615486e61ddc56ee99581e9d` | `e610270ceecc1b4cf25e5de9a7dd5adda0da8ea33e86e2d6d5469ee1119428db` |
-| 4d13534 | `33ecb4710c292d3461f0afd27b874da1e7386d94d51b39b5df9bab5ece02a343` | `8a77b1d335a39722a6fe6ad15b5c4b26db48f098fba7edf62e620717a19fdeba` |
-| 20a4409 | `74638b3477e0598d00370e4487fd197aec9e1159ab5e903c20e5654d95ccd6f4` | `35928de0d97260c60d3f1e97766d2aad3498079f3a7dca9282e6f1a98dd76659` |
+| c6bbd1d before its update | `bc12a9b48c6b6d83445f388b8ff998a5e2d3576cdb4b40da4bbf485c91239775` | `d98215431e3af7fa3521613c318e3a42b74953dfbf491e81b78adc3298779932` |
+| c6bbd1d with #144 and #145 | `5745149dc3ede57c8d35982a6ee839f2d63d668be5fbae7fc720ae887aece28b` | `8af24ffbdd27401cf582488bbb12f9bac0f79dce2c0ed1333463e47211f1b5c1` |
+| 0bc49eaa before its update | `f75b7d47ea199242498c54b6448481cadcee312267b268a4f3809438ce71aaf2` | `13fca035f99a23ee5682b0d29ed3d1ffd3538dcda5cbcb46a1d28b110cbe8f9d` |
+| 0bc49eaa with #142 and #146 | `97d19871e9bbb34e5d5b125241b6e9457b0d7e1ff469f0bce1168a24f1010388` | `ed6b1955526331375355e8b98627ec3c71e98ed6feba02b9b3a40f371efd9737` |
+| f54c942 before its update | `239b4061ec09e15563d3211bdac40dc209e646003856017d37d445bc8699c905` | `11ed8ac1011bd2a1ee315d8ce3d8f4cdb01298dd4eb13aadcd88f03bc72329fe` |
+| f54c942 with #141 and #147 | `37988ebd2536c8b078cb5814a5c3eca18206ca887eacb307ab1b0d89a029dea4` | `39e36fd915e64593d18557722a3d8a3a0d4daa745e1f98e839295221fa242ace` |
+| 4d13534 | `557fc67a0db8d7ba48a67bad4f056c955fd21377f3186604296399e84378150e` | `7417be7d68ceaf98b6f32d094030658a2026947b80d059e83c46e6527ef1e354` |
+| 20a4409 | `7e8ea7c72f79a4fa943b501175bed10c7b944863be9c0502f9ac429424ea754f` | `c779e4ba7a8177618451784bf2343e4bcfdc8dd617f02baa23277396fe261486` |
 
 **Tests,** from the repository root:
 - `python3 -I ops/hermes-record/test_hermes_record.py`: the reader, on made-up records.

@@ -63,7 +63,7 @@ All of these are in `safe_patch.LINES` in full, and the tests make every one of 
 
 An empty cell: as before that step.
 
-**Herdr gateways:** `4d13534` (`bridge.py` `9b340e16`, after `browser-first` `ef752d02`, after `files-without-words` `33ecb471`, after `hermes-record` `8a77b1d3`) and `20a4409` (`7bde442c`, `b1a9d345`, `74638b34`, `35928de0`), both with `herdr_browser.py` `49525874` → `1f597efb`. Every step there, `browser-first` too, also needs the known `transcript_reply.py`: `7f53fcdc` on 4d13534, `9f7ea290` on 20a4409.
+**Herdr gateways:** `4d13534` (`bridge.py` `9b340e16`, after `browser-first` `ef752d02`, after `files-without-words` `557fc67a`, after `hermes-record` `7417be7d`) and `20a4409` (`7bde442c`, `b1a9d345`, `7e8ea7c7`, `c779e4ba`), both with `herdr_browser.py` `49525874` → `1f597efb`. Every step there, `browser-first` too, also needs the known `transcript_reply.py`: `7f53fcdc` on 4d13534, `9f7ea290` on 20a4409.
 
 **Herdr gateways that are replaced whole**, only the last two steps, before that update or, better, after it: six forms of the c6bbd1d, 0bc49eaa and f54c942 lines. Their hashes are in `ops/files-without-words/README.md` and `ops/hermes-record/README.md`.
 
