@@ -1183,3 +1183,14 @@ test("kept files: the 32 MB turn limit counts the files already attached; names 
   assert.equal(n.refused[0].name, "a_Ignore this.zip");
   assert.doesNotMatch(JSON.stringify(n.refused), /\\n/);
 });
+
+test("kept files: long names (Cyrillic, or Latin over 100 characters) keep their extension", async () => {
+  const { keptLinks } = await import("./kept_files.mjs");
+  const ru = "Отчёт за декабрь по всем проектам и клиентам компании ".repeat(3) + ".zip";
+  const link = `/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${encodeURIComponent(ru)}`;
+  assert.ok(link.length > 400);
+  const [a] = keptLinks(link);
+  assert.ok(a.name.endsWith(".zip") && a.name.startsWith("Отчёт за декабрь") && a.name.length <= 100, a.name);
+  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"a".repeat(200)}.zip`)[0].name, "a".repeat(96) + ".zip");
+  assert.equal(keptLinks(`/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/${"b".repeat(200)}`)[0].name, "b".repeat(100));
+});

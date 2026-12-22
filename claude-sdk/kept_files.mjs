@@ -18,13 +18,21 @@ export const MAX_KEPT_FILES = 4;
 export const MAX_KEPT_LINKS = 20;   // links read from one message; any beyond MAX_KEPT_FILES (or the room) get a note
 export const MAX_KEPT_FILE_BYTES = 25 * 1024 * 1024;
 export const MAX_KEPT_TOTAL_BYTES = 32 * 1024 * 1024;
-const LINK = /\/api\/lbai\/bigfiles\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^\s)"'<>\]]{1,300})/g;
+const LINK = /\/api\/lbai\/bigfiles\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([^\s)"'<>\]]{1,4096})/g;
 const TYPE = /^[a-z0-9.+-]{1,60}\/[a-z0-9.+-]{1,80}$/;
 
 /** A file name fit for the prompt: the last path part, no line breaks or other control or markup characters. */
-export function safeName(name) {
-  const last = String(name ?? "").replace(/\\/g, "/").split("/").pop();
-  return last.replace(/[^A-Za-z0-9._ -]+/g, "_").replace(/^[ .]+|[ .]+$/g, "").slice(0, 100) || "file";
+export function safeName(raw) {
+  const last = String(raw ?? "").replace(/\\/g, "/").split("/").pop();
+  // Letters and digits of any script, "_", ".", " ", "-"; nothing else (no line breaks, no markup).
+  let name = last.replace(/[^\p{L}\p{N}_. -]+/gu, "_").replace(/^[ .]+|[ .]+$/g, "");
+  if (name.length > 100) {
+    // Keep the last extension (up to 12 characters), as the companion's cleanName does.
+    const dot = name.lastIndexOf(".");
+    const ext = dot > 0 && name.length - dot <= 12 ? name.slice(dot) : "";
+    name = name.slice(0, 100 - ext.length).replace(/[ .]+$/, "") + ext;
+  }
+  return name || "file";
 }
 
 /** The kept-file links in the person's text: [{id, name}], each id once, at most MAX_KEPT_LINKS. */
