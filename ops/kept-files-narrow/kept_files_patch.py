@@ -1,6 +1,6 @@
 """Files the companion keeps for a person, as a narrow patch to an INSTALLED Hermes adapter.
 
-Usage: python3 -I kept_files_patch.py <adapter dir> [--check]
+Usage: python3 -I kept_files_patch.py <adapter dir> [--check | --undo]
 
 OpenBot 1.3.x refuses a zip, audio or video file at any size, and anything over 8 MB. The companion in
 front of it keeps such a file, and the person's message carries a link (/api/lbai/bigfiles/<id>/<name>).
@@ -21,21 +21,18 @@ The file route is OPENBOT_KEPT_FILES_URL (.../api/agent-fabric/files), or next t
 file route (OPENBOT_FILES_URL, .../api/agent-fabric/attachments). Without either, nothing is fetched.
 No-op on OpenBot 1.0.2 (no kept-file links).
 
-Exact-text edits only; refuses (exit 1, nothing written) if any anchor is missing or appears twice, or a
-file is not the expected one. Run again on a patched adapter: "already patched", exit 0, nothing written.
---check prints what it would do and writes nothing.
+The third of the four steps for an installed Hermes adapter (ops/safe-patch/README.md): only known files, whole or not
+at all, a real copy of each old one beside it. Exact-text edits only; it refuses if any anchor is missing or appears
+twice. Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage.
 """
-import hashlib
 import pathlib
 import sys
 
+sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
-KEPT_FILES = HERE / "kept_files.py"
-KEPT_FILES_SHA = "3e7bdc819385f9b029eacf9359e86a6ec00a7e76014abe4e78534975c5978dae"
-NEW_AGENT_FILES = HERE / "agent_files.kept.py"
-NEW_AGENT_FILES_SHA = "0bd7a54e8f4661e0d3c7b05b81652d04495902efe9d82e6481b76145a38dcc5e"
-# agent_files.py as the send_file narrow patch leaves it (ops/send-file-narrow/agent_files.send_file.py).
-SEND_FILE_AGENT_FILES_SHA = "f4b7b27f676a83f96f77474041e1cfe1463ad594f1336c906ac6a8d3e308b557"
+sys.path.insert(0, str(HERE.parent / "safe-patch"))
+import safe_patch
+from safe_patch import Refused
 
 IMPORT_OLD = "import agent_files\n"
 IMPORT_NEW = "import agent_files\nimport kept_files\n"
@@ -90,19 +87,11 @@ PROMPT_EDITS = (
 )
 
 
-class Refused(Exception):
-    pass
-
-
 def once(text: str, old: str, new: str, what: str) -> str:
     count = text.count(old)
     if count != 1:
         raise Refused(f"{what}: anchor found {count} times")
     return text.replace(old, new, 1)
-
-
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def patch_hermes_bridge(s: str) -> str:
@@ -123,45 +112,11 @@ def patch_hermes_bridge(s: str) -> str:
     return s
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return 2
-    d = pathlib.Path(sys.argv[1])
-    check = "--check" in sys.argv[2:]
-    kept = KEPT_FILES.read_bytes()
-    new_af = NEW_AGENT_FILES.read_bytes()
-    if sha(kept) != KEPT_FILES_SHA or sha(new_af) != NEW_AGENT_FILES_SHA:
-        print("refused: the bundled kept_files.py or agent_files.kept.py is not the reviewed file")
-        return 1
-    try:
-        af = (d / "agent_files.py").read_bytes()
-        hb_old = (d / "hermes_bridge.py").read_text()
-        present = (d / "kept_files.py").read_bytes() if (d / "kept_files.py").exists() else None
-        hooked = any(all(new in hb_old for _, new in hook(v)) for v in FORMS)
-        if sha(af) == NEW_AGENT_FILES_SHA and hooked and IMPORT_NEW in hb_old and present == kept:
-            print("already patched")
-            return 0
-        if sha(af) != SEND_FILE_AGENT_FILES_SHA:
-            raise Refused(f"agent_files.py is not the send_file narrow patch's file ({sha(af)[:8]}); apply send_file first")
-        if present is not None:
-            raise Refused("kept_files.py is already there but this adapter is not patched")
-        hb = patch_hermes_bridge(hb_old)
-        compile(hb, "hermes_bridge.py", "exec")
-        compile(new_af, "agent_files.py", "exec")
-        compile(kept, "kept_files.py", "exec")
-    except (Refused, OSError, SyntaxError, UnicodeDecodeError) as exc:
-        print(f"refused: {exc}")
-        return 1
-    print(f"ok agent_files={sha(af)[:8]}->{NEW_AGENT_FILES_SHA[:8]} "
-          f"hermes_bridge={sha(hb_old.encode())[:8]}->{sha(hb.encode())[:8]} kept_files=+{KEPT_FILES_SHA[:8]}"
-          + (" (check only)" if check else ""))
-    if not check:
-        (d / "kept_files.py").write_bytes(kept)
-        (d / "agent_files.py").write_bytes(new_af)
-        (d / "hermes_bridge.py").write_text(hb)
-    return 0
+def make(name: str, old: bytes | None) -> bytes:
+    if name == "hermes_bridge.py":
+        return patch_hermes_bridge(old.decode()).encode()
+    return (HERE / {"kept_files.py": "kept_files.py", "agent_files.py": "agent_files.kept.py"}[name]).read_bytes()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(safe_patch.main(sys.argv, "kept-files", make, __doc__))

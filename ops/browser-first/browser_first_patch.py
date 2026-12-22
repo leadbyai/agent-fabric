@@ -1,6 +1,6 @@
 """The OpenBot browser before a headless one, as a narrow patch to an INSTALLED gateway or Hermes adapter.
 
-Usage: python3 -I browser_first_patch.py <install dir> [--check]
+Usage: python3 -I browser_first_patch.py <install dir> [--check | --undo]
 
 Which one it is follows from the files there:
 
@@ -22,23 +22,20 @@ Which one it is follows from the files there:
     terminal runs on the adapter's own machine, and, on OpenBot 1.0.x, AGENT_FILES_INCLUDE_IMAGES=1, or the
     screenshot is not attached.
 
-Independent of the strip, send_file and kept-files narrow patches: either order gives the same file. (An
-adapter whose agent_files.py is older than AGENT_FILES_INCLUDE_IMAGES takes the send_file patch first.)
-Exact-text edits only; refuses (exit 1, nothing written) if any anchor is missing or appears twice, or a file
-is not the expected one. Run again on a patched install: "already patched", exit 0, nothing written.
---check prints what it would do and writes nothing. Restarts nothing.
+On a Hermes adapter the last of the four steps, after strip, send_file and kept-files (ops/safe-patch/README.md); on a
+Herdr gateway the only one, for the two gateway versions that no combined installer replaces whole. Only known files,
+whole or not at all, a real copy of each old one beside it. Exact-text edits only; it refuses if any anchor is missing or
+appears twice. Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage. Restarts nothing.
 """
-import hashlib
 import pathlib
 import re
 import sys
 
+sys.dont_write_bytecode = True
 HERE = pathlib.Path(__file__).resolve().parent
-MODULE_SHA = "1f597efb4e4ab12f44ce2a5ba42b7144c16f0043ea7b9d2ddd565ae21eb5a5f5"
-CLI_SHA = "f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
-# herdr_browser.py as installed on Herdr gateways: without and with the User-Agent.
-KNOWN_MODULES = {"495258749d16f5a67d1c9aabaa885705adf9dadf5ad660b7d3b2d15679939ecb",
-                 "c2fd95f826bbfc608d7e270a7f60e1244a3bf6c9f05aab09984b5743f5367573"}
+sys.path.insert(0, str(HERE.parent / "safe-patch"))
+import safe_patch
+from safe_patch import Refused
 
 HERDR_OLD = "outbox, self.gateway_address())"
 HERDR_NEW = 'outbox, self.gateway_address(), body.get("messages"))'
@@ -141,19 +138,11 @@ def folder_edits(call: str, box: str) -> tuple[tuple[str, str], ...]:
     )
 
 
-class Refused(Exception):
-    pass
-
-
 def once(text: str, old: str, new: str, what: str) -> str:
     count = text.count(old)
     if count != 1:
         raise Refused(f"{what}: anchor found {count} times")
     return text.replace(old, new, 1)
-
-
-def sha(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def patch_hermes(s: str) -> str:
@@ -165,54 +154,13 @@ def patch_hermes(s: str) -> str:
     return s
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        print(__doc__)
-        return 2
-    d = pathlib.Path(sys.argv[1])
-    check = "--check" in sys.argv[2:]
-    module, cli = (HERE / "herdr_browser.py").read_bytes(), (HERE / "openbot_browser_cli.py").read_bytes()
-    if sha(module) != MODULE_SHA or sha(cli) != CLI_SHA:
-        print("refused: the bundled herdr_browser.py or openbot_browser_cli.py is not the reviewed file")
-        return 1
-    hermes = (d / "hermes_bridge.py").exists()
-    target = d / ("hermes_bridge.py" if hermes else "bridge.py")
-    try:
-        old = target.read_text()
-        installed = {n: (d / n).read_bytes() if (d / n).exists() else None
-                     for n in ("herdr_browser.py", "openbot_browser_cli.py")}
-        if installed == {"herdr_browser.py": module, "openbot_browser_cli.py": cli} and (
-                POST[1] in old if hermes else HERDR_NEW in old):
-            print("already patched")
-            return 0
-        if hermes:
-            if any(installed.values()):
-                raise Refused("browser files are already there but this adapter is not patched")
-            if "AGENT_FILES_INCLUDE_IMAGES" not in (d / "agent_files.py").read_text():
-                raise Refused("this agent_files.py can't attach a screenshot; apply the send_file narrow patch first")
-            new = patch_hermes(old)
-        else:
-            if sha(installed["herdr_browser.py"] or b"") not in KNOWN_MODULES:
-                raise Refused("herdr_browser.py is not a known version")
-            if installed["openbot_browser_cli.py"] != cli:
-                raise Refused("openbot_browser_cli.py is not the known version")
-            new = once(old, HERDR_OLD, HERDR_NEW, "bridge.py open_turn")
-        compile(new, target.name, "exec")
-        compile(module, "herdr_browser.py", "exec")
-    except (Refused, OSError, SyntaxError, UnicodeDecodeError) as exc:
-        print(f"refused: {exc}")
-        return 1
-    print(f"ok {'hermes adapter' if hermes else 'herdr gateway'} {target.name}={sha(old.encode())[:8]}->"
-          f"{sha(new.encode())[:8]} herdr_browser={sha(installed['herdr_browser.py'])[:8] if installed['herdr_browser.py'] else '+'}"
-          f"->{MODULE_SHA[:8]}" + (" (check only)" if check else ""))
-    if not check:
-        (d / "herdr_browser.py").write_bytes(module)
-        if hermes:
-            (d / "openbot_browser_cli.py").write_bytes(cli)
-            (d / "openbot_browser_cli.py").chmod(0o755)
-        target.write_text(new)
-    return 0
+def make(name: str, old: bytes | None) -> bytes:
+    if name == "hermes_bridge.py":
+        return patch_hermes(old.decode()).encode()
+    if name == "bridge.py":
+        return once(old.decode(), HERDR_OLD, HERDR_NEW, "bridge.py open_turn").encode()
+    return (HERE / name).read_bytes()
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(safe_patch.main(sys.argv, "browser-first", make, __doc__))
