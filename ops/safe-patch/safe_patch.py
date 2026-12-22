@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 # The installers' fixed order. Each tool finds what the one before it left, so each has to come at its place.
-STEPS = ("installed", "strip", "send-file", "kept-files", "browser-first")
+STEPS = ("installed", "strip", "send-file", "kept-files", "browser-first", "hermes-record")
 
 _FILES_7, _FILES_53 = ("c7439ebce0dcd3632bb7839cadaa729536d3b3f170b95bc1df532d837208c80d",      # agent_files.py of hermes.7,
                        "7bae59ccf8cda103858cf5ecca37583855997f6c86a163730e7bcf8fdef5d6ed")      # and with the pictures of #53
@@ -51,6 +51,16 @@ def _herdr(before, after):
             "bridge.py": {"installed": before, "browser-first": after}}
 
 
+def _recorded(form, before, after, transcript):
+    """A Herdr gateway as ops/files-without-words leaves it. That tool is older than this file and has a table of its own."""
+    return {"line": f"Herdr gateway with files without words, {form}", "source": "made by ops/files-without-words from the form it names so",
+            "files": {"transcript_reply.py": {"installed": transcript},     # its limits and its note are used, so it has to be the known one
+                      "hermes_record.py": {"hermes-record": "c6a7b2c8178008b5e4409133273c353d97c8a455cca513d4f02bd27b508f048b"},
+                      "bridge.py": {"installed": before, "hermes-record": after}}}
+
+
+_REPLY_1, _REPLY_2 = ("7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc",
+                      "9f7ea290346a95097a47103a639535ba1f52ebd91211dc2063ef9c3e257bc9dd")
 _IN_PLACE = ("not a commit: the hermes.7 snapshot {} patched in place with the 25 MiB limits and the first-turn strip; "
              "recorded in ops/send-file-narrow/README.md")
 _BRIDGE_5798 = ("ee9bd2328047cf94b5a142b71694b264f8051fd69236d0396398728bef9bd5d0", "6370602968f0efa47ed4d196c9e43870626d25b4ce293faf9598df02a7e43b7b",
@@ -73,6 +83,26 @@ LINES = [
      "files": _herdr("9b340e160d9a08e388bac6302819258e6292d9b2802d015e95824528790e9ff2", "ef752d020a1dd5d117fedaca1404125226e0aa1e4e928e739ea4f44f7be37dd4")},
     {"line": "Herdr gateway, 20a4409", "source": "commit 20a4409",
      "files": _herdr("7bde442c85b1e1891c247d806fde45a3858f87327f89a387c071340c20e811f5", "b1a9d345a05f84225ead2ef3d0289e5742afdeb563c6503bec79fa346e89f3a4")},
+    _recorded("c6bbd1d, installed", "b55674783e8cdb94765f516cd1ad5c9994f4c4535e1450addd73b0e10d6f29f7",
+              "a3720487cd3c5faf20664b5a19bc85f7bd49c333d120a40d928fe8f51d117233", _REPLY_1),
+    _recorded("c6bbd1d, pending (#144, #145)", "d90f82683016941c38a40f15de4516924e659822559eeab7c3acc7875c5698ae",
+              "90e764cc0f30caba12e0f246e79972c7baee737839013649af35043dedb874cb", _REPLY_1),
+    _recorded("0bc49eaa, installed", "10b028d860dc410a5afee731dd48af02931e1da7e9666305f6b07292761f1484",
+              "1929af062ab71416de1b3a01a6ba6167a3a7521adef836fbda9e00d54a3275bc", _REPLY_2),
+    _recorded("0bc49eaa, pending (#142, #146)", "16866d79101c47806802ecec0551287f03219ecf6c4f8c6348d0d5ee786a5cbd",
+              "841b28a1b9b2d50c681767bbcb8308d27f51887dc9c627716f183842feac1e84", _REPLY_2),
+    _recorded("f54c942, installed", "3f5c3aabf1f55b35b85a655d00cbd626681a3810f2ff45cf1bc15c1651f1c6c1",
+              "079e3cb7e6bac5f66c5106e2b8b962c95a53ab0f36acfb172b6c8cd0b7a3a9c5", _REPLY_1),
+    _recorded("f54c942, pending (#141, #147)", "52bef1e1424b273c058e43ab842fe32c5c0f68c021dbf2ff33ac67837381b5d0",
+              "ba9fff68c23b265b37c42eb705d40b1cdff0c911013b3c7f734d85764ee78fcc", _REPLY_1),
+    _recorded("4d13534, installed", "39001704d952672d21a74f3a27063cf1bba644bd0e16993b9da3d90e7ffd7099",
+              "51a5d3b704028b56cb8366718feb37f119d8d3524ce94fce9f39511260828797", _REPLY_1),
+    _recorded("4d13534, pending (browser first)", "5c55994dc2ebd96a8725618f544d2be799b8cc49aaa0b2cb92d592accc8582b0",
+              "64df8a61f6b2bd8c8812d3cad70a4b3788af2b1ce214bbf03d5069c7e8579103", _REPLY_1),
+    _recorded("20a4409, installed", "9d7ce3204b0689ca35f5d5623fa7c5b307cf6f0369ccddd2cb88b6bd27c61e55",
+              "2f88621fd2b2ec0ccf57dc6233e26305b7071bb3232c0bcb2ccb5815fbbad16b", _REPLY_2),
+    _recorded("20a4409, pending (browser first)", "a4c03b5410bc9d47e46d15fb5405db4de6987e53911daa43f10f0ab081529622",
+              "a91312b2d008014760169441c22dc0721c38f9abe18a0966178b036d02693807", _REPLY_2),
 ]
 RECORD = "patch-record.jsonl"                                       # one line per changed file, beside the files
 RUNS = {"openbot_browser_cli.py"}                                   # added files that are programs

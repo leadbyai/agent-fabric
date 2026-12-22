@@ -34,6 +34,7 @@ It restarts nothing, and one run at a time works in a folder.
 | `send-file` | `ops/send-file-narrow/send_file_patch.py` | `agent_files.py`, `bridge.py`, `hermes_bridge.py` |
 | `kept-files` | `ops/kept-files-narrow/kept_files_patch.py` | `kept_files.py` (new), `agent_files.py`, `hermes_bridge.py` |
 | `browser-first` | `ops/browser-first/browser_first_patch.py` | `herdr_browser.py`, `openbot_browser_cli.py` (new), `hermes_bridge.py` |
+| `hermes-record` | `ops/hermes-record/hermes_record_patch.py` | `hermes_record.py` (new), `bridge.py`; Herdr gateways only |
 
 The order is fixed, because each step's known hashes are those the step before it leaves. A step at the wrong place is refused and says what comes first; `--undo` works only on the last one. `browser-first` is optional and always last. On the two Herdr gateway versions it knows, it is the only step.
 
@@ -60,6 +61,8 @@ All of these are in `safe_patch.LINES` in full, and the tests make every one of 
 An empty cell: as before that step.
 
 **Herdr gateways**, `browser-first` only: `4d13534` (`bridge.py` `9b340e16` → `ef752d02`) and `20a4409` (`7bde442c` → `b1a9d345`), both with `herdr_browser.py` `49525874` → `1f597efb`.
+
+**Herdr gateways with `ops/files-without-words`**, `hermes-record` only: the ten forms that tool leaves, whether their update is in place or not. That tool is older than this file, writes by itself and knows its forms from a table of its own, so it isn't a step here; `where` knows these gateways only after it. Their hashes are in `ops/hermes-record/README.md`.
 
 **Gateways that are replaced whole**, by an installer that brings a commit. No patch tool is for them, and all of them are refused here:
 

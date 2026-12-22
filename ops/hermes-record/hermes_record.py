@@ -1,0 +1,143 @@
+"""How one request's round ended for a Hermes agent in a pane, read from that agent's own record (state.db).
+
+The gateway reads an agent's answer from its screen. For a Hermes agent that can fail for good though the round is over:
+- the finished answer never showed on the pane;
+- the round failed (its model refused, say), and Hermes closed it with a line of its own, without the markers.
+Either way the person waited for the whole recovery time and then read that the reply couldn't be fetched.
+
+Hermes writes every round into `<its home>/state.db`. This module finds exactly that file for the pane's own process, never by
+searching: the process's environment names its home (HERMES_HOME). In it, it looks for the person's message that BEGINS with
+this request's id, which this gateway made up for this request alone, and only since the request was sent. Then:
+- "answered": the round's last message is the agent's own, finished ("stop"), with no tool call to come. Its text is given back.
+- "not-processed", "incomplete": Hermes closed the round itself. That is told by Hermes's own mark on the row
+  (display_kind = failed_turn), never by its words: an agent can write the same words, but not the mark. "not-processed" only
+  when nothing but the person's message stands before it, so nothing was done; anything else is "incomplete".
+- None: still running, or it can't be told. The caller goes on as if there were no record.
+
+Read only and brief: the file is opened with mode=ro, for a fraction of a second, and closed again. Hermes keeps it in WAL form,
+where a reader never holds up the writer. Nothing of Hermes's own error text is ever returned: it can name an account.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+import time
+from pathlib import Path
+from urllib.parse import quote
+
+# How far into the person's message the request's id may start (after a client's short envelope).
+PROMPT_HEAD = 300
+# How many of the newest messages are looked at. A round that began before them isn't found.
+NEWEST = 20_000
+# How long one look may take in all, waiting for a lock included.
+SECONDS = 0.5
+# What the queries need. A record without one of these is from another version of Hermes: it isn't read at all.
+COLUMNS = frozenset({"id", "session_id", "role", "content", "tool_calls", "timestamp", "finish_reason", "display_kind"})
+CLOSED_BY_HERMES = "failed_turn"
+# Hermes's own line when no tool ran. Not to recognise the row (its mark does that), only to tell this ending from others it
+# marks the same way, an interrupted automatic run for one.
+NOT_PROCESSED = "Your request was not processed."
+
+_known: dict[tuple, str | None] = {}  # a file, as it was: None, or what it lacks
+
+
+class Unavailable(Exception):
+    """There is no record to read here; the caller goes on as before. Its text is for the gateway's log."""
+
+
+def home_of(process_info: dict, proc: Path = Path("/proc")) -> Path:
+    """The home of the Hermes agent in this pane, from its own processes. Raises Unavailable for any other pane."""
+    homes = set()
+    for process in process_info.get("foreground_processes") or []:
+        pid = process.get("pid") if isinstance(process, dict) else None
+        if not isinstance(pid, int):
+            continue
+        try:
+            environment = (proc / str(pid) / "environ").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        homes.update(item[len(b"HERMES_HOME="):] for item in environment if item.startswith(b"HERMES_HOME="))
+    homes = {os.fsdecode(home) for home in homes if home}
+    if len(homes) != 1:
+        raise Unavailable("no Hermes home in the pane's processes" if not homes else "the pane's processes name different Hermes homes")
+    home = Path(homes.pop())
+    if not home.is_absolute():
+        raise Unavailable("the Hermes home isn't an absolute path")
+    return home
+
+
+def _open(home: Path) -> sqlite3.Connection:
+    path = home / "state.db"
+    try:
+        found = os.lstat(path)
+    except OSError as exc:
+        raise Unavailable("no state.db") from exc
+    if not stat.S_ISREG(found.st_mode) or found.st_uid != os.geteuid():
+        raise Unavailable("state.db isn't this user's own file")
+    db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True, timeout=SECONDS / 2, isolation_level=None)
+    try:
+        # One look at a time that runs away is stopped, whatever it waits for or scans.
+        until = time.monotonic() + SECONDS
+        db.set_progress_handler(lambda: time.monotonic() > until, 2_000)
+        db.execute("PRAGMA query_only = 1")
+        version = (str(path), found.st_dev, found.st_ino, db.execute("PRAGMA schema_version").fetchone()[0])
+        if version not in _known:
+            has = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+            _known[version] = ", ".join(sorted(COLUMNS - has)) or None
+        if _known[version]:
+            raise Unavailable(f"state.db has another layout, without: {_known[version]}")
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _round(db: sqlite3.Connection, marker_id: str, since: float) -> list[sqlite3.Row] | None:
+    """The messages of the round this request began, the person's own first; None when the request isn't there (yet)."""
+    db.row_factory = sqlite3.Row
+    # This gateway puts its own id in front of the person's words, so it is the FIRST one in the message. One that somebody
+    # quoted stands behind it.
+    tag = "[OpenBot pilot request "
+    asked = db.execute(
+        "SELECT id, session_id FROM messages WHERE id > (SELECT max(id) FROM messages) - ? AND role = 'user' AND timestamp >= ?"
+        " AND display_kind IS NULL AND instr(substr(content, 1, ?), ?) > 0 AND instr(content, ?) = instr(content, ?) ORDER BY id LIMIT 1",
+        (NEWEST, since, PROMPT_HEAD, f"{tag}{marker_id}]", f"{tag}{marker_id}]", tag)).fetchone()
+    if asked is None:
+        return None
+    rows = []
+    for row in db.execute(
+            "SELECT role, content, tool_calls, finish_reason, display_kind FROM messages WHERE session_id = ? AND id >= ?"
+            " ORDER BY id LIMIT 5000", (asked["session_id"], asked["id"])):
+        # The next message of a person begins another round. (One typed into a running round has a mark of its own.)
+        if rows and row["role"] == "user" and row["display_kind"] is None:
+            break
+        rows.append(row)
+    return rows
+
+
+def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
+    """("answered", its text), ("not-processed", "") or ("incomplete", ""); None while it can't be told.
+
+    `since`: when the request was sent, as time.time(). Raises Unavailable when there is no record to read."""
+    try:
+        db = _open(home)
+        try:
+            db.execute("BEGIN")  # one state of the record for both questions
+            rows = _round(db, marker_id, since - 5)
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        # Hermes is just tidying up its files, or the look took too long: there will be another one.
+        raise Unavailable(f"state.db couldn't be read just now ({type(exc).__name__})") from exc
+    if not rows or len(rows) < 2:
+        return None
+    last, between = rows[-1], rows[1:-1]
+    if last["role"] != "assistant":
+        return None
+    if last["display_kind"] == CLOSED_BY_HERMES:
+        nothing = not between and not last["tool_calls"] and str(last["content"] or "").startswith(NOT_PROCESSED)
+        return ("not-processed" if nothing else "incomplete"), ""
+    if last["display_kind"] is None and not last["tool_calls"] and last["finish_reason"] == "stop":
+        return "answered", str(last["content"] or "")
+    return None
