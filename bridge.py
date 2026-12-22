@@ -33,6 +33,7 @@ from urllib.parse import unquote, urlsplit
 import activity_line
 import agent_files
 import herdr_browser
+import kept_files
 import model_control
 import transcript_reply
 from request_ledger import RequestLedger
@@ -116,7 +117,8 @@ WAITING_SLOTS = threading.BoundedSemaphore(64)
 # OpenBot may inline up to 32 MiB of recent attachments; base64 plus history
 # makes a full AG-UI request larger than those original bytes.
 # OpenBot 1.2+ replays each send_file call's arguments (the file's base64) in every later turn of a
-# conversation, so a turn's body grows with the files sent before it (24 MB per reply at most).
+# conversation, so a turn's body grows with the files sent before it (32 MB per reply at most; files the
+# LeadByAI companion keeps instead never reach OpenBot).
 MAX_BODY = 192 * 1024 * 1024
 # The Herdr CLI prompt is an OS argument. Longer text is saved as a private
 # file for the agent to read, rather than being rejected or truncated.
@@ -2262,6 +2264,18 @@ class Handler(BaseHTTPRequestHandler):
                 state = normalized_state(latest_agent)
                 if state not in ("idle", "done"):
                     raise RuntimeError(f"Agent became {state} while queued. No prompt submitted.")
+            if attachments is not None:
+                # Files the LeadByAI companion keeps for the person (OpenBot 1.3.x refuses them), linked in
+                # the message: fetched for this run, in its own conversation only (kept_files.py).
+                kept, kept_notes = kept_files.fetch_linked(
+                    user_text, body.get("forwardedProps"), self.headers.get("Authorization"),
+                    kept_files.files_route(herdr_browser.callback_url()),
+                    room=MAX_FILES - len(attachments),
+                    used=sum(len(item[2]) for item in attachments), log=self.log_message)
+                if kept or kept_notes:
+                    attachments = list(attachments) + kept
+                    user_text += kept_files.note_text(kept_notes)
+                    prompt_bytes = len(user_text.encode("utf-8"))
             try:
                 long_text = prompt_bytes > MAX_PROMPT_BYTES
                 staged_items = list(attachments)
@@ -2315,7 +2329,7 @@ class Handler(BaseHTTPRequestHandler):
                     "screenshot was attached unless you saved the image. "
                     f"To hand the user other files you made (audio such as MP3 or M4A, PDF, "
                     f"documents, archives), save them into {screenshot_path}/ too: up to four, "
-                    + ("8 MB each and 24 MB in all with the screenshots. " if agent_files.offers_send_file(body)
+                    + ("25 MB each and 32 MB in all with the screenshots. " if agent_files.offers_send_file(body)
                        else "25 MB each. ")
                     + "They are attached to your reply automatically. "
                     "Only put a credential, key or passphrase in your reply when the person "
