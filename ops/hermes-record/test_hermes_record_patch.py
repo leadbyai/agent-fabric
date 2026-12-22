@@ -42,9 +42,9 @@ PARTLY = {**FAILED, "content": f"{INCOMPLETE} ({SECRET})"}
 ANSWERED = {"an answer": [ASKED, WORDS], "a tool, then an answer": [ASKED, TOOL, RESULT, WORDS],
             "words around the pair": [ASKED, says("Thinking.\n{B}\nRevenue rose.\n\n| a | b |\n{E}\nDone.")],
             "an answer, then the next message": [ASKED, WORDS, {"role": "user", "content": "A peer's message"}, says("Hello, peer.")]}
-CLOSED = {"not processed": ([ASKED, FAILED], "Hermes did not process this request, nothing was done."),
-          "not processed, after a tool": ([ASKED, TOOL, RESULT, FAILED], "Hermes run did not complete (TurnIncomplete)."),
-          "did not complete": ([ASKED, TOOL, RESULT, PARTLY], "Hermes run did not complete (TurnIncomplete).")}
+# One sentence for all of them. The first one can also be a command that was started and never finished: Codex leaves no row for it.
+CLOSED = {what: (rows, "Hermes run did not complete (TurnIncomplete).") for what, rows in {
+    "not processed": [ASKED, FAILED], "not processed, after a tool": [ASKED, TOOL, RESULT, FAILED], "did not complete": [ASKED, TOOL, RESULT, PARTLY]}.items()}
 AS_BEFORE = {
     "nothing yet": [], "no answer yet": [ASKED], "still at work": [ASKED, TOOL, RESULT],
     "without markers": [ASKED, says("Revenue rose.")], "nothing between the markers": [ASKED, NO_WORDS],
@@ -299,7 +299,7 @@ class TheTurns(Base):
                                 self.assertEqual((texts, ERROR in g["body"], g["row"]), ([], True, "uncertain"))
                     self.assertIn("Revenue rose.", words["body"])
                     self.assertIn("reply_source=transcript request", " ".join(words["log"]))
-                    self.assertIn("Hermes did not process this request, nothing was done.", failed["body"])
+                    self.assertIn("Hermes run did not complete (TurnIncomplete).", failed["body"])
 
     def test_a_very_long_answer_is_cut_as_one_from_a_transcript(self):
         d = self.form("c6bbd1d before its update"); self.assertEqual(run(d).returncode, 0)

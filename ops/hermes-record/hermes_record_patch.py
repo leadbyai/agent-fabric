@@ -26,7 +26,7 @@ IMPORT_NEW = "import hermes_record\n" + IMPORT_OLD
 ASK_OLD = '''                    self.reply_source = "transcript"
                     return ""
 '''
-ASK_NEW = ASK_OLD + '''                # Not while the pane is at work: Hermes can send its agent on after an answer that looks finished.
+ASK_NEW = ASK_OLD + '''                # Not while the pane is at work: then the round may not be over, whatever its last message is.
                 recorded = self.recorded_reply(session, pane_id, marker_id, initial_agent) if state in ("idle", "done") else None
                 if recorded is not None:
                     reply, self.reply_source = recorded
@@ -40,7 +40,7 @@ METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_
         The reply is empty when its whole answer is the files it left.
 
         Raises the run's error when Hermes closed the round itself: no reply will come. Only in the gateway's words, since
-        Hermes's own can name an account."""
+        Hermes's own can name an account. Never "nothing was done": the record can't show that."""
         if not TRANSCRIPT_FALLBACK or MACHINE or not is_hermes_pane(known, session, pane_id):
             return None
         sent_at, request_key = self.submitted_request
@@ -57,8 +57,6 @@ METHOD_NEW = '''    def recorded_reply(self, session: str, pane_id: str, marker_
                 self.log_message("Hermes record unavailable pilot=%s reason=%s", marker_id, reason)
             return None
         check = f"No duplicate prompt will be sent; check /requests/{request_key or '-'}."
-        if how == "not-processed":
-            raise RuntimeError(f"Hermes did not process this request, nothing was done. {check}")
         if how == "incomplete":
             raise RuntimeError(f"Hermes run did not complete (TurnIncomplete). {check}")
         if how == "said-nothing" and self.left_files():

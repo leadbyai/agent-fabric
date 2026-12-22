@@ -81,12 +81,10 @@ class HermesRecordTests(unittest.TestCase):
         self.db.execute("DELETE FROM messages"); self.write(asks(), {**TOOL, "content": empty}, RESULT)
         self.assertIsNone(self.end())
 
-    def test_hermes_closed_the_round_before_anything_ran(self):
-        self.write(asks(), closes(NOT_PROCESSED))
-        self.assertEqual(self.end(), ("not-processed", ""))
-
-    def test_hermes_closed_it_and_something_may_have_run(self):
-        for rows in ([TOOL, RESULT, closes(INCOMPLETE)], [TOOL, RESULT, closes(NOT_PROCESSED)], [says("Working on it."), closes(NOT_PROCESSED)], [closes(INCOMPLETE)],
+    def test_hermes_closed_the_round(self):
+        # The first one is also what stands there when Hermes let Codex run the round, and Codex was cut off in the middle of its first
+        # command: a command only gets a row once it has finished. So "not processed" and no tool are no proof that nothing was done.
+        for rows in ([closes(NOT_PROCESSED)], [TOOL, RESULT, closes(INCOMPLETE)], [TOOL, RESULT, closes(NOT_PROCESSED)], [says("Working on it."), closes(NOT_PROCESSED)], [closes(INCOMPLETE)],
                      [closes("An automated delivery was interrupted and was not run again.")], [closes("Another wording of a later version.")], [closes("")]):
             with self.subTest(rows=rows):
                 self.db.execute("DELETE FROM messages"); self.write(asks(), *rows)

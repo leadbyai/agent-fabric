@@ -14,9 +14,10 @@ this request's id, which this gateway made up for this request alone, and only s
 - "said-nothing": the same, but the agent PROVABLY had no words for the person: since its last tool call it wrote this request's
   marker pair with nothing in it, and nothing else, and in the whole round every marker belongs to an empty pair with one id at
   both ends.
-- "not-processed", "incomplete": Hermes closed the round itself. That is told by Hermes's own mark on the row
-  (display_kind = failed_turn), never by its words: an agent can write the same words, but not the mark. "not-processed" only
-  when nothing but the person's message stands before it, so nothing was done; anything else is "incomplete".
+- "incomplete": Hermes closed the round itself. That is told by Hermes's own mark on the row (display_kind = failed_turn), never
+  by its words: an agent can write the same words, but not the mark. Whether anything was done can't be told, also when Hermes
+  writes "not processed" and no tool stands in the round: when it lets Codex run the round, a command only gets a row once it
+  has finished. One that was started and then cut off leaves none.
 - None: still running, or it can't be told. The caller goes on as if there were no record.
 
 Read only and brief: the file is opened with mode=ro, for a fraction of a second, and closed again. Hermes keeps it in WAL form,
@@ -41,15 +42,12 @@ SECONDS = 0.5
 # What the queries need. A record without one of these is from another version of Hermes: it isn't read at all.
 COLUMNS = frozenset({"id", "session_id", "role", "content", "tool_calls", "timestamp", "finish_reason", "display_kind"})
 CLOSED_BY_HERMES = "failed_turn"
-# Hermes's own line when no tool ran. Not to recognise the row (its mark does that), only to tell this ending from others it
-# marks the same way, an interrupted automatic run for one.
-NOT_PROCESSED = "Your request was not processed."
 # The switch: is a finished answer delivered when the agent forgot this request's markers? Off unless the gateway's settings say 1.
 WITHOUT_MARKERS = os.environ.get("OPENBOT_BRIDGE_HERMES_WITHOUT_MARKERS", "0").strip() == "1"
 # For that only: the oldest layout (schema_version) whose rows were checked for it. An older record is read as before.
 LAYOUT = 35
 # How Hermes's own closing lines begin. Its older versions wrote them without the mark.
-CLOSING_LINES = (NOT_PROCESSED, "This turn did not complete.", "An automated delivery was interrupted")
+CLOSING_LINES = ("Your request was not processed.", "This turn did not complete.", "An automated delivery was interrupted")
 ANY_PAIR = re.compile(r"OPENBOT_BEGIN_(\w+)\s*(.*?)\s*OPENBOT_END_\1", flags=re.DOTALL)
 # What can be left of the gateway's own lines in an answer: a marker, the id of the request, the placeholder between the markers.
 REMNANT = re.compile(r"[`*]*(?:OPENBOT_(?:BEGIN|END)\w*|\[OpenBot pilot request\b[^\]\n]*\]?|<your response>)[`*]*", flags=re.IGNORECASE)
@@ -179,8 +177,7 @@ def _said_nothing(rows: list[sqlite3.Row], marker_id: str) -> bool:
 
 
 def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
-    """("answered", its text), ("unmarked", its words), ("said-nothing", ""), ("not-processed", "") or ("incomplete", ""); None
-    while it can't be told.
+    """("answered", its text), ("unmarked", its words), ("said-nothing", "") or ("incomplete", ""); None while it can't be told.
 
     `since`: when the request was sent, as time.time(). Raises Unavailable when there is no record to read."""
     try:
@@ -196,12 +193,11 @@ def ending(home: Path, marker_id: str, since: float) -> tuple[str, str] | None:
         raise Unavailable(f"state.db couldn't be read just now ({type(exc).__name__})") from exc
     if len(rows) < 2:
         return None
-    last, between = rows[-1], rows[1:-1]
+    last = rows[-1]
     if last["role"] != "assistant":
         return None
     if last["display_kind"] == CLOSED_BY_HERMES:
-        nothing = not between and not last["tool_calls"] and str(last["content"] or "").startswith(NOT_PROCESSED)
-        return ("not-processed" if nothing else "incomplete"), ""
+        return "incomplete", ""
     # "stop" is only on the model's own finished answers: what Hermes writes there itself, for an error say, has no finish_reason.
     if last["display_kind"] is None and not last["tool_calls"] and last["finish_reason"] == "stop":
         if _said_nothing(rows, marker_id):
