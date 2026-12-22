@@ -1,14 +1,13 @@
-"""Tests for kept_files_patch.py, on the hermes.7 snapshots in this repository's history, after the send_file
-narrow patch (the order it is installed in).
+"""Tests for kept_files_patch.py's edits, on the hermes.7 snapshots in this repository's history, after the send_file ones,
+and a real turn on the installed forms after all four steps.
 
+What the tool does with files, known hashes, a full disk and --undo: ops/safe-patch/test_safe_patch.py.
 Run from the repository root (needs the git history):  python3 -I ops/kept-files-narrow/test_kept_files_patch.py
-KEPT_FILES_DIRS=<dir>[:<dir>] also runs every patch, in both orders, and a real turn on copies of installed adapters.
+SAFE_PATCH_DIRS=<dir>[:<dir>] also runs the turn on copies of installed adapters.
 """
-import hashlib
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -16,10 +15,11 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-PATCH = HERE / "kept_files_patch.py"
-SEND_FILE_PATCH = ROOT / "ops" / "send-file-narrow" / "send_file_patch.py"
-STRIP_PATCH = ROOT / "ops" / "strip-tools-changed" / "strip_tools_changed_patch.py"
-BROWSER_PATCH = ROOT / "ops" / "browser-first" / "browser_first_patch.py"
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(HERE), str(HERE.parent / "safe-patch")]
+import installed_forms as forms
+import kept_files_patch
+
 # The installed form that saves files inside the turn, reduced to the lines the patch looks for.
 FILE_PARTS_FORM = '''import agent_files
 
@@ -48,36 +48,17 @@ FILES = ("agent_files.py", "hermes_bridge.py", "bridge.py", "request_ledger.py")
 SNAPSHOTS = {"7b8deb6 line, hermes.7": "cbfbd11", "7b8deb6 line, hermes.7 + #53": "791ad1a", "579840c line, hermes.7": "1158a0b"}
 
 
-def show(commit: str, name: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{commit}:{name}"], check=True,
-                          capture_output=True, text=True).stdout
-
-
-def run(script: pathlib.Path, directory: pathlib.Path, *extra: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-I", str(script), str(directory), *extra],
-                          capture_output=True, text=True, timeout=60)
-
-
 class KeptFilesPatchTests(unittest.TestCase):
-    def snapshot(self, commit: str, send_file: bool = True) -> pathlib.Path:
-        tmp = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for name in FILES:
-            (tmp / name).write_text(show(commit, name))
-        if send_file:
-            self.assertEqual(run(SEND_FILE_PATCH, tmp).returncode, 0)
+    def snapshot(self, commit: str) -> pathlib.Path:
+        tmp = forms.put(pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())), {n: forms.show(commit, n) for n in FILES})
+        forms.edit("send-file", tmp)
         return tmp
 
-    def test_applies_after_send_file_on_each_line_and_runs_again_as_a_no_op(self):
+    def test_applies_after_send_file_on_each_line(self):
         for label, commit in SNAPSHOTS.items():
             with self.subTest(label):
                 d = self.snapshot(commit)
-                before = {n: (d / n).read_bytes() for n in FILES}
-                check = run(PATCH, d, "--check")
-                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-                self.assertEqual({n: (d / n).read_bytes() for n in FILES}, before, "--check wrote files")
-                self.assertFalse((d / "kept_files.py").exists())
-                done = run(PATCH, d)
-                self.assertEqual(done.returncode, 0, done.stdout)
+                forms.edit("kept-files", d)
                 self.assertEqual((d / "kept_files.py").read_bytes(), (HERE / "kept_files.py").read_bytes())
                 self.assertEqual((d / "agent_files.py").read_bytes(), (HERE / "agent_files.kept.py").read_bytes())
                 hb = (d / "hermes_bridge.py").read_text()
@@ -86,14 +67,8 @@ class KeptFilesPatchTests(unittest.TestCase):
                 self.assertIn("25 MB each and 32 MB in all", hb)
                 self.assertNotIn("8 MB each and 24 MB in all", hb)
                 compile(hb, "hermes_bridge.py", "exec")
-                again = run(PATCH, d)
-                self.assertEqual((again.returncode, again.stdout.strip()), (0, "already patched"))
-                self.assertEqual((d / "hermes_bridge.py").read_text(), hb)
 
     def patch_text(self, text: str) -> str:
-        sys.path.insert(0, str(HERE))
-        self.addCleanup(sys.path.remove, str(HERE))
-        import kept_files_patch
         return kept_files_patch.patch_hermes_bridge(text)
 
     def test_the_form_that_saves_files_inside_the_turn(self):
@@ -114,21 +89,16 @@ class KeptFilesPatchTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "no known way|kept-file fetch"):
                 self.patch_text(bad)
 
-    @unittest.skipUnless(os.environ.get("KEPT_FILES_DIRS"), "KEPT_FILES_DIRS not set")
-    def test_copies_of_installed_adapters(self):
-        for source in os.environ["KEPT_FILES_DIRS"].split(":"):
-            with self.subTest(source):
-                results = []
-                for order in ((STRIP_PATCH, SEND_FILE_PATCH, PATCH, BROWSER_PATCH),
-                              (STRIP_PATCH, SEND_FILE_PATCH, BROWSER_PATCH, PATCH)):
-                    d = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())) / "app"
-                    shutil.copytree(source, d, ignore=shutil.ignore_patterns("*.bak*", "__pycache__"))
-                    for script in order:
-                        done = run(script, d)
-                        self.assertEqual(done.returncode, 0, f"{script.name}: {done.stdout}")
-                    results.append({p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in d.iterdir() if p.is_file()})
-                    self.check_turns(d)
-                self.assertEqual(results[0], results[1], "either order gives the same files")
+    def test_a_turn_on_every_installed_form(self):
+        for name, (content, steps) in forms.forms().items():
+            if "kept-files" in steps:
+                with self.subTest(name):
+                    d = forms.put(pathlib.Path(self.enterContext(tempfile.TemporaryDirectory())), content)
+                    for step in steps:
+                        done = forms.tool(step, d)
+                        self.assertEqual(done.returncode, 0, f"{step}: {done.stdout}")
+                        if step in ("kept-files", "browser-first"):
+                            self.check_turns(d)
 
     def check_turns(self, d: pathlib.Path) -> None:
         home = self.enterContext(tempfile.TemporaryDirectory())
@@ -162,27 +132,24 @@ class KeptFilesPatchTests(unittest.TestCase):
         self.assertIn("SEND_FILE_MAX_BYTES = 25 * 1024 * 1024", new)
         self.assertIn("SEND_FILE_MAX_TOTAL = 32 * 1024 * 1024", new)
 
-    def test_refuses_without_send_file_and_writes_nothing(self):
-        d = self.snapshot("1158a0b", send_file=False)
-        before = {n: (d / n).read_bytes() for n in FILES}
-        result = run(PATCH, d)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("apply send_file first", result.stdout)
-        self.assertEqual({n: (d / n).read_bytes() for n in FILES}, before)
-        self.assertFalse((d / "kept_files.py").exists())
+    def test_refuses_without_send_file_and_a_changed_anchor(self):
+        with self.assertRaisesRegex(kept_files_patch.Refused, "send_file narrow patch not applied"):
+            self.patch_text(forms.show("1158a0b", "hermes_bridge.py").decode())
+        hb = (self.snapshot("1158a0b") / "hermes_bridge.py").read_text()
+        with self.assertRaisesRegex(kept_files_patch.Refused, "anchor found 0 times"):
+            self.patch_text(hb.replace("        prompt = text\n", "        prompt = text  # changed\n", 1))
 
-    def test_refuses_a_changed_anchor_and_a_foreign_kept_files(self):
-        d = self.snapshot("1158a0b")
-        hb = (d / "hermes_bridge.py").read_text()
-        (d / "hermes_bridge.py").write_text(hb.replace("        prompt = text\n", "        prompt = text  # changed\n", 1))
-        result = run(PATCH, d)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("anchor found 0 times", result.stdout)
-        (d / "hermes_bridge.py").write_text(hb)
-        (d / "kept_files.py").write_text("# something else\n")
-        result = run(PATCH, d)
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("already there", result.stdout)
+    def test_a_foreign_kept_files_is_refused_and_stays(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = forms.put(pathlib.Path(tmp), forms.installed("579840c"))
+            for step in ("strip", "send-file"):
+                self.assertEqual(forms.tool(step, d).returncode, 0)
+            (d / "kept_files.py").write_text("# something else\n")
+            before = {p.name: p.read_bytes() for p in d.iterdir()}
+            result = forms.tool("kept-files", d)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("not a version this was made for: kept_files.py", result.stdout)
+            self.assertEqual({p.name: p.read_bytes() for p in d.iterdir()}, before)
 
 
 if __name__ == "__main__":

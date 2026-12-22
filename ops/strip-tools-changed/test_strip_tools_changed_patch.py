@@ -1,7 +1,8 @@
-"""Tests for strip_tools_changed_patch.py, on every strip line in this repository's history.
+"""Tests for strip_tools_changed_patch.py's edits, on every strip line in this repository's history.
 
-For each installed strip (the #119-#125 merges), the patch must produce exactly the reviewed bridge.py of the
-matching fix/strip-tools-changed-* head (tools-changed block and the real date note), refuse a second run, and refuse a file without the anchor.
+For each installed strip (the #119-#125 merges), they must give exactly the reviewed bridge.py of the matching
+fix/strip-tools-changed-* head (tools-changed block and the real date note), change nothing a second time, and refuse a file
+without the anchor. What the tool does with files, known hashes, a full disk and --undo: ops/safe-patch/test_safe_patch.py.
 Run from the repository root (needs the git history):  python3 -I ops/strip-tools-changed/test_strip_tools_changed_patch.py
 """
 import pathlib
@@ -11,8 +12,12 @@ import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-PATCH = HERE / "strip_tools_changed_patch.py"
+sys.dont_write_bytecode = True
+sys.path[:0] = [str(HERE), str(HERE.parent / "safe-patch")]
+import installed_forms as forms
+import safe_patch
+import strip_tools_changed_patch as strip
+
 # (installed strip commit, the reviewed fix commit on that line)
 LINES = {
     "Hermes adapters, 7b8deb6 line (#119)": ("37e9d39", "72ec3d8"),
@@ -24,37 +29,33 @@ LINES = {
 }
 
 
-def show(commit: str, name: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), "show", f"{commit}:{name}"], check=True,
-                          capture_output=True, text=True).stdout
-
-
-def run(directory: pathlib.Path, *extra: str) -> subprocess.CompletedProcess:
-    return subprocess.run([sys.executable, "-I", str(PATCH), str(directory), *extra], capture_output=True, text=True)
+def show(commit: str) -> str:
+    return forms.show(commit, "bridge.py").decode()
 
 
 class StripToolsChangedPatchTests(unittest.TestCase):
     def test_each_line_becomes_the_reviewed_code(self):
         for label, (installed, reviewed) in LINES.items():
-            with self.subTest(label), tempfile.TemporaryDirectory(dir=HERE) as tmp:
-                d = pathlib.Path(tmp)
-                (d / "bridge.py").write_text(show(installed, "bridge.py"))
-                check = run(d, "--check")
-                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
-                self.assertEqual((d / "bridge.py").read_text(), show(installed, "bridge.py"))  # --check writes nothing
-                done = run(d)
-                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-                self.assertEqual((d / "bridge.py").read_text(), show(reviewed, "bridge.py"))
-                self.assertEqual(run(d).returncode, 1)               # a second run refuses
-                self.assertEqual(run(d, "--check").returncode, 0)    # --check reports "already"
+            with self.subTest(label):
+                done = strip.make("bridge.py", show(installed).encode()).decode()
+                self.assertEqual(done, show(reviewed))
+                self.assertEqual(strip.edit(done), done)             # a second time changes nothing
+
+    def test_the_installed_adapters_get_the_same_code(self):
+        """Their bridge.py isn't a commit. The strip in it, after the patch, is the reviewed one word for word."""
+        part = lambda t: t[t.index("OPENBOT_INJECTED_TAGS = "):t.index("\n\n\n", t.index("def with_date_hint("))]
+        for line, reviewed in (("7b8deb6", "72ec3d8"), ("579840c", "892ffe3")):
+            self.assertEqual(part(strip.edit(forms.installed(line)["bridge.py"].decode())), part(show(reviewed)))
 
     def test_missing_anchor_refuses_and_writes_nothing(self):
-        with tempfile.TemporaryDirectory(dir=HERE) as tmp:
-            d = pathlib.Path(tmp)
-            text = show("a20d867", "bridge.py").replace("def _openbot_block(inner: str) -> bool:", "def _other(inner):")
-            (d / "bridge.py").write_text(text)
-            self.assertEqual(run(d).returncode, 1)
-            self.assertEqual((d / "bridge.py").read_text(), text)
+        text = show("a20d867").replace("def _openbot_block(inner: str) -> bool:", "def _other(inner):")
+        with self.assertRaisesRegex(safe_patch.Refused, "found 0 times"):
+            strip.edit(text)
+        with tempfile.TemporaryDirectory() as tmp:                   # a gateway that no patch tool is for
+            (pathlib.Path(tmp) / "bridge.py").write_text(show("a20d867"))
+            done = subprocess.run([sys.executable, "-I", str(HERE / "strip_tools_changed_patch.py"), tmp], capture_output=True, text=True)
+            self.assertEqual((done.returncode, [p.name for p in pathlib.Path(tmp).iterdir()]), (1, ["bridge.py"]))
+            self.assertIn("not a version this was made for: bridge.py", done.stdout)
 
 
 if __name__ == "__main__":

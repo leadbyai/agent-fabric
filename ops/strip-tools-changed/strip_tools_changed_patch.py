@@ -12,12 +12,16 @@ hour, then optionally the clock-tool line, <your_skills>, <run_mode>, <routine_c
 exactly that shape at the very end; the clock line and skills go, a routine's run mode and checklist stay, and the
 date becomes the "(Sent ...)" hint. Each edit is applied only if it is not there yet.
 
-Usage: strip_tools_changed_patch.py <dir holding bridge.py> [--check]
-Exit 0 on success (or "already" with --check), 1 on any missing/doubled anchor (nothing written).
+Usage: python3 -I strip_tools_changed_patch.py <adapter dir> [--check | --undo]
+The first of the four steps for an installed Hermes adapter (ops/safe-patch/README.md): only known files, whole or not at
+all, a real copy of the old one beside it. Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage.
 """
-import hashlib
 import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "safe-patch"))
+import safe_patch
 
 OLD = '''def _openbot_block(inner: str) -> bool:
     match = _FIRST_TAG.match(inner)
@@ -47,27 +51,19 @@ EDITS = [(OLD, NEW), (DATE_OLD_RE, DATE_NEW_RE), (DATE_OLD_USE, DATE_NEW_USE)]
 MARKS = ("OPENBOT_TOOLS_CHANGED = (", "_NOTE_HEAD = ", "_strip_date_note(rest)")
 
 
-def main(argv):
-    if len(argv) < 2:
-        print(__doc__); return 2
-    path, check = Path(argv[1]) / "bridge.py", "--check" in argv[2:]
-    src = out = path.read_text()
-    todo = 0
+def edit(text: str) -> str:
     for (old, new), mark in zip(EDITS, MARKS):
-        if mark in out:
+        if mark in text:
             continue
-        if out.count(old) != 1:
-            print(f"{path}: STOP: an anchor was found {out.count(old)} times (expected 1)"); return 1
-        out, todo = out.replace(old, new), todo + 1
-    if not todo:
-        print(f"{path}: already patched"); return 0 if check else 1
-    compile(out, str(path), "exec")
-    before, after = (hashlib.sha256(x.encode()).hexdigest()[:8] for x in (src, out))
-    if check:
-        print(f"{path}: ok {before} -> {after} ({todo} edit(s))"); return 0
-    path.write_text(out)
-    print(f"{path}: patched {before} -> {after} ({todo} edit(s))"); return 0
+        if text.count(old) != 1:
+            raise safe_patch.Refused(f"bridge.py: an anchor was found {text.count(old)} times (expected 1)")
+        text = text.replace(old, new)
+    return text
+
+
+def make(name: str, old: bytes | None) -> bytes:
+    return edit(old.decode()).encode()
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    sys.exit(safe_patch.main(sys.argv, "strip", make, __doc__))

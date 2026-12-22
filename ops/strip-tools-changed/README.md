@@ -43,12 +43,12 @@ kept, counts-only log. No-op on OpenBot 1.0.2.
 | Claude SDK bridge 0.2.6 (send_file) | `fix/strip-tools-changed-sdk-sendfile-f9dd3b8` | the 0.2.6 send_file branch (#128) |
 
 **Installed Hermes adapters** run patched snapshots, so this folder carries an exact-text patch:
-`strip_tools_changed_patch.py <adapter dir> [--check]` edits only `_openbot_block` and the date-note rule in `bridge.py`
-(each edit only if it is not there yet). It refuses on a
-missing or doubled anchor and writes nothing; `--check` writes nothing; a second run refuses ("already patched").
-`test_strip_tools_changed_patch.py` proves that, on each strip line in history, the patch produces exactly the
-reviewed `bridge.py` of that line's fix commit.
+`strip_tools_changed_patch.py <adapter dir> [--check | --undo]` edits only `_openbot_block` and the date-note rule in
+`bridge.py`. It takes only the known installed files and is the first of four steps: `ops/safe-patch/README.md` says how
+it writes, how `--undo` works, and which hashes stand after it. The Herdr gateways and the SDK bridge get the change with a
+whole new version instead, and this tool refuses them.
+`test_strip_tools_changed_patch.py` proves that, on each strip line in history, the edits produce exactly the
+reviewed `bridge.py` of that line's fix commit, and that the installed adapters get the same strip code.
 
-**With send_file.** The patch touches only the strip function, and `ops/send-file-narrow/send_file_patch.py` touches
-other anchors; applied in either order to copies of installed adapters they give byte-identical files. So a line that
-gets both in one window can take the strip edit without a restart and then the send_file install, which restarts once.
+**With send_file.** Neither restarts anything. A line that gets both in one window takes this step first, then
+`ops/send-file-narrow/send_file_patch.py`, and then one restart.

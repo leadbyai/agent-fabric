@@ -6,7 +6,8 @@ the 579840c line) are dual mode, but no live adapter has them: the hosts run her
 (25 MiB uploads, first-turn strip), and the base-branch heads also carry client keys (#83–#99), which need their
 own go. This folder applies **only** the send_file change to what is installed.
 
-**What it changes** (`send_file_patch.py <adapter dir> [--check]`):
+**What it changes** (`send_file_patch.py <adapter dir> [--check | --undo]`, the second of four steps, after
+`ops/strip-tools-changed`):
 
 | File | Change |
 |---|---|
@@ -17,10 +18,13 @@ own go. This folder applies **only** the send_file change to what is installed.
 **Not included:** the over-limit "too many files" chat answer and the body-read hardening (#59/#64–#78). A body
 over 192 MiB still gets a 413, as a 64 MiB one does today.
 
-**Safety:** exact text only; any missing or doubled anchor refuses with exit 1 and writes nothing. `--check` writes
-nothing. The bundled `agent_files.send_file.py` is sha-checked before use. A second run refuses ("already").
+**Safety:** exact text only; any missing or doubled anchor refuses with exit 1 and writes nothing. Files are written by
+`ops/safe-patch`: only known files in and out, whole or not at all, a real copy of each old one, `--undo`.
 
 ## Evidence (12-22)
+
+The hashes in this table are from before the order was fixed: `bridge.py` without the `strip` step. With it, `bridge.py`
+becomes `2079483f` (579840c line) or `dc6d7cc8` (7b8deb6 line); see `ops/safe-patch/README.md`.
 
 **Applies to every live line** (read-only copies of the installed files, `--check`):
 
@@ -55,8 +59,7 @@ NEXT_1_2_3.md, `next-1-2-14-hermes-send-file.png`); the 1.3.1 server still defin
 
 ## Install
 
-One installed line at a time, each with its own approval, by the operator's installer (dry run by default; a
-backup beside each file; an in-flight guard; restarts only that line's adapter unit; an offline check of the
-installed modules; a rollback line printed).
+One installed line at a time, each with its own approval, by the operator's installer (dry run by default; an in-flight
+guard; restarts only that line's adapter unit; an offline check of the installed modules; a rollback line printed).
 
 Run the tests from the repository root: `python3 -I ops/send-file-narrow/test_send_file_patch.py`.
