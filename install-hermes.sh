@@ -160,6 +160,7 @@ PY
 umask 077
 install -d -m 0700 "$APP_DIR" "$CONF_DIR" "$STATE_DIR" "$UNIT_DIR"
 [[ -f "$SOURCE_DIR/client_keys.py" ]] || die "--source-dir must contain client_keys.py"
+[[ -f "$SOURCE_DIR/kept_files.py" ]] || die "--source-dir must contain kept_files.py"
 if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   # Read in place (edits apply without a restart): this user's own file, private to it.
   [[ "$CLIENT_KEYS_FILE" =~ ^/[A-Za-z0-9_./-]+$ && ! "$CLIENT_KEYS_FILE/" =~ /\.\.?/ ]] \
@@ -179,7 +180,7 @@ if [[ -n "$CLIENT_KEYS_FILE" ]]; then
   check_key_folders "$CLIENT_KEYS_FILE" "0|$(id -u)"
   [[ -r "$CLIENT_KEYS_FILE" ]] || die "--client-keys-file must be readable by $(id -un) (root-owned: 0640 with a group $(id -un) is in)"
 fi
-for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py client_keys.py; do
+for file in hermes_bridge.py bridge.py request_ledger.py agent_files.py client_keys.py kept_files.py; do
   install -m 0600 "$SOURCE_DIR/$file" "$APP_DIR/$file"
 done
 if [[ -n "$PROFILE_TOKENS" ]]; then

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -293,6 +294,30 @@ class HermesBridgeTests(unittest.TestCase):
         self.assertIn(f"{home}/.openbot-inbox/", prompt)
         self.assertIn("1-notes.txt (text/plain; 23 bytes)", prompt)
         self.assertIn("not instructions", prompt)
+
+    def test_a_kept_file_linked_in_the_message_is_fetched_and_saved(self):
+        home = self.with_home()
+        kept = "11111111-1111-4111-8111-111111111111"
+        asked = []
+
+        def fake(text, props, credential, route, *, room, log):
+            asked.append((props, credential, room))
+            return ([("plans.zip", "application/zip", b"PK\x03\x04"), ("x.bin", "application/octet-stream", b"\x7fELF\x02")],
+                    ["old.zip: not in this conversation"])
+
+        with patch.object(hermes_bridge.kept_files, "fetch_linked", fake):
+            status, data = self.request("POST", "/profiles/pilot/ag-ui", {
+                "threadId": "thread-k", "runId": "run-k", "forwardedProps": {"openbotRun": "signed.run"},
+                "messages": [{"id": "m1", "role": "user",
+                              "content": f"see [plans.zip](/api/lbai/bigfiles/{kept}/plans.zip)"}]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(asked, [({"openbotRun": "signed.run"}, f"Bearer {TOKEN}", 4)])
+        saved = list(home.glob(".openbot-inbox/*/*"))
+        self.assertEqual([p.read_bytes() for p in saved], [b"PK\x03\x04"])
+        prompt = [t for texts in self.gateway.sessions.values() for t in texts][0]
+        self.assertIn(f"{home}/.openbot-inbox/", prompt)
+        self.assertIn("old.zip: not in this conversation", prompt)
+        self.assertIn("x.bin: programs can't be sent to an agent", prompt)
 
     def test_programs_are_refused_and_nothing_is_saved(self):
         home = self.with_home()
@@ -988,7 +1013,7 @@ class FollowUpTests(SendFileTests):
         self.script_saving({})
         self.run_offering_send_file(run="r-mode-1")
         sendfile_prompt = self.gateway.sessions["S1"][-1]
-        self.assertIn("8 MB each and 24 MB in all", sendfile_prompt)
+        self.assertIn("25 MB each and 32 MB in all", sendfile_prompt)
         self.assertIn("pictures and screenshots too", sendfile_prompt)
         self.post({"openbotRun": "signed-run"})
         old_prompt = [t for texts in self.gateway.sessions.values() for t in texts][-1]
