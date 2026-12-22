@@ -317,10 +317,12 @@ def refuse(lines: list, step: int, now: dict) -> None:
         for i in steps_of(line):
             if stands(line, i, now):
                 raise Refused(f"this is a {line['line']} after \"{STEPS[i]}\": the order is {', '.join(STEPS[j] for j in steps_of(line) if j)}")
-    known = lambda n: any(now[n] in at(line, i, n) for line in lines if n in line["files"] for i in steps_of(line))
-    odd = [f"{n} {now[n][:12]}" for n in now if now[n] and not known(n)]
-    raise Refused(f"not a version this was made for: {', '.join(odd)}" if odd else "these files don't belong together: "
-                  + ", ".join(f"{n} {short(now[n], 'missing')}" for n in now))
+    # Only the files of the line it comes nearest to are named: what another line counts on may mean nothing here.
+    fits = lambda line, n: any(stands(line, i, now, [n]) for i in steps_of(line))
+    near = max(lines, key=lambda line: sum(1 if fits(line, n) else -1 for n in line["files"]))
+    odd = [n for n in near["files"] if not any(fits(line, n) for line in lines if n in line["files"])]
+    raise Refused(("not a version this was made for: " if odd else "these files don't belong together: ")
+                  + ", ".join(f"{n} {short(now[n], 'missing')}" for n in odd or near["files"]))
 
 
 def patch(folder: Path, step: int, make, check: bool) -> str:

@@ -250,6 +250,7 @@ class TheTool(unittest.TestCase):
         r = run(d, *extra)
         self.assertEqual((r.returncode, everything(d)), (1, was), r.stdout + r.stderr)
         self.assertIn(why, r.stdout)
+        return r.stdout
 
     def test_every_form_becomes_this_exact_code_once_and_comes_back(self):
         self.assertEqual(set(LINES), set(KNOWN))
@@ -289,7 +290,8 @@ class TheTool(unittest.TestCase):
             for other in (good + "\n", good.replace("\n", "\r\n"), good[:-1], ""):                  # each edit's passage may still be there, once
                 (d / name).write_bytes(other.encode())
                 for extra in ((), ("--check",), ("--undo",)): self.refused(d, *extra, why=name)
-            (d / name).unlink(); self.refused(d, why=name)
+            (d / name).unlink()
+            self.assertEqual(self.refused(d), f"refused, every file is as it was: not a version this was made for: {name} missing\n")   # and no other file is blamed
             (d / name).write_text(good)
 
 
