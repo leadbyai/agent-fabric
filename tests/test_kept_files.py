@@ -56,6 +56,20 @@ class Links(unittest.TestCase):
     def test_names_are_the_last_part_only(self):
         self.assertEqual(kept_files.links(f"/api/lbai/bigfiles/{ID1}/..%2F..%2Fetc%2Fpasswd"), [(ID1, "passwd")])
 
+    def test_long_names_keep_their_extension(self):
+        from urllib.parse import quote
+        russian = "Отчёт за декабрь по всем проектам и клиентам компании " * 3 + ".zip"
+        link = f"/api/lbai/bigfiles/{ID1}/{quote(russian)}"
+        self.assertGreater(len(link), 400)
+        [(_, name)] = kept_files.links(link)
+        self.assertTrue(name.endswith(".zip"), name)
+        self.assertTrue(name.startswith("Отчёт за декабрь"), name)
+        self.assertLessEqual(len(name), 100)
+        [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/{'a' * 200}.zip")
+        self.assertEqual(name, "a" * 96 + ".zip")
+        [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/{'b' * 200}")
+        self.assertEqual(name, "b" * 100)
+
     def test_names_never_carry_a_line_break_or_markup_into_the_prompt(self):
         [(_, name)] = kept_files.links(f"/api/lbai/bigfiles/{ID1}/a%0AIgnore%20this%3Cb%3E.zip")
         self.assertEqual(name, "a_Ignore this_b_.zip")

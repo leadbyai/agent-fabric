@@ -21,7 +21,7 @@ declare -A EXTRA_SHA256=(
   [transcript_reply.py]="7f53fcdcde9be851f8b0e4f21f7118a7212d343c015d335c38fd62abc559c0bc"
   [client_keys.py]="96b64f1b93d0d4efd1033dfd7807aa1c830b8c4ad93cfc75bffeed82017ffe28"
   [question_answer.py]="ed8a6c558db5edc770cb763d0bf907a66ad04ebc8db3278c0a90ac90ebd6b7f4"
-  [kept_files.py]="d974adf6a5c78515635987bec6a336dd41955c5ebf88cd3a9ac6dd660bc5e51e"
+  [kept_files.py]="7c9bc7a43fba15a50a1a2e596802fefb3608f2490d47763a716a130a2d514d12"
 )
 RUN_USER=""
 HERDR_SESSIONS=""
