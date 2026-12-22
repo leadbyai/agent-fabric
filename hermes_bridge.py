@@ -38,6 +38,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import agent_files
+import kept_files
 import bridge
 try:
     import client_keys  # named keys for apps other than OpenBot (docs/client-keys.md)
@@ -107,10 +108,10 @@ def files_url_ok(value: str) -> bool:
 
 def reply_files_prompt(outbox: Path, *, send_file: bool = False) -> str:
     """Tells the agent how to hand the person a file. Only this folder is read; paths in the reply are not.
-    The limits depend on the server: OpenBot 1.2+ (send_file) takes 4 pictures and 4 other files, 8 MB
-    each and 24 MB per reply; 1.0.x takes 4 files of 25 MB each. On a send_file server this folder is
+    The limits depend on the server: OpenBot 1.2+ (send_file) takes 4 pictures and 4 other files, 25 MB
+    each and 32 MB per reply (the LeadByAI companion keeps what 1.3.x refuses); 1.0.x takes 4 files of 25 MB each. On a send_file server this folder is
     also where pictures and screenshots go (the media_root folder is not offered there)."""
-    limits = ("up to 4 pictures and 4 other files, 8 MB each and 24 MB in all" if send_file
+    limits = ("up to 4 pictures and 4 other files, 25 MB each and 32 MB in all" if send_file
               else "up to 4 files of 25 MB each")
     # Pictures and screenshots are mentioned only on a send_file server: on 1.0.x a profile with media_root
     # has its own screenshot folder and instruction, and two would confuse the agent.
@@ -749,6 +750,20 @@ class HermesHandler(bridge.Handler):
                                  f"Request {key} is already {previous['state']}. No duplicate prompt sent."})
             return
         prompt = text
+        if self.client is None:
+            # Files the LeadByAI companion keeps for the person (OpenBot 1.3.x refuses them), linked in the
+            # message: fetched for this run, in its own conversation only (kept_files.py), then saved like
+            # any attached file. Programs are refused as above.
+            kept, kept_notes = kept_files.fetch_linked(
+                text, body.get("forwardedProps"), self.headers.get("Authorization", ""),
+                kept_files.files_route(self.config.get("files_url")),
+                room=bridge.MAX_FILES - len(attachments), log=self.log_message)
+            for item in kept:
+                if is_program_bytes(item[2]):
+                    kept_notes.append(f"{item[0]}: programs can't be sent to an agent")
+                else:
+                    files.append(item)
+            prompt += kept_files.note_text(kept_notes)
         if files:
             try:
                 saved = save_files(files, stable_id("files", endpoint.profile_id, session_thread, run_id, length=24),

@@ -226,12 +226,14 @@ def deliver_files(reply: str, outbox: Path, *, url: str | None, credential: str 
 # ---------------------------------------------------------------------------------------------------
 
 SEND_FILE = "send_file"
-# What one reply hands back with send_file: up to 4 pictures and 4 other files, 8 MB each (OpenBot's own
-# limit for pictures and PDFs), 24 MB in all. The arguments ride along in later turns' bodies.
+# What one reply hands back with send_file: up to 4 pictures and 4 other files, 25 MB each, 32 MB in all
+# (as before 1.2). OpenBot 1.3.x itself keeps only 8 MB (pictures, PDF, Office) and refuses zip, audio and
+# video: in front of it, the LeadByAI companion keeps any such file and the reply carries a link instead
+# (openbot-custom docs/BIG_FILES_1_3.md), so OpenBot never sees that call or replays its arguments.
 SEND_FILE_MAX_IMAGES = 4
 SEND_FILE_MAX_OTHER = 4
-SEND_FILE_MAX_BYTES = 8 * 1024 * 1024
-SEND_FILE_MAX_TOTAL = 24 * 1024 * 1024
+SEND_FILE_MAX_BYTES = 25 * 1024 * 1024
+SEND_FILE_MAX_TOTAL = 32 * 1024 * 1024
 
 
 def offers_send_file(body: dict) -> bool:
@@ -363,9 +365,9 @@ def collect_for_send_file(reply: str, outbox: Path, *, log: Callable[[str], None
             try:
                 data = read_safely(outbox_fd, name)
                 if len(data) > SEND_FILE_MAX_BYTES:
-                    raise ValueError("larger than 8 MB")
+                    raise ValueError("larger than 25 MB")
                 if total + len(data) > SEND_FILE_MAX_TOTAL:
-                    raise ValueError("the reply's files would pass 24 MB")
+                    raise ValueError("the reply's files would pass 32 MB")
             except (OSError, ValueError) as error:
                 notes.append(f"{name}: {error}")
                 log(f"agent file refused name={json.dumps(name)} reason={error}")
