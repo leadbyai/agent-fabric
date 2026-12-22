@@ -530,6 +530,445 @@ sys.exit(1)
         self.assertIn("never one that belongs to an agent's own setup", prompt)
         self.assertNotIn("Never put credentials", prompt)
 
+    # ---------------------------------------------------------------- OpenBot 1.2+: send_file (dual mode)
+    SEND_FILE_TOOL = {"name": "send_file", "description": "Send a file", "parameters": {"type": "object"}}
+
+    def herdr_log(self):
+        """Every Herdr command from here on, to prove what reached (or never reached) the pane."""
+        log = []
+        original = self.bridge.command
+
+        def logged(*args, **kwargs):
+            log.append(args[:2])
+            return original(*args, **kwargs)
+        self.bridge.command = logged
+        self.addCleanup(setattr, self.bridge, "command", original)
+        return log
+
+    @staticmethod
+    def sse_events(body):
+        return [json.loads(line[5:]) for line in body.splitlines() if line.startswith("data:")]
+
+    def test_send_file_offered_files_and_pictures_go_back_as_its_tool_calls(self):
+        sent = []
+        message = self.message("Make the narration")
+        message["forwardedProps"] = {"openbotRun": "signed-run"}
+        message["tools"] = [self.SEND_FILE_TOOL]
+        with patch.object(self.bridge.agent_files, "upload", lambda *a, **k: sent.append(a) or {}):
+            status, body = self.request("POST", "/ag-ui", message)
+        self.assertEqual(status, 200)
+        self.assertEqual(sent, [], "no upload to the 1.0.x file route")
+        events = self.sse_events(body)
+        types = [e["type"] for e in events]
+        args = [json.loads(e["delta"]) for e in events if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual([a["name"] for a in args], ["narration.mp3"], ".env is never sent")
+        self.assertEqual(len(base64.b64decode(args[0]["content"])), 4099)
+        self.assertTrue(all(e["toolCallName"] == "send_file" for e in events if e["type"] == "TOOL_CALL_START"))
+        self.assertLess(types.index("TEXT_MESSAGE_END"), types.index("TOOL_CALL_START"))
+        self.assertLess(types.index("TOOL_CALL_END"), types.index("RUN_FINISHED"))
+        self.assertNotIn("/api/attachments/", body)
+
+        status, body = self.request("POST", "/ag-ui", {**self.message("Create a screenshot"),
+                                                       "tools": [self.SEND_FILE_TOOL]})
+        events = self.sse_events(body)
+        names = [json.loads(e["delta"])["name"] for e in events if e["type"] == "TOOL_CALL_ARGS"]
+        self.assertEqual(names, ["screen.png"], "a picture goes back as a file, not an inline data URI")
+        self.assertNotIn("data:image/png;base64,", "".join(
+            e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT"))
+
+    def test_without_send_file_in_tools_the_old_paths_are_kept(self):
+        status, body = self.request("POST", "/ag-ui", self.message("Create a screenshot"))
+        self.assertIn("data:image/png;base64,", body)
+        self.assertNotIn("TOOL_CALL", body)
+
+    def continuation(self, results, run="run-cont"):
+        calls = [{"id": f"call_{i}", "type": "function", "function": {"name": "send_file", "arguments": "{}"}}
+                 for i in range(len(results))]
+        return {"threadId": "thread-1", "runId": run, "tools": [self.SEND_FILE_TOOL],
+                "forwardedProps": {"openbotRun": "signed-run-2"},
+                "messages": [{"id": "m1", "role": "user", "content": "Make the narration"},
+                             {"id": "a1", "role": "assistant", "content": "Narration is ready.", "toolCalls": calls}]
+                + [{"id": f"t{i}", "role": "tool", "toolCallId": f"call_{i}", "content": json.dumps(r)}
+                   for i, r in enumerate(results)]}
+
+    def test_the_send_file_continuation_never_reaches_the_pane(self):
+        log = self.herdr_log()
+        prompts_before = len(self.prompts)
+        ok = {"ok": True, "file": {"attachmentId": "a" * 36, "name": "narration.mp3", "mimeType": "audio/mpeg"}}
+        for path in ("/ag-ui", "/sessions/Main/agents/w3:p1/ag-ui"):
+            with self.subTest(path=path):
+                status, body = self.request("POST", path, self.continuation([ok]))
+                self.assertEqual(status, 200)
+                self.assertEqual([e["type"] for e in self.sse_events(body)], ["RUN_STARTED", "RUN_FINISHED"])
+        self.assertEqual(len(self.prompts), prompts_before, "nothing typed into any pane")
+        self.assertNotIn(("agent", "prompt"), log)
+        self.assertNotIn(("agent", "read"), log, "the pane is not even read")
+        self.assertFalse(any(call[0] in ("pane", "keys", "send") for call in log), log)
+
+    def test_a_refused_file_is_said_in_the_continuation_still_without_the_pane(self):
+        log = self.herdr_log()
+        status, body = self.request("POST", "/ag-ui", self.continuation(
+            [{"ok": True}, {"ok": False, "name": "tool.exe", "error": "tool.exe can't be sent."}]))
+        self.assertEqual(status, 200)
+        self.assertIn("tool.exe can't be sent.", body)
+        self.assertNotIn(("agent", "prompt"), log)
+
+    def test_a_person_message_after_the_results_is_an_ordinary_run(self):
+        body = self.continuation([{"ok": True}])
+        body["messages"].append({"id": "m2", "role": "user", "content": "and another thing"})
+        prompts_before = len(self.prompts)
+        status, _ = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.prompts), prompts_before + 1)
+
+    # ---- review fixes (S1-S6) --------------------------------------------------------------------
+    FIXTURES = Path(__file__).resolve().parent / "fixtures" / "openbot-1.2.14"
+
+    def fixture(self, name):
+        return json.loads((self.FIXTURES / f"{name}.json").read_text())["body"]
+
+    def test_real_1_2_14_continuations_never_reach_the_pane_and_the_next_turn_does(self):
+        log = self.herdr_log()
+        prompts_before = len(self.prompts)
+        for name in ("continuation-1to1", "continuation-group"):
+            status, body = self.request("POST", "/ag-ui", self.fixture(name))
+            self.assertEqual(status, 200, name)
+            self.assertEqual([e["type"] for e in self.sse_events(body)], ["RUN_STARTED", "RUN_FINISHED"], name)
+        self.assertEqual(len(self.prompts), prompts_before)
+        self.assertNotIn(("agent", "prompt"), log)
+        self.assertIsNone(self.bridge.agent_files.send_file_continuation(self.fixture("next-turn-after-send-file")))
+
+    def test_a_trailing_system_note_still_never_reaches_the_pane(self):
+        log = self.herdr_log()
+        body = self.continuation([{"ok": True}])
+        body["messages"].append({"id": "s9", "role": "system", "content": "a note OpenBot added"})
+        prompts_before = len(self.prompts)
+        status, _ = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.prompts), prompts_before)
+        self.assertNotIn(("agent", "prompt"), log)
+
+    def test_the_continuation_is_answered_before_the_pane_is_looked_up(self):
+        log = self.herdr_log()
+        status, body = self.request("POST", "/sessions/Main/agents/w9:p9/ag-ui", self.continuation([{"ok": True}]))
+        self.assertEqual(status, 200, "a pane that has gone doesn't fail a stored file's bookkeeping")
+        self.assertEqual(log, [], "no Herdr command at all")
+
+    def test_a_reply_folder_error_keeps_the_reply_with_a_note(self):
+        def boom(*args, **kwargs):
+            raise FileNotFoundError("reply folder removed")
+        with patch.object(self.bridge.agent_files, "collect_for_send_file", boom):
+            status, body = self.request("POST", "/ag-ui", {**self.message("Make the narration"),
+                                                           "tools": [self.SEND_FILE_TOOL]})
+        self.assertEqual(status, 200)
+        events = self.sse_events(body)
+        self.assertEqual(events[-1]["type"], "RUN_FINISHED")
+        text = "".join(e.get("delta", "") for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+        self.assertIn("Narration is ready.", text)
+        self.assertIn("Not attached: the files could not be read.", text)
+
+    def test_a_missing_folder_is_said_by_collect_itself(self):
+        reply, files = self.bridge.agent_files.collect_for_send_file(
+            "Done.", Path(self.tmp.name) / "gone" / "box", log=lambda line: None)
+        self.assertEqual(files, [])
+        self.assertIn("Not attached: the files could not be read.", reply)
+
+    def test_screenshots_never_crowd_out_a_document_and_credentials_are_refused(self):
+        outbox = Path(self.tmp.name) / "demo" / ".openbot-outbox" / "LIMITS1"
+        outbox.mkdir(parents=True)
+        for i in range(6):
+            (outbox / f"openbot-browser-{i}.png").write_bytes(ONE_PIXEL_PNG)
+        (outbox / "report.pdf").write_bytes(b"%PDF-1.7 x")
+        for name, data in {"credentials": b"[default]", "config": b"x", "token.json": b"{}",
+                           "client_secret_1.json": b"{}", "k.ppk": b"x",
+                           "pgp.txt": b"-----BEGIN PGP PRIVATE KEY BLOCK-----\nx",
+                           "late.txt": b"a" * (70 * 1024) + b"-----BEGIN RSA PRIVATE KEY-----"}.items():
+            (outbox / name).write_bytes(data)
+        reply, files = self.bridge.agent_files.collect_for_send_file("Done.", outbox, log=lambda line: None)
+        names = [f.name for f in files]
+        self.assertEqual(names[0], "report.pdf")
+        self.assertEqual(len([n for n in names if n.endswith(".png")]), 4)
+        self.assertNotIn("credentials", names)
+        self.assertEqual(set(names) - {"report.pdf"}, {f"openbot-browser-{i}.png" for i in range(4)})
+        self.assertIn("late.txt: contains a private key", reply)
+
+    def test_the_refused_file_is_named_from_the_call(self):
+        body = self.continuation([{"ok": False, "error": "too big"}])
+        body["messages"][1]["toolCalls"][0]["function"]["arguments"] = json.dumps({"name": "deck.pptx", "content": "eA=="})
+        status, data = self.request("POST", "/ag-ui", body)
+        self.assertIn("deck.pptx: too big", data)
+
+    # ---- re-review follow-ups ------------------------------------------------------------------
+    def test_an_over_limit_body_is_answered_in_the_chat_before_the_pane(self):
+        log = self.herdr_log()
+        self.bridge.MAX_BODY = 4096
+        body = {"threadId": "t-big", "runId": "r-big", "messages": [{"id": "m1", "role": "user", "content": "x" * 10_000}]}
+        status, data = self.request("POST", "/ag-ui", body)
+        self.assertEqual(status, 200)
+        events = self.sse_events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-big", "runId": "r-big"})
+        self.assertIn("too many files", "".join(e.get("delta", "") for e in events))
+        self.assertEqual(log, [], "nothing reaches Herdr")
+
+    def test_history_tool_call_arguments_are_let_go(self):
+        body = json.loads((self.FIXTURES / "next-turn-after-send-file.json").read_text())["body"]
+        body["messages"][3]["toolCalls"][0]["function"]["arguments"] = json.dumps({"name": "big.pdf", "content": "A" * 5000})
+        freed = self.bridge.agent_files.blank_tool_call_arguments(body)
+        self.assertGreater(freed, 5000)
+        self.assertEqual(body["messages"][3]["toolCalls"][0]["function"]["arguments"], "")
+        status, data = self.request("POST", "/ag-ui", {**self.message("hello after files"), "tools": [self.SEND_FILE_TOOL]})
+        self.assertEqual(status, 200)
+
+    def test_the_prompt_states_the_limits_of_the_mode(self):
+        self.request("POST", "/ag-ui", {**self.message("Make the narration"), "tools": [self.SEND_FILE_TOOL]})
+        self.assertIn("8 MB each and 24 MB in all", self.prompts[-1][2])
+        self.request("POST", "/ag-ui", self.message("Make the narration"))
+        self.assertIn("25 MB each", self.prompts[-1][2])
+
+    def test_an_io_error_before_the_stream_starts_is_a_json_503(self):
+        def boom(*args, **kwargs):
+            raise PermissionError("could not start the stream")
+        with patch.object(self.bridge.Handler, "start_stream", boom):
+            status, data = self.request("POST", "/ag-ui", self.message("Create a screenshot"))
+        self.assertEqual(status, 503, data)
+        self.assertIn("could not be finished", json.loads(data)["error"])
+
+    # ---- round 3: drained body, ids from headers or top-level keys -------------------------------
+    def post_big_body(self, headers=None):
+        self.bridge.MAX_BODY = 100_000
+        # messages first and the ids at the end, over 64 KB, read by a client that sends the whole body.
+        raw = json.dumps({"messages": [{"id": "m1", "role": "user", "content": "x" * 300_000},
+                                       {"id": "m2", "role": "user", "content": '{"threadId": "nested-not-this"}'}],
+                          "threadId": "t-tail", "runId": "r-tail"}).encode()
+        con = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=20)
+        con.request("POST", "/ag-ui", body=raw, headers={"Content-Type": "application/json",
+                                                         "Authorization": "Bearer " + "Z" * 48, **(headers or {})})
+        response = con.getresponse()
+        status, payload = response.status, response.read().decode()
+        con.close()
+        return status, payload
+
+    def test_a_body_over_64k_with_ids_at_the_end_is_answered_and_readable(self):
+        log = self.herdr_log()
+        status, data = self.post_big_body()
+        self.assertEqual(status, 200)
+        events = self.sse_events(data)
+        self.assertEqual(events[0], {"type": "RUN_STARTED", "threadId": "t-tail", "runId": "r-tail"})
+        self.assertIn("too many files", "".join(e.get("delta", "") for e in events))
+        self.assertEqual(log, [])
+
+    def test_a_trickling_client_cannot_hold_the_drain_past_its_deadline(self):
+        import re as re_module
+        import socket as socket_module
+        import time as time_module
+        log = self.herdr_log()
+        self.bridge.MAX_BODY = 1000
+        self.bridge.DRAIN_SECONDS = 1.5
+        start = time_module.monotonic()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=20)
+        head = b'{"threadId":"t-slow","runId":"r-slow","messages":[{"role":"user","content":"' + b"x" * 2000
+        sock.sendall(b"POST /ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"Z" * 48
+                     + b"\r\nContent-Type: application/json\r\nContent-Length: 50000000\r\n\r\n" + head)
+        sock.settimeout(0.2)
+        answer = b""
+        while time_module.monotonic() - start < 15 and b"RUN_FINISHED" not in answer:
+            try:
+                sock.sendall(b"x")        # one byte at a time: a trickle against a declared 50 MB
+            except OSError:
+                pass
+            try:
+                answer += sock.recv(65536)
+            except (socket_module.timeout, BlockingIOError):
+                pass
+            except OSError:
+                break
+        sock.close()
+        self.assertIn(b"too many files", answer)
+        self.assertTrue(re_module.search(rb'"threadId":\s*"t-slow"', answer))
+        self.assertLess(time_module.monotonic() - start, 10, "the drain stopped at its deadline")
+        self.assertEqual(log, [])
+
+    def test_sixty_stalled_uploaders_all_get_the_answer_and_no_reset(self):
+        import socket as socket_module
+        import threading as threading_module
+        log = self.herdr_log()
+        self.bridge.MAX_BODY = 1000
+        self.bridge.DRAIN_SECONDS = 1.0
+        results = []
+
+        def uploader(n):
+            try:
+                sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=30)
+                head = b'{"threadId":"t-%d","runId":"r-%d","messages":[{"role":"user","content":"' % (n, n) + b"x" * 2000
+                sock.sendall(b"POST /ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"Z" * 48
+                             + b"\r\nContent-Type: application/json\r\nContent-Length: 50000000\r\n\r\n" + head)
+                answer = b""                    # then it stalls: no more bytes, it only reads
+                while True:
+                    data = sock.recv(65536)
+                    if not data:
+                        break
+                    answer += data
+                sock.close()
+                results.append("answer" if b"too many files" in answer else "empty")
+            except ConnectionResetError:
+                results.append("reset")
+            except OSError as error:
+                results.append(type(error).__name__)
+
+        threads = [threading_module.Thread(target=uploader, args=(n,)) for n in range(60)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        self.assertEqual(results.count("reset"), 0, results)
+        self.assertEqual(results.count("answer"), 60, results)
+        self.assertEqual(log, [])
+
+    def test_an_under_limit_trickle_meets_the_overall_deadline(self):
+        import socket as socket_module
+        import time as time_module
+        self.bridge.BODY_READ_SECONDS = 1.5
+        start = time_module.monotonic()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=20)
+        sock.sendall(b"POST /ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer " + b"Z" * 48
+                     + b"\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{")
+        sock.settimeout(0.2)
+        answer = b""
+        while time_module.monotonic() - start < 15:
+            try:
+                sock.sendall(b" ")
+            except OSError:
+                pass
+            try:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                answer += data
+            except (socket_module.timeout, BlockingIOError):
+                pass
+            except OSError:
+                break
+        sock.close()
+        self.assertIn(b" 400 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertLess(time_module.monotonic() - start, 10)
+        self.assertEqual(self.prompts, [])
+
+    # ---- round 7: a size-scaled deadline, a drain that stops on a stall, chunked uploads off rfile ----------
+    def r7_set(self, **values):
+        mod = self.bridge
+        for name, value in values.items():
+            self.addCleanup(setattr, mod, name, getattr(mod, name))
+            setattr(mod, name, value)
+
+    def r7_send(self, head, keep_sending=b"", seconds=15):
+        """Send `head`, then (if given) one `keep_sending` per 0.2 s, reading the answer until it is complete."""
+        import socket as socket_module
+        import time as time_module
+        start = time_module.monotonic()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=20)
+        sock.sendall(head)
+        sock.settimeout(0.2)
+        answer = b""
+        while time_module.monotonic() - start < seconds:
+            if keep_sending:
+                try:
+                    sock.sendall(keep_sending)
+                except OSError:
+                    pass
+            try:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                answer += data
+                if b"RUN_FINISHED" in answer or b"RUN_ERROR" in answer:
+                    break
+            except (socket_module.timeout, BlockingIOError):
+                pass
+            except OSError:
+                break
+        sock.close()
+        return answer, time_module.monotonic() - start
+
+    def r7_head(self, extra):
+        return (b"POST /ag-ui HTTP/1.1\r\nHost: x\r\nAuthorization: " + b"Bearer " + b"Z" * 48
+                + b"\r\nContent-Type: application/json\r\n" + extra + b"\r\n")
+
+    def test_a_large_body_on_a_slow_relay_gets_time_at_the_minimum_rate(self):
+        # Fixed deadline 1 s, minimum rate 4,000 bytes a second: a 12,000-byte body may take 3 s. Sent at about
+        # 6,000 bytes a second (2 s), it arrives; with the fixed deadline alone it would be refused at 1 s.
+        import json as json_module
+        import socket as socket_module
+        import time as time_module
+        self.r7_set(BODY_READ_SECONDS=1.0, BODY_MIN_RATE=4000)
+        body = json_module.dumps({"threadId": "t-slow-relay", "runId": "r-slow-relay",
+                                  "messages": [{"id": "m1", "role": "user", "content": "chunked hello " + "y" * 11800}]}).encode()
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=20)
+        sock.sendall(self.r7_head(b"Content-Length: %d\r\n" % len(body)))
+        for at in range(0, len(body), 600):         # 600 bytes per 0.1 s
+            sock.sendall(body[at:at + 600])
+            time_module.sleep(0.1)
+        sock.settimeout(20)
+        answer = b""
+        while b"RUN_FINISHED" not in answer and b"RUN_ERROR" not in answer:
+            data = sock.recv(65536)
+            if not data:
+                break
+            answer += data
+        sock.close()
+        self.assertIn(b" 200 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertIn("chunked hello", str(self.prompts))
+
+    def test_a_stalled_over_limit_upload_is_answered_without_waiting_out_the_drain(self):
+        # Drain allowed 30 s; the sender stops after 2 KB of a declared 50 MB: answered once 0.5 s pass with nothing.
+        self.r7_set(MAX_BODY=1000, DRAIN_SECONDS=30.0, STALL_SECONDS=0.5)
+        head = b'{"threadId":"t-stall","runId":"r-stall","messages":[{"role":"user","content":"' + b"x" * 2000
+        answer, took = self.r7_send(self.r7_head(b"Content-Length: 50000000\r\n") + head)
+        self.assertIn(b"too many files", answer)
+        self.assertLess(took, 8, "the drain stopped on the stall, not at its 30 s deadline")
+        self.assertEqual(self.prompts, [])
+
+    def test_a_chunked_upload_sent_in_pieces_is_read_whole(self):
+        import json as json_module
+        import socket as socket_module
+        import time as time_module
+        body = json_module.dumps({"threadId": "t-chunked", "runId": "r-chunked",
+                                  "messages": [{"id": "m1", "role": "user", "content": "chunked hello"}]}).encode()
+        first, second = body[:20], body[20:]
+        framed = (b"%x\r\n" % len(first) + first + b"\r\n" + b"%x\r\n" % len(second) + second + b"\r\n0\r\n\r\n")
+        sock = socket_module.create_connection(("127.0.0.1", self.server.server_port), timeout=20)
+        sock.sendall(self.r7_head(b"Transfer-Encoding: chunked\r\n"))
+        for at in range(0, len(framed), 7):        # 7 bytes at a time, splitting size lines, data and CRLFs
+            sock.sendall(framed[at:at + 7])
+            time_module.sleep(0.01)
+        sock.settimeout(20)
+        answer = b""
+        while b"RUN_FINISHED" not in answer and b"RUN_ERROR" not in answer:
+            data = sock.recv(65536)
+            if not data:
+                break
+            answer += data
+        sock.close()
+        self.assertIn(b" 200 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertIn(b"RUN_FINISHED", answer)
+        self.assertIn("chunked hello", str(self.prompts))
+
+    def test_a_chunked_trickle_meets_the_deadline(self):
+        # Before, a chunked upload had no overall deadline (30 s per rfile read). Now: the same rule as Content-Length.
+        self.r7_set(BODY_READ_SECONDS=1.0)
+        answer, took = self.r7_send(self.r7_head(b"Transfer-Encoding: chunked\r\n") + b"1000\r\n{", keep_sending=b" ")
+        self.assertIn(b" 400 ", answer.split(b"\r\n", 1)[0] + b" ")
+        self.assertLess(took, 5)
+        self.assertEqual(self.prompts, [])
+
+    def test_the_companions_run_headers_come_first(self):
+        status, data = self.post_big_body({"X-OpenBot-Thread-Id": "t-header", "X-OpenBot-Run-Id": "r-header"})
+        self.assertEqual(self.sse_events(data)[0], {"type": "RUN_STARTED", "threadId": "t-header", "runId": "r-header"})
+
+    def test_top_level_id_never_takes_a_nested_copy(self):
+        f = self.bridge.top_level_id
+        self.assertEqual(f(b'{"messages":[{"content":"\\"threadId\\":\\"no\\""}', b'}],"threadId":"yes"}', "threadId"), "yes")
+        self.assertEqual(f(b'{"threadId":"first","messages":[', b"]}", "threadId"), "first")
+
     def test_screenshot_is_auto_attached_without_marker_over_agui(self):
         status, body = self.request("POST", "/ag-ui",
                                     self.message("Create a screenshot without marker"))
@@ -601,13 +1040,15 @@ sys.exit(1)
         self.assertEqual(json.loads(body)["code"], "invalid_nul_character")
         self.assertEqual(self.prompts, [])
 
-    def test_request_body_limit_is_explicit_413_not_ambiguous_400(self):
+    def test_an_over_limit_body_is_answered_in_the_chat_not_413_or_400(self):
         original_limit = self.bridge.MAX_BODY
         try:
             self.bridge.MAX_BODY = 100
             status, body = self.request("POST", "/ag-ui", self.message("A" * 500))
-            self.assertEqual(status, 413)
-            self.assertEqual(json.loads(body)["code"], "request_too_large")
+            # Since the send_file follow-up: answered in the chat (start a new chat), never a 413 the
+            # person can't act on, and never a prompt.
+            self.assertEqual(status, 200)
+            self.assertIn("too many files", body)
             self.assertEqual(self.prompts, [])
         finally:
             self.bridge.MAX_BODY = original_limit

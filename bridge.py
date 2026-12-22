@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -114,7 +115,9 @@ GLOBAL_SLOTS = threading.BoundedSemaphore(8)
 WAITING_SLOTS = threading.BoundedSemaphore(64)
 # OpenBot may inline up to 32 MiB of recent attachments; base64 plus history
 # makes a full AG-UI request larger than those original bytes.
-MAX_BODY = 64 * 1024 * 1024
+# OpenBot 1.2+ replays each send_file call's arguments (the file's base64) in every later turn of a
+# conversation, so a turn's body grows with the files sent before it (24 MB per reply at most).
+MAX_BODY = 192 * 1024 * 1024
 # The Herdr CLI prompt is an OS argument. Longer text is saved as a private
 # file for the agent to read, rather than being rejected or truncated.
 MAX_PROMPT_BYTES = 64 * 1024
@@ -139,6 +142,37 @@ MAX_INLINE_IMAGES_TOTAL = 4 * 1024 * 1024
 OUTBOUND_IMAGE_RE = re.compile(r"(?m)^[ \t]*OPENBOT_IMAGE:[^\r\n]*$")
 OUTBOUND_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 ARTIFACT_RE = re.compile(r"/artifacts/([A-Za-z0-9_-]{32,64})\.(png|jpg|webp)\Z")
+
+
+# An under-limit body must arrive within BODY_READ_SECONDS, or within its size at BODY_MIN_RATE bytes a second when
+# that is longer: a body near the limit on a slow relay still arrives (body_read_seconds).
+BODY_READ_SECONDS = 300.0
+BODY_MIN_RATE = 256 * 1024
+# The over-limit drain stops when nothing arrives for this long (a stalled sender), well before DRAIN_SECONDS.
+STALL_SECONDS = 5.0
+# The drain after an over-limit body: at most this long, and at most this many bytes, then the connection closes.
+DRAIN_SECONDS = 30.0
+DRAIN_MAX_BYTES = 1024 * 1024 * 1024
+
+def body_read_seconds(size: int) -> float:
+    """How long a body of `size` bytes may take to arrive: BODY_READ_SECONDS, or its size at the minimum rate if longer."""
+    return max(BODY_READ_SECONDS, max(0, size) / BODY_MIN_RATE)
+
+
+def top_level_id(head: bytes, tail: bytes, key: str) -> str | None:
+    """`"key": "value"` at the top level of a JSON body seen only in part: the first one in the head before
+    the messages array starts, or else the last one in the tail after it ends. Never a nested copy."""
+    pattern = re.compile(rb'"' + key.encode() + rb'"\s*:\s*"([^"\\]{1,200})"')
+    messages_at = head.find(b'"messages"')
+    for match in pattern.finditer(head):
+        if messages_at < 0 or match.start() < messages_at:
+            return match.group(1).decode("utf-8", "replace")
+    last_bracket = tail.rfind(b"]")
+    found = None
+    for match in pattern.finditer(tail):
+        if match.start() > last_bracket:
+            found = match.group(1).decode("utf-8", "replace")
+    return found
 
 
 class PayloadTooLarge(ValueError):
@@ -1476,14 +1510,31 @@ class Handler(BaseHTTPRequestHandler):
                                    "value": {"state": state}})
 
     def send_reply(self, msg_id: str, thread_id: str, run_id: str,
-                   response: str) -> None:
+                   response: str, files: list | None = None) -> None:
         self.send_event({"type": "TEXT_MESSAGE_START", "messageId": msg_id,
                          "role": "assistant"})
         self.send_event({"type": "TEXT_MESSAGE_CONTENT", "messageId": msg_id,
                          "delta": response})
         self.send_event({"type": "TEXT_MESSAGE_END", "messageId": msg_id})
+        # OpenBot 1.2+: the reply's files as its send_file calls, before the run ends.
+        for event in agent_files.send_file_events(files or [], lambda: str(uuid.uuid4())):
+            self.send_event(event)
         self.send_event({"type": "RUN_FINISHED", "threadId": thread_id,
                          "runId": run_id})
+
+    def answer_send_file_continuation(self, body: dict, results: list[dict]) -> None:
+        """OpenBot's run after our send_file calls carries only their results. Answered here: no ledger
+        row, no prompt, nothing typed into the pane. Text only when a file was refused."""
+        thread_id = str(body.get("threadId") or uuid.uuid4())
+        run_id = str(body.get("runId") or uuid.uuid4())
+        self.log_message("send_file continuation answered here: files=%d refused=%d", len(results),
+                         sum(1 for result in results if result.get("ok") is not True))
+        self.start_stream(thread_id, run_id)
+        text = agent_files.continuation_text(results)
+        if text:
+            self.send_reply(str(uuid.uuid4()), thread_id, run_id, text)
+        else:
+            self.send_event({"type": "RUN_FINISHED", "threadId": thread_id, "runId": run_id})
 
     @staticmethod
     def read_activity(session: str, pane_id: str) -> tuple[str, int] | None:
@@ -1677,6 +1728,94 @@ class Handler(BaseHTTPRequestHandler):
             self.send_submitted_progress("recovering")
             time.sleep(min(STATE_POLL_SECONDS, max(0.0, correlation_deadline - time.monotonic())))
 
+    def take_buffered(self, limit: int) -> bytes:
+        """The body bytes the header read already buffered, up to `limit`, without waiting for more: a
+        non-blocking read1 returns only what is buffered. Later reads use the socket itself."""
+        out = b""
+        try:
+            self.connection.settimeout(0.0)
+            while len(out) < limit:
+                chunk = self.rfile.read1(limit - len(out))
+                if not chunk:
+                    break
+                out += chunk
+        except (BlockingIOError, OSError):
+            pass
+        finally:
+            self.connection.settimeout(30)
+        return out
+
+    def too_many_files_reply(self, error: "PayloadTooLarge") -> None:
+        """A body over the limit is answered in the chat, not with a 413. On OpenBot 1.2+ every file a Bot
+        sent stays in the conversation's history (base64, upstream ask 16), so a chat that has carried many
+        files eventually sends more than a gateway takes, on every turn. The person is told to start a
+        new chat; nothing reaches the agent.
+
+        The run's ids come from the companion's x-openbot-thread-id / x-openbot-run-id headers, or else the
+        body's top-level keys (its head, then its tail). The rest of the body is drained first (bounded,
+        30 s), so the client reads this answer instead of a connection reset (EPIPE in Node clients)."""
+        head = getattr(error, "head", b"") or b""
+        tail = head[-65536:]
+        declared = self.headers.get("Content-Length")
+        drained = len(head)
+        if declared and declared.isdigit():
+            # Bounded in time AND bytes. Socket reads only (a timed-out rfile would refuse every later read and
+            # skip the linger below); each wait follows the time left, so a trickle can't hold the thread.
+            left = min(int(declared) - len(head), DRAIN_MAX_BYTES)
+            deadline = time.monotonic() + DRAIN_SECONDS
+            while left > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # What rfile still holds (non-blocking, never a timed-out file object), else the socket.
+                chunk = self.take_buffered(min(left, 1 << 20))
+                if not chunk:
+                    try:
+                        self.connection.settimeout(min(STALL_SECONDS, remaining))
+                        chunk = self.connection.recv(min(left, 1 << 20))
+                    except socket.timeout:
+                        break      # stalled: nothing for STALL_SECONDS; answer now (the linger below follows)
+                    except OSError:
+                        break
+                if not chunk:
+                    break
+                left -= len(chunk)
+                drained += len(chunk)
+                if len(head) < 65536:
+                    head += chunk[: 65536 - len(head)]
+                tail = (tail + chunk)[-65536:]
+        # The x-openbot-* headers come from any holder of this gateway's bearer, not only the companion. They
+        # only LABEL this answer on this same connection (cut to 200 characters, JSON-escaped by send_event).
+        # They must never drive routing, the ledger or anything else, unless trust is limited to
+        # companion-only route tokens.
+        ids = {}
+        for key, header in (("threadId", "X-OpenBot-Thread-Id"), ("runId", "X-OpenBot-Run-Id")):
+            value = (self.headers.get(header) or "").strip()
+            ids[key] = value[:200] if value else (top_level_id(head, tail, key) or str(uuid.uuid4()))
+        self.log_message("request over the body limit: Content-Length=%s drained=%d limit=%d; answered 'too many files'",
+                         declared, drained, MAX_BODY)
+        self.close_connection = True
+        self.start_stream(ids["threadId"], ids["runId"])
+        self.send_reply(str(uuid.uuid4()), ids["threadId"], ids["runId"],
+                        "This chat has too many files in it for me to continue here. "
+                        "Please start a new chat with me, and I'll pick up from there.")
+        # A lingering close, as web servers do: finish writing, half-close, and read on briefly, so a client
+        # still sending (a trickle past the drain deadline) gets this answer and a FIN, not a reset that
+        # would throw the answer away.
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            linger_until = time.monotonic() + 2.0
+            while (remaining := linger_until - time.monotonic()) > 0:
+                self.connection.settimeout(min(0.5, remaining))
+                try:
+                    if not self.connection.recv(65536):
+                        break
+                except socket.timeout:
+                    continue
+        except OSError:
+            pass
+
     def read_request_body(self) -> bytes:
         """Read bounded JSON bodies using Content-Length or HTTP chunked framing."""
         encoding = self.headers.get("Transfer-Encoding", "").strip().lower()
@@ -1689,8 +1828,48 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("Unsupported or ambiguous request framing")
             chunks: list[bytes] = []
             total = 0
+            # Off rfile (a timed-out file object refuses every later read): what the header read buffered, then
+            # the socket, under one deadline that grows with the bytes received (the Content-Length rule).
+            pending = bytearray()
+            started = time.monotonic()
+
+            def fill(want: int) -> bool:
+                while len(pending) < want:
+                    remaining = started + body_read_seconds(total + len(pending)) - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("The request body did not arrive in time")
+                    chunk = self.take_buffered(1 << 20)
+                    if not chunk:
+                        self.connection.settimeout(min(30.0, remaining))
+                        try:
+                            chunk = self.connection.recv(1 << 20)
+                        except socket.timeout:
+                            continue
+                        if not chunk:
+                            return False
+                    pending.extend(chunk)
+                return True
+
+            def readline(limit: int) -> bytes:
+                while True:
+                    at = pending.find(b"\n")
+                    if at >= 0:
+                        line = bytes(pending[: at + 1])
+                        del pending[: at + 1]
+                        return line
+                    if len(pending) > limit or not fill(len(pending) + 1):
+                        line = bytes(pending[: limit + 1])
+                        del pending[: limit + 1]
+                        return line
+
+            def read_exact(n: int) -> bytes:
+                fill(n)
+                out = bytes(pending[:n])
+                del pending[:n]
+                return out
+
             while True:
-                length_line = self.rfile.readline(1025)
+                length_line = readline(1024)
                 if not length_line or len(length_line) > 1024:
                     raise ValueError("Invalid chunk header")
                 try:
@@ -1698,19 +1877,25 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ValueError("Invalid chunk size") from None
                 if size < 0 or total + size > MAX_BODY:
-                    raise PayloadTooLarge("Request exceeds the 64 MiB AG-UI limit")
+                    error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
+                    error.head = b"".join(chunks)[:65536]
+                    raise error
                 if size == 0:
                     # Consume permitted trailers so the framing stays well-formed.
                     trailer_bytes = 0
                     while True:
-                        trailer = self.rfile.readline(1025)
+                        trailer = readline(1024)
                         trailer_bytes += len(trailer)
                         if not trailer or len(trailer) > 1024 or trailer_bytes > 8192:
                             raise ValueError("Invalid request trailers")
                         if trailer in (b"\r\n", b"\n"):
+                            if pending:
+                                # Bytes past the body (a pipelined request) were read off the socket: this
+                                # connection can't serve them, so it closes after this answer.
+                                self.close_connection = True
                             return b"".join(chunks)
-                chunk = self.rfile.read(size)
-                if len(chunk) != size or self.rfile.read(2) != b"\r\n":
+                chunk = read_exact(size)
+                if len(chunk) != size or read_exact(2) != b"\r\n":
                     raise ValueError("Truncated or malformed request chunk")
                 total += size
                 chunks.append(chunk)
@@ -1720,10 +1905,34 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ValueError("Invalid Content-Length") from None
         if size > MAX_BODY:
-            raise PayloadTooLarge("Request exceeds the 64 MiB AG-UI limit")
+            error = PayloadTooLarge(f"Request exceeds the {MAX_BODY // (1024 * 1024)} MiB AG-UI limit")
+            # The head of the body names the run (OpenBot sends threadId and runId first); the rest is never read.
+            # What the header read already buffered; the drain fills the head to 64 KB with the rest.
+            error.head = self.take_buffered(min(size, 65536))
+            raise error
         if size <= 0:
             raise ValueError("Invalid request size")
-        data = self.rfile.read(size)
+        # One deadline for the whole body (a sender trickling data can't hold a thread for 30 s per read), and
+        # socket reads after what the header read buffered, so a timeout never poisons the file object.
+        parts = [self.take_buffered(size)]
+        got = len(parts[0])
+        deadline = time.monotonic() + body_read_seconds(size)
+        while got < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("The request body did not arrive in time")
+            chunk = self.take_buffered(min(size - got, 1 << 20))
+            if not chunk:
+                self.connection.settimeout(min(30.0, remaining))
+                try:
+                    chunk = self.connection.recv(min(size - got, 1 << 20))
+                except socket.timeout:
+                    continue
+            if not chunk:
+                break
+            parts.append(chunk)
+            got += len(chunk)
+        data = b"".join(parts)
         if len(data) != size:
             raise ValueError("Incomplete request body")
         return data
@@ -1747,6 +1956,32 @@ class Handler(BaseHTTPRequestHandler):
         if scope == DISCOVERY or (match and not in_scope(scope, *match.groups())) or (legacy and scope != ALL_ROUTES):
             self.json_response(404, {"error": "agent_not_found"})
             return
+        # OpenBot's bookkeeping after our send_file calls is answered right here, before the pane is even
+        # looked up: the files are already stored, so a closed pane or a Herdr blip must not fail it.
+        # The body is read and parsed once, here; the raw bytes are let go and the run below uses this
+        # parse (or raises the same error where it used to read the body).
+        prepared: dict | None = None
+        body_error: Exception | None = None
+        try:
+            parsed = json.loads(self.read_request_body())
+            if isinstance(parsed, dict):
+                prepared = parsed
+            else:
+                body_error = ValueError("Request body must be a JSON object")
+        except PayloadTooLarge as exc:
+            # A chat whose history (every file a Bot sent, upstream ask 16) has outgrown the limit.
+            self.too_many_files_reply(exc)
+            return
+        except Exception as error:  # noqa: BLE001 - raised below, where the run reads its body
+            body_error = error
+        if prepared is not None:
+            continuation = agent_files.send_file_continuation(prepared)
+            if continuation is not None:
+                self.answer_send_file_continuation(prepared, continuation)
+                return
+            freed = agent_files.blank_tool_call_arguments(prepared)
+            if freed:
+                self.log_message("history tool-call arguments let go: %d characters", freed)
         if match:
             session, requested_pane = match.groups()
             try:
@@ -1779,7 +2014,9 @@ class Handler(BaseHTTPRequestHandler):
         media_route = f"{session}/{pane_id}"
         dedicated_media = dynamic and media_route in MEDIA_ROUTES
         try:
-            body = json.loads(self.read_request_body())
+            if body_error is not None:
+                raise body_error
+            body = prepared
             # Key names, field types and lengths only; no user content or tokens.
             self.log_message("AGUI request shape: %s",
                              json.dumps(redacted_request_shape(body), separators=(",", ":")))
@@ -2038,7 +2275,9 @@ class Handler(BaseHTTPRequestHandler):
                     "screenshot was attached unless you saved the image. "
                     f"To hand the user other files you made (audio such as MP3 or M4A, PDF, "
                     f"documents, archives), save them into {screenshot_path}/ too: up to four, "
-                    "25 MB each. They are attached to your reply automatically. "
+                    + ("8 MB each and 24 MB in all with the screenshots. " if agent_files.offers_send_file(body)
+                       else "25 MB each. ")
+                    + "They are attached to your reply automatically. "
                     "Only put a credential, key or passphrase in your reply when the person "
                     "you are answering asked for it; "
                     "never unprompted, and never one that belongs to an agent's own setup (those "
@@ -2080,7 +2319,19 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.request",
                                            "value": {"id": request_key, "state": "submitted"}})
             response = self.prompt_with_liveness(session, pane_id, prompt, marker_id)
-            if outbox is not None:
+            outgoing: list = []
+            if outbox is not None and agent_files.offers_send_file(body):
+                # OpenBot 1.2+: every file in the outbox, pictures included, goes back as a send_file call.
+                # A folder the agent removed or replaced is said in the reply, never raised: the reply
+                # itself must still reach the person and the ledger.
+                try:
+                    response, outgoing = agent_files.collect_for_send_file(
+                        response, outbox,
+                        log=lambda line: self.log_message("%s request=%s", line, request_key[:12] if request_key else "-"))
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.log_message("Reply files failed: %s", type(exc).__name__)
+                    response, outgoing = response.rstrip() + "\n\nNot attached: the files could not be read.", []
+            elif outbox is not None:
                 response = persist_reply_images(response, outbox)
                 forwarded = body.get("forwardedProps")
                 response = agent_files.deliver_files(
@@ -2097,9 +2348,10 @@ class Handler(BaseHTTPRequestHandler):
             if source != "marker":
                 self.log_message("reply_source=%s request=%s pilot=%s", source, request_key[:12], marker_id)
             if LEDGER:
-                LEDGER.finish(request_key, response, source)
+                # A replay gets the text only, so the ledger's copy says which files went with it.
+                LEDGER.finish(request_key, response + agent_files.replay_note([item.name for item in outgoing]), source)
                 ledger_reserved = False
-            self.send_reply(msg_id, thread_id, run_id, response)
+            self.send_reply(msg_id, thread_id, run_id, response, outgoing)
         except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
             # A protocol run failure is not proof the Herdr prompt was not sent.
             if ledger_reserved and LEDGER:
@@ -2123,6 +2375,21 @@ class Handler(BaseHTTPRequestHandler):
             if ledger_reserved and LEDGER:
                 LEDGER.uncertain(request_key)
             pass
+        except OSError as exc:
+            # Any other I/O error (a reply folder the agent removed, say) ends the run with an error and leaves
+            # the ledger row uncertain, never a traceback that leaves it "submitted" for good. Before the
+            # stream has started that is a plain JSON 503; after, a RUN_ERROR event on the stream.
+            if ledger_reserved and LEDGER:
+                LEDGER.uncertain(request_key)
+            self.log_message("run failed request=%s reason=%s", request_key[:12] if request_key else "-",
+                             type(exc).__name__)
+            try:
+                if stream_started:
+                    self.send_event({"type": "RUN_ERROR", "message": f"The reply could not be finished ({type(exc).__name__})."})
+                else:
+                    self.json_response(503, {"error": f"The reply could not be finished ({type(exc).__name__})."})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             herdr_browser.close_turn(browser_turn)
             if queue_ticket is not None and pane_queue is not None:
@@ -2225,7 +2492,8 @@ def main() -> None:
         sys.exit("OPENBOT_BRIDGE_ARTIFACT_TTL_SECONDS must be between one hour and 90 days")
     if ARTIFACT_STORAGE_BYTES < MAX_FILE_SIZE:
         sys.exit("OPENBOT_BRIDGE_ARTIFACT_STORAGE_BYTES must allow at least one screenshot")
-    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    # A 64-deep listen queue (5 by default): a burst of uploads queues instead of being refused.
+    server = type("Server", (ThreadingHTTPServer,), {"request_queue_size": 64})((HOST, PORT), Handler)
     print(f"Bridge ready on http://{HOST}:{PORT}/agents | "
           f"sessions={'auto' if AUTO_SESSIONS else ','.join(SESSIONS)} deny={len(SESSIONS_DENY)} "
           f"discovery={'on' if DISCOVERY_SHA256 else 'off'} | legacy_target={TARGET or 'disabled'}", flush=True)
