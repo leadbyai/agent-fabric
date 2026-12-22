@@ -1,7 +1,7 @@
 """Tests for strip_tools_changed_patch.py, on every strip line in this repository's history.
 
 For each installed strip (the #119-#125 merges), the patch must produce exactly the reviewed bridge.py of the
-matching fix/strip-tools-changed-* commit, refuse a second run, and refuse a file without the anchor.
+matching fix/strip-tools-changed-* head (tools-changed block and the real date note), refuse a second run, and refuse a file without the anchor.
 Run from the repository root (needs the git history):  python3 -I ops/strip-tools-changed/test_strip_tools_changed_patch.py
 """
 import pathlib
@@ -15,11 +15,12 @@ ROOT = HERE.parent.parent
 PATCH = HERE / "strip_tools_changed_patch.py"
 # (installed strip commit, the reviewed fix commit on that line)
 LINES = {
-    "Hermes adapters, 7b8deb6 line (#119)": ("37e9d39", "ba6da9e"),
-    "Hermes adapters, 579840c line (#120)": ("a9aa9b2", "a24872e"),
-    "Herdr gateway, c6bbd1d line (#123)": ("a20d867", "124f320"),
-    "Herdr gateway, 0bc49eaa line (#124)": ("000496f", "0bcc8aa"),
-    "Herdr gateway, f54c942 line (#125)": ("fbcdc2a", "14f1d51"),
+    "Hermes adapters, 7b8deb6 line (#119)": ("37e9d39", "72ec3d8"),
+    "Hermes adapters, 579840c line (#120)": ("a9aa9b2", "892ffe3"),
+    "Herdr gateway, c6bbd1d line (#123)": ("a20d867", "aa08a3b"),
+    "Herdr gateway, 0bc49eaa line with send_file (#124 + #127)": ("d178556", "04213a0"),
+    "Herdr gateway, f54c942 line (#125)": ("fbcdc2a", "7df6a43"),
+    "c6bbd1d line with only the tools-changed edit (date-note edit still to do)": ("124f320", "aa08a3b"),
 }
 
 
