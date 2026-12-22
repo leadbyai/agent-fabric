@@ -71,6 +71,8 @@ are checked first) is noted once per request in the gateway's log, and everythin
 - An answer with nothing between the markers is as before when there are no files, or when words stand beside the empty pair or in
   an earlier one: they must not be lost without an error. The switch doesn't change that.
 - Hermes marks its closing row since its version 0.21.5 (v2026.9.24). Rounds that an older one closes are as before.
+- An answer from a round that Hermes let Codex run is never taken from the record, so it is as before. Hermes stores it without a
+  `finish_reason`, and a row without one can also be Hermes's own error text.
 - Some rounds that fail get no closing row from Hermes, for example when its context is full. They are as before.
 - It can only end a round that the pane shows as ended. While Herdr says "working", the gateway waits as before.
 

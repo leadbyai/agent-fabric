@@ -5,6 +5,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -80,6 +81,13 @@ class HermesRecordTests(unittest.TestCase):
                 self.assertEqual(self.end(), ("answered", rows[-1]["content"]))
         self.db.execute("DELETE FROM messages"); self.write(asks(), {**TOOL, "content": empty}, RESULT)
         self.assertIsNone(self.end())
+
+    def test_large_results_of_tools_are_not_read(self):
+        text = f"OPENBOT_BEGIN_{MINE}\nHere it is.\nOPENBOT_END_{MINE}"
+        self.write(asks(), *[{**TOOL, "tool_calls": CALL + " " * 200_000}, {"role": "tool", "content": "x" * 200_000}] * 60, says(text))
+        tracemalloc.start(); self.addCleanup(tracemalloc.stop)
+        self.assertEqual(self.end(), ("answered", text))
+        self.assertLess(tracemalloc.get_traced_memory()[1], 2_000_000)          # of 24 MB
 
     def test_hermes_closed_the_round(self):
         # The first one is also what stands there when Hermes let Codex run the round, and Codex was cut off in the middle of its first

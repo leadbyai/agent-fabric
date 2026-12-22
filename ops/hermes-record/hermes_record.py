@@ -126,7 +126,9 @@ def _round(db: sqlite3.Connection, marker_id: str, since: float) -> tuple[list[s
     own = before is None or before["role"] == "assistant" and (before["finish_reason"] == "stop" or before["display_kind"] == CLOSED_BY_HERMES)
     rows = []
     for row in db.execute(
-            "SELECT role, content, tool_calls, finish_reason, display_kind FROM messages WHERE session_id = ? AND id >= ?"
+            # What a tool gave back can be very large, and nobody here reads it. Of its calls only whether there are any.
+            "SELECT role, CASE WHEN role <> 'tool' THEN content END AS content, tool_calls IS NOT NULL AND tool_calls <> '' AS tool_calls,"
+            " finish_reason, display_kind FROM messages WHERE session_id = ? AND id >= ?"
             " ORDER BY id LIMIT 5000", (asked["session_id"], asked["id"])):
         # The next message of a person begins another round. (One typed into a running round mostly has a mark of its own. One that
         # Hermes "redirected" into it has none: this round then ends here without an answer, and nothing is said about it.)
