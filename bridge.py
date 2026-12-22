@@ -388,9 +388,21 @@ _FIRST_TAG = re.compile(r"\s*<([A-Za-z_][\w-]*)[\s/>]")
 _DATE_NOTE = re.compile(r"\s*<date_and_time>([^<>\n]{1,200})</date_and_time>\s*\Z")
 
 
+# OpenBot 1.3.x also sends, on a new Bot's second turn, a tool list that starts with this one sentence before
+# <your_tools>. Only this exact sentence, then a line break, then <your_tools>, is accepted ahead of the tag;
+# any other text in front keeps the block.
+OPENBOT_TOOLS_CHANGED = ("What you can use has changed since earlier in this conversation. "
+                         "This list replaces the earlier one.")
+_TOOLS_CHANGED = re.compile(r"\s*" + re.escape(OPENBOT_TOOLS_CHANGED) + r"\n{1,2}<your_tools>\n")
+
+
 def _openbot_block(inner: str) -> bool:
+    if _REMINDER_OPEN in inner:
+        return False
+    if _TOOLS_CHANGED.match(inner):
+        return True
     match = _FIRST_TAG.match(inner)
-    return bool(match) and match.group(1) in OPENBOT_INJECTED_TAGS and _REMINDER_OPEN not in inner
+    return bool(match) and match.group(1) in OPENBOT_INJECTED_TAGS
 
 
 def strip_openbot_injections(text: str) -> tuple[str, str | None]:
