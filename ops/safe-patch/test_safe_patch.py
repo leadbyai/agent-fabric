@@ -1,4 +1,5 @@
-"""Tests for safe_patch.py and the four tools on it, on every installed form it knows (installed_forms.py).
+"""Tests for safe_patch.py and the five tools on it, on the installed forms in installed_forms.py. (The Herdr gateways that are
+replaced whole aren't there: ops/files-without-words has them in its own tests.)
 
 Run from the repository root (needs the git history):  python3 -I ops/safe-patch/test_safe_patch.py
 SAFE_PATCH_DIRS=<dir>[:<dir>] adds copies of installed adapters. A really full disk: ops/safe-patch/full_disk.sh.

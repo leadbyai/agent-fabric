@@ -23,7 +23,7 @@ Which one it is follows from the files there:
     screenshot is not attached.
 
 On a Hermes adapter the last of the four steps, after strip, send_file and kept-files (ops/safe-patch/README.md); on a
-Herdr gateway the only one, for the two gateway versions that no combined installer replaces whole. Only known files,
+Herdr gateway the first one, for the two gateway versions that no combined installer replaces whole. Only known files,
 whole or not at all, a real copy of each old one beside it. Exact-text edits only; it refuses if any anchor is missing or
 appears twice. Exit 0: done, undone or already patched. 1: refused, nothing changed. 2: usage. Restarts nothing.
 """
