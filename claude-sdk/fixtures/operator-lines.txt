@@ -1,0 +1,23 @@
+agent_files.mjs: log("agent files refused: reply folder or its parent is not a plain directory");
+agent_files.mjs: log(`agent file sent bytes=${data.length} type=${answer.mimeType} id=${answer.id}`);
+agent_files.mjs: log(`agent file refused reason=${shortReason(e)}`);
+agent_files.mjs: log("agent files refused: reply folder or its parent is not a plain directory");
+agent_files.mjs: log(`agent files refused: reply folder unreadable (${errorKind(e)})`);
+agent_files.mjs: log(`agent file to send_file bytes=${data.length}`);
+agent_files.mjs: log(`agent file refused reason=${shortReason(e)}`);
+claude_sdk_bridge.mjs: console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${errorKind(e)}`);
+claude_sdk_bridge.mjs: if (inbound?.files?.length || refused.length) console.log(inboundLogLine(stableId(thread).slice(0, 12), saved, refused));
+claude_sdk_bridge.mjs: console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${errorKind(e)}`);
+claude_sdk_bridge.mjs: console.log(`Claude Code CLI version ${reportedVersion}`);
+claude_sdk_bridge.mjs: const log = (line) => console.log(`${line} thread=${stableId(thread).slice(0, 12)}`);
+claude_sdk_bridge.mjs: console.log(`request over the body limit (${maxBody} bytes): answered in the chat`);
+claude_sdk_bridge.mjs: console.log(`send_file continuation answered here: files=${continuation.length} refused=${continuation.filter((r) => r.ok !== true).length}`);
+claude_sdk_bridge.mjs: log: (line) => console.log(line) });
+claude_sdk_bridge.mjs: console.log(inboundLogLine(stableId(thread).slice(0, 12), [], parsed.refused));
+claude_sdk_bridge.mjs: console.error(`run ${key.slice(0, 12)} failed: ${reason}${e instanceof BridgeError ? "" : ` (${errorKind(e)})`}`);
+claude_sdk_bridge.mjs: .listen(config.port, config.host, () => console.log(`Agent Fabric Claude SDK bridge ${VERSION} on ${config.host}:${config.port}`
+inbound_files.mjs: export function stripOpenbotInjections(text, log = (line) => console.log(line)) {
+inbound_files.mjs: log(`OpenBot injections stripped=${blocks} bytes=${text.length - rest.length}`);
+kept_files.mjs: log("kept file refused reason=private_key");
+kept_files.mjs: log(`kept file fetched bytes=${data.length} type=${mime}`);
+kept_files.mjs: log(`kept file not fetched reason=${shortReason(e)}`);

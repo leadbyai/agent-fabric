@@ -32,7 +32,7 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, read
 import { createServer } from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { collectForSendFile, continuationText, deliverFiles, filesUrlOk, folderSafe, offersSendFile, replayNote,
+import { collectForSendFile, continuationText, deliverFiles, errorKind, errorType, filesUrlOk, folderSafe, offersSendFile, replayNote,
   replyFilesPrompt, sendFileContinuation, sendFileEvents } from "./agent_files.mjs";
 import { MAX_INBOUND_FILES, inboundLogLine, inboundPrompt, parseInbound, refusedNote, stageInbound, stripOpenbotInjections, withDateHint } from "./inbound_files.mjs";
 import { fetchLinked, keptFilesRoute } from "./kept_files.mjs";
@@ -225,8 +225,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     if (inbound?.files?.length) {
       try { text += inboundPrompt(stageInbound(cwd, inbound.id, inbound.files)); }
       catch (e) {
-        // fs errors carry the path (and so a file name): only their code is logged.
-        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${e?.code ?? String(e?.message ?? e).slice(0, 80)}`);
+        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${errorKind(e)}`);
         refused = [...refused, ...inbound.files.map((f) => ({ name: f.name, reason: "it could not be saved for me", code: "save_failed" }))];
         saved = [];
       }
@@ -248,7 +247,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
         outbox = box;
         text += replyFilesPrompt(outbox, { sendFile: Boolean(files.sendFile) });
       } catch (e) {
-        console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
+        console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${errorKind(e)}`);
       }
     }
     try {
@@ -449,9 +448,9 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
     } catch (e) {
       ledger.uncertain(key);  // never resent automatically
-      const reason = abort.signal.aborted ? "timeout" : e instanceof BridgeError ? e.reason : (e?.name ?? "Error");
-      // Journal line for the operator: the code, and for unexpected errors the type and a short message.
-      console.error(`run ${key.slice(0, 12)} failed: ${reason}${e instanceof BridgeError ? "" : ` (${String(e?.message ?? "").slice(0, 200)})`}`);
+      const reason = abort.signal.aborted ? "timeout" : e instanceof BridgeError ? e.reason : errorType(e);
+      // Journal line for the operator: the code, and for unexpected errors what errorKind says.
+      console.error(`run ${key.slice(0, 12)} failed: ${reason}${e instanceof BridgeError ? "" : ` (${errorKind(e)})`}`);
       emit({ type: "RUN_ERROR", code: reason,
         message: `Run did not complete (${reason}). No duplicate prompt will be sent; check /requests/${key}.` });
     } finally { active.delete(thread); clearTimeout(timer); res.end(); }
