@@ -6,7 +6,7 @@ import { mkdtempSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { Ledger, bearerOk, createBridge, userText, workspacePolicy } from "./claude_sdk_bridge.mjs";
+import { Ledger, bearerOk, createBridge, errorKind, userText, workspacePolicy } from "./claude_sdk_bridge.mjs";
 import { stripOpenbotInjections } from "./inbound_files.mjs";
 
 const TOKEN = "t".repeat(43);
@@ -87,6 +87,30 @@ test("a failed run is uncertain and never resent", async (t) => {
   const again = await s.events(await s.post(s.run("t", "r1")));
   assert.match(again.at(-1).message, /already uncertain/);
   assert.equal(s.state.calls.length, 1);
+});
+
+// An unknown error's text can quote what it was given. It goes neither into the answer nor into the log.
+test("an unexpected error that quotes the message: the answer and the log say what kind it was, never the words", async (t) => {
+  const WORDS = "please pay the invoice 4711", dir = mkdtempSync(path.join(os.tmpdir(), "sdkb-")), logged = [], errors = [
+    Object.assign(new Error(`spawn failed: '${WORDS}'`), { code: "E2BIG" }), Object.assign(new TypeError(WORDS), { code: WORDS }), Object.assign(new Error("x"), { name: WORDS, cause: new Error(WORDS) }), WORDS, { message: WORDS }];
+  let next; const handle = createBridge({ query: () => (async function* () { throw next; })(), ledger: new Ledger(path.join(dir, "ledger.sqlite3")),  // eslint-disable-line require-yield
+    config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30 } });
+  const server = createServer((req, res) => handle(req, res)); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close());
+  for (const name of ["error", "log"]) t.mock.method(console, name, (...a) => logged.push(a.map(String).join(" ")));
+  for (const [i, e] of errors.entries()) {
+    next = e; const r = await fetch(`http://127.0.0.1:${server.address().port}/ag-ui`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ threadId: `t${i}`, runId: `r${i}`, messages: [{ id: "m", role: "user", content: WORDS }] }) });
+    const answer = await r.text(); assert.match(answer, /"type":"RUN_ERROR"/); assert.doesNotMatch(answer + logged.join("\n"), /4711|invoice/, String(i));
+  }
+  const lines = logged.filter((l) => / failed: /.test(l)); assert.equal(lines.length, errors.length);
+  assert.match(lines[0], /^run [0-9a-f]{12} failed: Error \(Error, E2BIG, 43 characters\)$/); assert.match(lines[1], /failed: TypeError \(TypeError, 27 characters\)$/);
+});
+test("no log line of the bridge takes an error's own text, wherever it is written", () => {
+  const lines = readFileSync(new URL("./claude_sdk_bridge.mjs", import.meta.url), "utf8").split("\n").filter((l) => /console\.\w+\(/.test(l));
+  assert.ok(lines.length >= 8, String(lines.length)); assert.deepEqual(lines.filter((l) => /\bmessage\b|\$\{e\}|String\(e\b|\bstack\b/.test(l)), []);
+});
+test("errorKind: type, code, length and the place in the bridge's own files", () => {
+  const e = Object.assign(new RangeError("abc"), { code: "ENOENT", stack: "RangeError: abc\n    at x (/home/somebody/bridge/inbound_files.mjs:12:3)\n    at y (/home/somebody/bridge/claude_sdk_bridge.mjs:5:1)" });
+  assert.equal(errorKind(e), "RangeError, ENOENT, 3 characters, inbound_files.mjs:12"); assert.equal(errorKind(null), "Error, 0 characters"); assert.equal(errorKind({ name: "a b", code: 7, message: "xy" }), "Error, 2 characters");
 });
 
 test("a session already owned by another thread is refused", async (t) => {

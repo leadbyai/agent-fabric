@@ -48,6 +48,13 @@ const LIMITS = { maxTurns: [1, 500, true], maxBudgetUsd: [0.01, 100, false], tim
 export class BridgeError extends Error {
   constructor(reason, message = reason) { super(message); this.name = "BridgeError"; this.reason = reason; }
 }
+const plainName = (v) => (typeof v === "string" && /^[A-Za-z][A-Za-z0-9_]{0,39}$/.test(v) ? v : null);
+/** An unexpected error for the log, WITHOUT ITS TEXT: that can quote a person's message, a path or a file's name. Its type, its code,
+ *  how long the text was, and where in the bridge's own files it came up. */
+export function errorKind(e) {
+  const at = /\/((?:claude_sdk_bridge|inbound_files|agent_files|kept_files)\.mjs:\d+):\d+/.exec(String(e?.stack ?? ""))?.[1];
+  return [plainName(e?.name) ?? "Error", plainName(e?.code), `${String(e?.message ?? "").length} characters`, at].filter(Boolean).join(", ");
+}
 // The Herdr gateway's limit: 32 MiB of a person's files is about 43 MiB once base64-encoded, and OpenBot
 // replays earlier pictures in the history of every later turn. OpenBot 1.2+ also replays each send_file
 // call's arguments (the file's base64) in every later turn (32 MB per reply at most; files the LeadByAI companion
@@ -225,8 +232,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
     if (inbound?.files?.length) {
       try { text += inboundPrompt(stageInbound(cwd, inbound.id, inbound.files)); }
       catch (e) {
-        // fs errors carry the path (and so a file name): only their code is logged.
-        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${e?.code ?? String(e?.message ?? e).slice(0, 80)}`);
+        console.error(`inbound files not saved thread=${stableId(thread).slice(0, 12)}: ${errorKind(e)}`);
         refused = [...refused, ...inbound.files.map((f) => ({ name: f.name, reason: "it could not be saved for me", code: "save_failed" }))];
         saved = [];
       }
@@ -248,7 +254,7 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
         outbox = box;
         text += replyFilesPrompt(outbox, { sendFile: Boolean(files.sendFile) });
       } catch (e) {
-        console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${String(e?.message ?? e).slice(0, 80)}`);
+        console.error(`reply file folder skipped thread=${stableId(thread).slice(0, 12)}: ${errorKind(e)}`);
       }
     }
     try {
@@ -449,9 +455,9 @@ export function createBridge({ query, config, ledger, fetchImpl = globalThis.fet
       emit({ type: "RUN_FINISHED", threadId: thread, runId: run });
     } catch (e) {
       ledger.uncertain(key);  // never resent automatically
-      const reason = abort.signal.aborted ? "timeout" : e instanceof BridgeError ? e.reason : (e?.name ?? "Error");
-      // Journal line for the operator: the code, and for unexpected errors the type and a short message.
-      console.error(`run ${key.slice(0, 12)} failed: ${reason}${e instanceof BridgeError ? "" : ` (${String(e?.message ?? "").slice(0, 200)})`}`);
+      const reason = abort.signal.aborted ? "timeout" : e instanceof BridgeError ? e.reason : (plainName(e?.name) ?? "Error");
+      // Journal line for the operator: the code, and for unexpected errors what errorKind says. Never the error's text.
+      console.error(`run ${key.slice(0, 12)} failed: ${reason}${e instanceof BridgeError ? "" : ` (${errorKind(e)})`}`);
       emit({ type: "RUN_ERROR", code: reason,
         message: `Run did not complete (${reason}). No duplicate prompt will be sent; check /requests/${key}.` });
     } finally { active.delete(thread); clearTimeout(timer); res.end(); }
