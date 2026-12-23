@@ -89,6 +89,57 @@ test("a failed run is uncertain and never resent", async (t) => {
   assert.equal(s.state.calls.length, 1);
 });
 
+test("an unexpected error has one fixed form", async (t) => {
+  const SAMPLE = "a sample text", dir = mkdtempSync(path.join(os.tmpdir(), "sdkb-")), logged = [], cases = [
+    [Object.assign(new Error(SAMPLE), { code: "E2BIG" }), "Error", "Error, E2BIG, 13 characters"], [Object.assign(new TypeError(SAMPLE), { code: SAMPLE }), "TypeError", "TypeError, 13 characters"],
+    [Object.assign(new Error("x"), { name: SAMPLE, code: "Sample", cause: new Error(SAMPLE) }), "Error", "Error, 1 characters"], [Object.assign(new Error("x"), { name: "Sample", code: "SAMPLE" }), "Error", "Error, 1 characters"],
+    [SAMPLE, "Error", "Error, 0 characters"], [{ message: SAMPLE, code: 7 }, "Error", "Error, 13 characters"]];
+  let next; const handle = createBridge({ query: () => (async function* () { throw next; })(), ledger: new Ledger(path.join(dir, "ledger.sqlite3")),  // eslint-disable-line require-yield
+    config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30 } });
+  const server = createServer((req, res) => handle(req, res)); await new Promise((r) => server.listen(0, "127.0.0.1", r)); t.after(() => server.close());
+  for (const name of ["error", "log"]) t.mock.method(console, name, (...a) => logged.push(a.map(String).join(" ")));
+  for (const [i, [error, type, form]] of cases.entries()) {
+    next = error; logged.length = 0;
+    const r = await fetch(`http://127.0.0.1:${server.address().port}/ag-ui`, { method: "POST", headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" }, body: JSON.stringify({ threadId: `t${i}`, runId: `r${i}`, messages: [{ id: "m", role: "user", content: SAMPLE }] }) });
+    const last = (await r.text()).split("\n").filter((l) => l.startsWith("data:")).map((l) => JSON.parse(l.slice(5))).at(-1);
+    assert.deepEqual([last.type, last.code], ["RUN_ERROR", type]); assert.match(last.message, new RegExp(`^Run did not complete \\(${type}\\)\\. No duplicate prompt will be sent; check /requests/[0-9a-f]+\\.$`));
+    assert.deepEqual(logged.map((l) => l.replace(/^run [0-9a-f]{12} /, "")), [`failed: ${type} (${form})`]);
+  }
+});
+test("the lines for the operator are exactly those in fixtures/operator-lines.txt", () => {
+  const here = new URL("./", import.meta.url), files = readdirSync(here).filter((f) => f.endsWith(".mjs") && !f.endsWith(".test.mjs")).sort();
+  const lines = files.flatMap((f) => readFileSync(new URL(f, here), "utf8").split("\n").filter((l) => /\blog\(|console\.\w+\(/.test(l)).map((l) => `${f}: ${l.trim()}`));
+  assert.deepEqual(lines, readFileSync(new URL("fixtures/operator-lines.txt", here), "utf8").trimEnd().split("\n"));
+});
+test("a file that isn't sent: its reason, and the reason's short form", async (t) => {
+  const logged = [];
+  for (const [status, answer, says, short] of [[422, { error: "a sample text" }, "a sample text", "OpenBot refused it (422, 13 characters)"], [500, {}, "OpenBot refused it (500)", "OpenBot refused it (500)"], [200, { id: "x" }, "OpenBot gave an unexpected answer", "OpenBot gave an unexpected answer"]]) {
+    const { post } = await filesSetup(t, { "report 1.pdf": "%PDF-1.7 x", "report 2.txt": "-----BEGIN PRIVATE KEY-----\nx" }, () => new Response(JSON.stringify(answer), { status }));
+    const mocks = ["error", "log"].map((name) => t.mock.method(console, name, (...a) => logged.push(a.map(String).join(" ")))); logged.length = 0;
+    const { text } = await post({ openbotRun: "signed" }); for (const m of mocks) m.mock.restore();
+    assert.ok(text.includes(`- report 1.pdf: ${says}`), text); assert.ok(text.includes("- report 2.txt: contains a private key"), text);
+    assert.deepEqual(logged.map((l) => l.replace(/ thread=[0-9a-f]{12}$/, "")).sort(), [`agent file refused reason=${short}`, "agent file refused reason=contains a private key"].sort());
+  }
+});
+test("files through send_file and linked files: every line, word for word", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "sdkq-")), box = path.join(dir, "box"), logged = [], log = (l) => logged.push(l); mkdirSync(box);
+  writeFileSync(path.join(box, "report 1.pdf"), "%PDF-1.7 x"); writeFileSync(path.join(box, "id_rsa"), "x");
+  const { reply, files } = collectForSendFile("Here.", box, { log }); assert.deepEqual(files.map((f) => f.name), ["report 1.pdf"]); assert.match(reply, /- id_rsa: looks like a credential/);
+  assert.deepEqual(logged.sort(), ["agent file refused reason=looks like a credential", "agent file to send_file bytes=10"]);
+  const { fetchLinked } = await import("./kept_files.mjs"), link = "/api/lbai/bigfiles/11111111-1111-4111-8111-111111111111/report%201.zip", route = "https://openbot.example.test/api/agent-fabric/files";
+  for (const [answer, want] of [[async () => ({ ok: true, status: 200, headers: new Headers(), arrayBuffer: async () => { throw new TypeError("a sample text"); } }), /^kept file not fetched reason=TypeError, 13 characters, kept_files\.mjs:\d+$/],
+    [async () => { throw new Error("a sample text"); }, /^kept file not fetched reason=could not reach the file store$/], [async () => new Response("a sample text", { status: 403 }), /^kept file not fetched reason=refused \(403\)$/]]) {
+    logged.length = 0; const { refused } = await fetchLinked(link, { openbotRun: "signed" }, "Bearer x", route, { fetchImpl: answer, log });
+    assert.deepEqual(refused.map((r) => r.name), ["report 1.zip"]); assert.equal(logged.length, 1); assert.match(logged[0], want);
+  }
+});
+test("errorKind: type, code, length and place, each in its fixed form", () => {
+  const e = Object.assign(new RangeError("abc"), { code: "ENOENT", stack: "RangeError: abc\n    at x (/srv/bridge/inbound_files.mjs:12:3)\n    at y (/srv/bridge/claude_sdk_bridge.mjs:5:1)" });
+  assert.equal(errorKind(e), "RangeError, ENOENT, 3 characters, inbound_files.mjs:12"); assert.equal(errorKind(null), "Error, 0 characters"); assert.equal(errorKind({ name: "a b", code: 7, message: "xy" }), "Error, 2 characters");
+  for (const code of ["ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ERR_SQLITE_ERROR", "UND_ERR_SOCKET"]) assert.equal(errorKind({ name: "AbortError", code, message: "" }), `AbortError, ${code}, 0 characters`);
+  for (const word of ["Sample", "sample", "SAMPLE", "EXAMPLE", "constructor"]) assert.equal(errorKind({ name: word, code: word, message: word }), `Error, ${word.length} characters`);
+});
+
 test("a session already owned by another thread is refused", async (t) => {
   const s = await setup(t);
   await s.events(await s.post(s.run("owner", "r1")));
@@ -118,7 +169,7 @@ test("helpers", () => {
 });
 
 // ------------------------------------------------------------------ agent profile (0.2.0)
-import { mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { configFromEnv, conversationId, conversationWorkspace, sdkOptions, sessionTitle } from "./claude_sdk_bridge.mjs";
 
 const BASE = { SDK_BRIDGE_TOKEN_SHA256: HASH, SDK_BRIDGE_LEDGER: "/srv/l.sqlite3" };
@@ -402,7 +453,7 @@ test("a repeated init in one run (background task re-entry) is accepted; a diffe
 
 // ------------------------------------------------------------------ files the agent hands back (0.2.1)
 import { existsSync as fexists, linkSync, readdirSync as freaddir, symlinkSync as fsymlink, writeFileSync as fwrite } from "node:fs";
-import { deliverFiles, filesUrlOk, looksLikeCredential } from "./agent_files.mjs";
+import { deliverFiles, errorKind, filesUrlOk, looksLikeCredential } from "./agent_files.mjs";
 
 function savingQuery(files) {
   return ({ prompt, options }) => (async function* () {
@@ -414,11 +465,12 @@ function savingQuery(files) {
   })();
 }
 
-async function filesSetup(t, files) {
+async function filesSetup(t, files, answer = null) {
   const dir = mkdtempSync(path.join(os.tmpdir(), "sdkf-"));
   const sent = [];
   const fetchImpl = async (url, init) => { const b = JSON.parse(init.body);
     sent.push({ url, credential: init.headers["x-agent-fabric-credential"], run: b.run, name: b.name, data: Buffer.from(b.data, "base64").toString() });
+    if (answer) return answer();
     return new Response(JSON.stringify({ id: "00000000-0000-0000-0000-000000000000", mimeType: "application/pdf" }), { status: 200 }); };
   const handle = createBridge({ query: savingQuery(files), ledger: new Ledger(path.join(dir, "ledger.sqlite3")), fetchImpl,
     config: { tokenSha256: HASH, workspace: dir, model: "m", maxTurns: 4, maxBudgetUsd: 1, timeoutSeconds: 30,

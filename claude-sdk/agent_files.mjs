@@ -10,7 +10,22 @@
 // credential-like names, files holding a private-key PEM header, more than 4 files, more than 25 MB per
 // file or 50 MB per reply. Paths named in the reply text are never read; only the per-reply folder is.
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readdirSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+
+/** A reason in the bridge's own words. `short`: its short form. */
+export class Ours extends Error {
+  constructor(text, short = text) { super(text); this.short = short; }
+}
+const typeOf = (v) => (typeof v === "string" && /^(?:[A-Z][A-Za-z]{1,30})?(?:Error|Exception)$/.test(v) ? v : null);
+const codeOf = (v) => (typeof v === "string" && (Object.hasOwn(os.constants.errno, v) || /^(?:ENOTFOUND|EAI_[A-Z]{2,12}|(?:UND_)?ERR_[A-Z0-9_]{2,60})$/.test(v)) ? v : null);
+export const errorType = (e) => typeOf(e?.name) ?? "Error";
+/** Any other error in one fixed form: type, code, length of its text, and the place in the bridge's own files. */
+export function errorKind(e) {
+  const at = /\/((?:claude_sdk_bridge|inbound_files|agent_files|kept_files)\.mjs:\d+):\d+/.exec(String(e?.stack ?? ""))?.[1];
+  return [errorType(e), codeOf(e?.code), `${String(e?.message ?? "").length} characters`, at].filter(Boolean).join(", ");
+}
+export const shortReason = (e) => (e instanceof Ours ? e.short : errorKind(e));
 
 export const MAX_FILES = 4;
 export const MAX_FILE_BYTES = 25 * 1024 * 1024;
@@ -76,22 +91,22 @@ function deliverableNames(outbox) {
 }
 
 export function readSafely(outbox, name) {
-  if (name === "." || name === ".." || name.includes("/") || /[\r\n]/.test(name) || name.length > 255) throw new Error("unsafe file name");
-  if (looksLikeCredential(name)) throw new Error("looks like a credential");
-  if (!folderSafe(outbox)) throw new Error("the reply folder is not safe");
+  if (name === "." || name === ".." || name.includes("/") || /[\r\n]/.test(name) || name.length > 255) throw new Ours("unsafe file name");
+  if (looksLikeCredential(name)) throw new Ours("looks like a credential");
+  if (!folderSafe(outbox)) throw new Ours("the reply folder is not safe");
   let fd;
   try { fd = openSync(path.join(outbox, name), constants.O_RDONLY | constants.O_NOFOLLOW); }
-  catch (e) { throw new Error(e?.code === "ELOOP" ? "links are not sent" : "could not be opened"); }
+  catch (e) { throw new Ours(e?.code === "ELOOP" ? "links are not sent" : "could not be opened"); }
   try {
     const info = fstatSync(fd);
-    if (!info.isFile()) throw new Error("not a regular file");
-    if (info.nlink > 1) throw new Error("hard links are not sent");
-    if (!(info.size > 0 && info.size <= MAX_FILE_BYTES)) throw new Error("empty or larger than 25 MB");
+    if (!info.isFile()) throw new Ours("not a regular file");
+    if (info.nlink > 1) throw new Ours("hard links are not sent");
+    if (!(info.size > 0 && info.size <= MAX_FILE_BYTES)) throw new Ours("empty or larger than 25 MB");
     const data = Buffer.alloc(info.size);
     let off = 0;
     while (off < info.size) { const n = readSync(fd, data, off, info.size - off, off); if (!n) break; off += n; }
-    if (off !== info.size) throw new Error("changed while being read");
-    if (PRIVATE_KEY.test(data.toString("latin1"))) throw new Error("contains a private key");
+    if (off !== info.size) throw new Ours("changed while being read");
+    if (PRIVATE_KEY.test(data.toString("latin1"))) throw new Ours("contains a private key");
     return data;
   } finally { closeSync(fd); }
 }
@@ -103,12 +118,14 @@ export async function upload(url, credential, assertion, name, data, fetchImpl =
     r = await fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(120000),
       headers: { "content-type": "application/json", "x-agent-fabric-credential": credential, "user-agent": "agent-fabric-claude-sdk" },
       body: JSON.stringify({ run: assertion, name, mimeType: CLAIMS[ext] ?? "application/octet-stream", data: data.toString("base64") }) });
-  } catch { throw new Error("could not reach OpenBot"); }
+  } catch { throw new Ours("could not reach OpenBot"); }
   let answer = {};
   try { answer = await r.json(); } catch {}
-  if (!r.ok) throw new Error(typeof answer?.error === "string" ? answer.error.slice(0, 200) : `OpenBot refused it (${r.status})`);
+  // The short form: OpenBot's status and the length of its answer.
+  if (!r.ok && typeof answer?.error === "string") throw new Ours(answer.error.slice(0, 200), `OpenBot refused it (${r.status}, ${answer.error.length} characters)`);
+  if (!r.ok) throw new Ours(`OpenBot refused it (${r.status})`);
   if (!(typeof answer?.id === "string" && UUID.test(answer.id) && typeof answer?.mimeType === "string" && TYPE.test(answer.mimeType)))
-    throw new Error("OpenBot gave an unexpected answer");
+    throw new Ours("OpenBot gave an unexpected answer");
   return answer;
 }
 
@@ -129,15 +146,15 @@ export async function deliverFiles(reply, outbox, { url, credential, assertion, 
     if (links.length >= MAX_FILES) { notes.push(`${name}: a reply can carry at most ${MAX_FILES} files`); continue; }
     try {
       const data = readSafely(outbox, name);
-      if (total + data.length > MAX_TOTAL_BYTES) throw new Error("the reply's files would pass 50 MB");
-      if (!(url && credential && assertion)) throw new Error("this conversation cannot receive files");
+      if (total + data.length > MAX_TOTAL_BYTES) throw new Ours("the reply's files would pass 50 MB");
+      if (!(url && credential && assertion)) throw new Ours("this conversation cannot receive files");
       const answer = await upload(url, credential, assertion, name, data, fetchImpl);
       total += data.length;
-      log(`agent file sent name=${JSON.stringify(name)} bytes=${data.length} type=${answer.mimeType} id=${answer.id}`);
+      log(`agent file sent bytes=${data.length} type=${answer.mimeType} id=${answer.id}`);
       links.push(`[${linkName(name)}](/api/attachments/${answer.id} "${answer.mimeType}")`);
     } catch (e) {
       notes.push(`${name}: ${e.message}`);
-      log(`agent file refused name=${JSON.stringify(name)} reason=${e.message}`);
+      log(`agent file refused reason=${shortReason(e)}`);
     }
   }
   const parts = reply.trim() ? [reply.trimEnd()] : [];
@@ -232,7 +249,7 @@ export function collectForSendFile(reply, outbox, { log = () => {} } = {}) {
   }
   let names;
   try { names = deliverableNames(outbox); } catch (e) {
-    log(`agent files refused: reply folder unreadable (${e?.code ?? "error"})`);
+    log(`agent files refused: reply folder unreadable (${errorKind(e)})`);
     return { reply: withNote("Not attached: the files could not be read."), files: [] };
   }
   names.sort((a, b) => Number(isImage(a)) - Number(isImage(b)));
@@ -244,14 +261,14 @@ export function collectForSendFile(reply, outbox, { log = () => {} } = {}) {
     if (!image && other >= SEND_FILE_MAX_OTHER) { notes.push(`${name}: a reply can carry at most ${SEND_FILE_MAX_OTHER} files besides pictures`); continue; }
     try {
       const data = readSafely(outbox, name);
-      if (data.length > SEND_FILE_MAX_BYTES) throw new Error("larger than 25 MB");
-      if (total + data.length > SEND_FILE_MAX_TOTAL) throw new Error("the reply's files would pass 32 MB");
+      if (data.length > SEND_FILE_MAX_BYTES) throw new Ours("larger than 25 MB");
+      if (total + data.length > SEND_FILE_MAX_TOTAL) throw new Ours("the reply's files would pass 32 MB");
       total += data.length; if (image) images += 1; else other += 1;
       files.push({ name, data });
-      log(`agent file to send_file name=${JSON.stringify(name)} bytes=${data.length}`);
+      log(`agent file to send_file bytes=${data.length}`);
     } catch (e) {
       notes.push(`${name}: ${e.message}`);
-      log(`agent file refused name=${JSON.stringify(name)} reason=${e.message}`);
+      log(`agent file refused reason=${shortReason(e)}`);
     }
   }
   if (notes.length) reply = withNote("Not attached:\n" + notes.map((n) => `- ${n}`).join("\n"));

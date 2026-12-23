@@ -12,7 +12,7 @@
 // (…/api/agent-fabric/attachments). Off when neither is set, and for anything but OpenBot's own signed runs.
 
 import { isIP } from "node:net";
-import { PRIVATE_KEY, looksLikeCredential } from "./agent_files.mjs";
+import { Ours, PRIVATE_KEY, looksLikeCredential, shortReason } from "./agent_files.mjs";
 
 export const MAX_KEPT_FILES = 4;
 export const MAX_KEPT_LINKS = 20;   // links read from one message; any beyond MAX_KEPT_FILES (or the room) get a note
@@ -89,20 +89,20 @@ export async function fetchKept(url, credential, assertion, id, fetchImpl = fetc
     r = await fetchImpl(url, { method: "POST", signal: AbortSignal.timeout(60_000),
       headers: { "content-type": "application/json", "x-agent-fabric-credential": credential, "user-agent": "agent-fabric-kept-files/1.0" },
       body: JSON.stringify({ run: assertion, attachmentId: id }), redirect: "manual" });
-  } catch { throw new Error("could not reach the file store"); }
+  } catch { throw new Ours("could not reach the file store"); }
   // A redirect is refused, never followed: the credential must not go to another address.
   if (r.type === "opaqueredirect" || (r.status >= 300 && r.status < 400)) {
     await r.body?.cancel?.().catch?.(() => {});
-    throw new Error("the file store redirected; refused");
+    throw new Ours("the file store redirected; refused");
   }
   if (!r.ok) {
     await r.body?.cancel?.().catch?.(() => {});
-    throw new Error(r.status === 404 ? "not in this conversation" : `refused (${r.status})`);
+    throw new Ours(r.status === 404 ? "not in this conversation" : `refused (${r.status})`);
   }
   const length = Number(r.headers.get("content-length") ?? "NaN");
-  if (Number.isFinite(length) && length > MAX_KEPT_FILE_BYTES) { await r.body?.cancel?.().catch?.(() => {}); throw new Error("over 25 MB"); }
+  if (Number.isFinite(length) && length > MAX_KEPT_FILE_BYTES) { await r.body?.cancel?.().catch?.(() => {}); throw new Ours("over 25 MB"); }
   const data = Buffer.from(await r.arrayBuffer());
-  if (data.length > MAX_KEPT_FILE_BYTES) throw new Error("over 25 MB");
+  if (data.length > MAX_KEPT_FILE_BYTES) throw new Ours("over 25 MB");
   const mime = (r.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
   return { mime: TYPE.test(mime) ? mime : "application/octet-stream", data };
 }
@@ -132,13 +132,13 @@ export async function fetchLinked(text, forwardedProps, credential, route, { roo
         log("kept file refused reason=private_key");
         continue;
       }
-      if (total + data.length > MAX_KEPT_TOTAL_BYTES) throw new Error("the turn's files would pass 32 MB");
+      if (total + data.length > MAX_KEPT_TOTAL_BYTES) throw new Ours("the turn's files would pass 32 MB");
       total += data.length;
       files.push({ name, mime, data });
       log(`kept file fetched bytes=${data.length} type=${mime}`);
     } catch (e) {
       refused.push({ name, reason: `the linked file couldn't be had: ${e.message}`, code: "kept_unavailable" });
-      log(`kept file not fetched reason=${String(e.message).slice(0, 60)}`);
+      log(`kept file not fetched reason=${shortReason(e)}`);
     }
   }
   return { files, refused };
