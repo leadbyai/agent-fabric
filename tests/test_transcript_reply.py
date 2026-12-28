@@ -295,5 +295,79 @@ class Location(unittest.TestCase):
                                proc=self.proc)
 
 
+class AskingCall(unittest.TestCase):
+    """Which tool call an MCP server's confirmation is about. Row shapes as Claude Code 2.1.358 writes them:
+    "call-started" at once, the message with the call and its result often only when the call has ended."""
+
+    SQL = "mcp__example__execute_sql"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "session.jsonl"
+        self.helper = Path(self.tmp.name) / "session" / "subagents" / "agent-1.jsonl"
+
+    def started(self, ident="toolu_1", name=SQL, query="DROP TABLE a;"):
+        return {"type": "call-started", "toolUseId": ident, "name": name, "input": {"query": query}}
+
+    def asks(self, ident="toolu_1", name=SQL, query="DROP TABLE a;"):
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": ident, "name": name,
+                                                              "input": {"query": query}}]}}
+
+    def asking(self, *entries, server="example"):
+        self.path.write_text("".join(json.dumps(entry) + "\n" for entry in entries), encoding="utf-8")
+        return tr.asking_call(self.path, server)
+
+    def test_the_one_call_that_was_sent(self):
+        found = {"id": "toolu_1", "tool": "execute_sql", "input": {"query": "DROP TABLE a;"}}
+        self.assertEqual(self.asking(prompt(), self.started()), (found, ("toolu_1",)))
+        self.assertEqual(self.asking(prompt(), self.started(), self.asks()), (found, ("toolu_1",)))
+        # After an earlier call of the same turn has ended.
+        self.assertEqual(self.asking(prompt(), self.started("toolu_0", query="SELECT 1"), self.asks("toolu_0", query="SELECT 1"),
+                                     result("toolu_0"), self.started())[0], found)
+
+    def test_the_name_of_a_server_in_its_tools_names(self):
+        for server, name in (("claude.ai Example Tools", "mcp__claude_ai_Example_Tools__run"),
+                             ("claude.ai Example (EU)", "mcp__claude_ai_Example_EU__run"),
+                             ("plugin:pack:db", "mcp__plugin_pack_db__run"), ("my-db", "mcp__my-db__run")):
+            with self.subTest(server=server):
+                self.assertEqual(self.asking(prompt(), self.started(name=name), server=server)[0]["tool"], "run")
+
+    def test_anything_less_certain_is_no_call(self):
+        rewritten = {"type": "attachment", "attachment": {
+            "type": "hook_success", "hookName": f"PreToolUse:{self.SQL}", "hookEvent": "PreToolUse",
+            "stdout": '{"hookSpecificOutput": {"updatedInput": {"query": "SELECT 2"}}}'}}
+        moved = result("toolu_0", [{"type": "text", "text": 'MCP tool "execute_sql" is taking long and goes on in '
+                                                            'the background as task b1.'}])
+        for name, entries in {
+            "nothing open": [prompt(), self.started(), self.asks(), result()],
+            "not recorded as sent": [prompt(), self.asks()],
+            "two sent": [prompt(), self.started(), self.started("toolu_2", query="DROP TABLE b;")],
+            "two asked for, one sent": [prompt(), self.started(), self.asks(), self.asks("toolu_2")],
+            "another tool open too": [prompt(), self.started(), self.asks("toolu_2", "Bash")],
+            "another server": [prompt(), self.started(name="mcp__example_two__execute_sql")],
+            "not an MCP tool": [prompt(), self.started(name="Bash")],
+            "an earlier turn's call": [prompt(), self.started(), prompt(OTHER)],
+            "recorded in two ways": [prompt(), self.started(), self.asks(query="SELECT 1")],
+            "one goes on in the background": [prompt(), self.started("toolu_0"), moved, prompt(OTHER), self.started()],
+            "a hook changes this tool's calls": [prompt(), rewritten, self.started()],
+        }.items():
+            with self.subTest(name):
+                call = self.asking(*entries)[0]
+                self.assertIsNone(call["input"] if name == "recorded in two ways" else call)
+
+    def test_a_helpers_open_call_to_the_same_server(self):
+        self.helper.parent.mkdir(parents=True)
+        for entries, found in (([self.asks("toolu_9")], False), ([self.asks("toolu_9"), result("toolu_9")], True),
+                               ([self.asks("toolu_9", "mcp__other__run")], True)):
+            with self.subTest(entries=len(entries), found=found):
+                self.helper.write_text("".join(json.dumps(entry) + "\n" for entry in entries))
+                self.assertEqual(self.asking(prompt(), self.started())[0] is not None, found)
+
+    def test_a_missing_transcript_is_unavailable(self):
+        with self.assertRaises(tr.Unavailable):
+            tr.asking_call(self.path, "example")
+
+
 if __name__ == "__main__":
     unittest.main()

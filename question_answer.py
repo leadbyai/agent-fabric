@@ -22,8 +22,14 @@ characters), every option's whole label and, under it, its whole description. A 
 not on the screen, or whose question, any label or any description would have to be cut, is never
 fingerprinted or offered: the chat is told to answer it on the agent's own screen, and nothing is typed into it.
 
-Fail closed: keys are sent only while the dialog's cursor still rests on option 1 (nobody is using it
-on the agent's own screen), its fingerprint (question + options) is unchanged since it was shown, and
+An MCP server's confirmation ("MCP server “…” requests your input", with an unnumbered Accept / Decline)
+is offered as 1) Accept 2) Decline, only in its pure form: no field to fill in, no link to open, and a
+message Claude Code drew in one uncut block. A yes there approves the tool call behind it, so Accept is
+offered only when that call is shown whole with the question (`with_call`); Decline always is.
+
+Fail closed: keys are sent only while the dialog's cursor still rests on option 1 (for an Accept /
+Decline: where it was when the question was shown), so nobody is using it on the agent's own screen,
+its fingerprint (question + options, and the call shown with them) is unchanged since it was shown, and
 the prompt below has no unsent draft. Every move is re-read and checked; a changed screen ends the
 attempt with the cursor put back where it was. Enter is pressed only on the verified target row, and
 the answer is reported only once the dialog has gone from the screen.
@@ -35,7 +41,8 @@ import hashlib
 import json
 import re
 import time
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from typing import Callable, Protocol
 
 import activity_line
@@ -81,6 +88,24 @@ PERSISTENT = re.compile(
 CONTROL = re.compile(r"[\x00-\x1f\x7f  ]")
 
 
+# An MCP server's confirmation, exactly as Claude Code 2.1.358 draws it (captured live): a rule from the
+# first column, the header, the message in one block indented by two, a blank line, both choices on one
+# row, a blank line and this footer, with nothing under it. A form's fields are indented by four and stand
+# after a blank line; a link, or unsent text at the prompt, has another footer. All of those are refused.
+MCP_DIALOG = re.compile(r"^\s*MCP server “")
+CONFIRM_RULE = re.compile(r"^─{8,}$")
+CONFIRM_HEADER = re.compile(r"^  MCP server “([^“”]+)” requests your input$")
+CONFIRM_ROW = re.compile(r"^  ([❯ ]) Accept  ([❯ ]) Decline$")
+CONFIRM_FOOTER = "  ↑/↓ to navigate · esc to cancel"
+# "It may permanently remove data" describes a deletion; it does not keep a permission.
+PERMANENT_LOSS = re.compile(r"(?i)\bpermanently (?:remove|delete|drop|erase|destroy|lose|overwrite)")
+MAX_CALL = 1500  # the tool call shown with a confirmation, after redaction
+# Why a confirmation's tool call is not shown (and Accept not offered).
+CALL_UNKNOWN = "it couldn't be matched to this question without doubt"
+CALL_TOO_LONG = "it is too long to show here in full"
+CALL_UNCLEAR = "it has characters or gaps that could hide part of it"
+
+
 @dataclass(frozen=True)
 class Option:
     number: int
@@ -88,10 +113,11 @@ class Option:
     detail: str         # the option's description lines, joined
     persistent: bool    # keeps a permission past this request: never chosen from OpenBot
     free_text: bool     # the dialog's own type-your-own row
+    unseen: bool = False  # approves a tool call that can't be shown: never chosen from OpenBot
 
     @property
     def answerable(self) -> bool:
-        return not self.persistent and not self.free_text
+        return not self.persistent and not self.free_text and not self.unseen
 
 
 @dataclass(frozen=True)
@@ -101,10 +127,20 @@ class Question:
     cursor: int                  # index of the row the dialog's cursor is on
     fingerprint: str             # sha256 of question + options (not the cursor); "" when not complete
     complete: bool = True        # the dialog's top (rule or header) was found above the question
+    server: str = ""             # the MCP server's name when this is its Accept / Decline confirmation
+    call: str = ""               # that confirmation's tool call as the person sees it; "" when not shown
+    call_problem: str = ""       # why the call is not shown
+    sent: tuple[str, ...] = ()   # ids of the agent's calls sent and still open when this was read
 
     @property
     def free_text_option(self) -> Option | None:
         return next((o for o in self.options if o.free_text and not o.persistent), None)
+
+    @property
+    def home(self) -> int:
+        """Where the cursor rests while nobody uses the dialog: option 1, or for an Accept / Decline
+        (which may start on either) where it was when this question was read."""
+        return self.cursor if self.server else 0
 
 
 class Pane(Protocol):
@@ -125,6 +161,10 @@ class Changed(Exception):
 
 class Busy(Exception):
     """Someone is using the dialog or the prompt on the agent's own screen. Nothing was typed."""
+
+
+class Unseen(Busy):
+    """The option approves a tool call that could not be shown. Nothing was typed."""
 
 
 class Failed(RuntimeError):
@@ -156,12 +196,46 @@ def fingerprint(text: str, options: list[tuple[str, str]]) -> str:
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
+def _parse_confirmation(lines: list[str]) -> Question | None:
+    """An MCP server's pure Accept / Decline confirmation at the bottom of the screen, or None for
+    anything else (a form, a link, a cut message, or a layout this module does not know)."""
+    end = next((i for i in range(len(lines) - 1, -1, -1) if lines[i]), -1)
+    if end < 6 or lines[end] != CONFIRM_FOOTER or lines[end - 1] or lines[end - 3]:
+        return None
+    found = CONFIRM_ROW.match(lines[end - 2])
+    if found is None or (found.group(1) == "❯") == (found.group(2) == "❯"):
+        return None
+    message: list[str] = []
+    at = end - 4
+    while at > 0 and not (header := CONFIRM_HEADER.match(lines[at])):
+        # One block of text at the message's own indent. A blank line or a deeper indent could be a form's
+        # field, and "…" is how Claude Code marks a message it cut ("… (+2 more lines)").
+        if not re.match(r"^  \S", lines[at]) or "…" in lines[at]:
+            return None
+        message.insert(0, lines[at].strip())
+        at -= 1
+    if at <= 0 or not message or not CONFIRM_RULE.match(lines[at - 1]):
+        return None
+    server, said = header.group(1), " ".join(message)
+    text = _collapse(f"MCP server “{server}” requests your input: {said}")
+    keeps = bool(PERSISTENT.search(PERMANENT_LOSS.sub("", said)))
+    options = (Option(1, "Accept", "", persistent=keeps, free_text=False, unseen=True),
+               Option(2, "Decline", "", persistent=False, free_text=False))
+    return Question(text=text, options=options, cursor=0 if found.group(1) == "❯" else 1,
+                    fingerprint=fingerprint(text, [(o.label, o.detail) for o in options]),
+                    server=server, call_problem=CALL_UNKNOWN)
+
+
 def parse(screen: str) -> Question | None:
     """The dialog at the bottom of a Claude Code screen, or None when none is recognised.
 
-    Recognised: numbered rows 1..N in order, exactly one of them carrying the cursor, followed by the
-    dialog footer, with only blank lines, rules and the options' description lines in between."""
+    Recognised: an MCP server's Accept / Decline confirmation (_parse_confirmation), or numbered rows
+    1..N in order, exactly one of them carrying the cursor, followed by the dialog footer, with only
+    blank lines, rules and the options' description lines in between."""
     lines = _plain(screen)
+    confirmation = _parse_confirmation(lines)
+    if confirmation is not None:
+        return confirmation
     footer = next((i for i in range(len(lines) - 1, -1, -1) if FOOTER.search(lines[i])), None)
     if footer is None:
         return None
@@ -169,6 +243,8 @@ def parse(screen: str) -> Question | None:
                   if (m := OPTION_ROW.match(lines[i])) and m.group("number") == "1"), None)
     if start is None:
         return None
+    if any(MCP_DIALOG.match(line) for line in lines[start:footer]):
+        return None  # a numbered list in the conversation above an MCP server's form or link
     rows: list[dict] = []
     for line in lines[start:footer]:
         match = OPTION_ROW.match(line)
@@ -222,6 +298,59 @@ def parse(screen: str) -> Question | None:
                     complete=complete)
 
 
+def _input_lines(name: str, value: object, pad: str = "") -> list[str]:
+    """One argument of a tool call as "name: value" lines, redacted. Line breaks are kept (joining lines
+    could turn a command into what looks like a comment), the lines of a long text indented under it."""
+    name = name if re.fullmatch(r"[\w.-]+", name) else json.dumps(name, ensure_ascii=False)
+    if activity_line.redact(f"{name}: x") != f"{name}: x":
+        return [f"{pad}{name}: …"]
+    if isinstance(value, (dict, list)) and value:
+        items = value.items() if isinstance(value, dict) else enumerate(value, start=1)
+        return [f"{pad}{name}:"] + [line for key, item in items for line in _input_lines(str(key), item, pad + "  ")]
+    if not isinstance(value, str) or not value:
+        return [f"{pad}{name}: {json.dumps(value)}"]
+    lines = activity_line.redact(value.replace("\r\n", "\n")).split("\n")
+    if len(lines) == 1:
+        return [f"{pad}{name}: {lines[0]}"]
+    return [f"{pad}{name}:"] + [f"{pad}    {line}" for line in lines]
+
+
+def _call_shown(call: dict) -> tuple[str, str]:
+    """(the tool call as the person sees it, "") or ("", why it can't be shown whole)."""
+    given = call["input"]
+    if not isinstance(given, dict):
+        return "", CALL_UNKNOWN
+    shown = "\n".join(line for name, value in given.items() for line in _input_lines(str(name), value))
+    if len(shown) > MAX_CALL:
+        return "", CALL_TOO_LONG
+    # Control, invisible and text-direction characters, and a gap wide enough to push text out of sight.
+    if (any(c not in "\n\t" and (unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp"))
+            for c in shown) or re.search(r"\S[^\S\n]{40,}\S", shown)):
+        return "", CALL_UNCLEAR
+    fence = "`" * max(3, 1 + max((len(run) for run in re.findall("`+", shown)), default=0))
+    hidden = ""
+    if "…" in shown:
+        hidden = " What looks like a secret, or has 32 or more characters in one piece, is shown as …"
+    return f"The tool call it is about ({call['tool']}):{hidden}\n{fence}\n{shown or '(no input)'}\n{fence}", ""
+
+
+def with_call(question: Question, call: dict | None, sent: tuple[str, ...] = ()) -> Question:
+    """An MCP server's confirmation together with the tool call it is about ({"id", "tool", "input"}, from
+    the agent's own transcript; None when that call can't be told without doubt). The call becomes part of
+    the fingerprint, so an answer never reaches the same question about another call. Only a call that is
+    shown whole makes Accept available. Any other question is returned as it is. `sent`: Question.sent."""
+    if not question.server or not question.fingerprint:
+        return question
+    question = replace(question, sent=sent)
+    if call is None:
+        return question
+    shown, why = _call_shown(call)
+    data = json.dumps([question.fingerprint, call["id"], call["tool"], call["input"]], sort_keys=True)
+    return replace(question, call=shown, call_problem=why,
+                   fingerprint=hashlib.sha256(data.encode("utf-8")).hexdigest(),
+                   options=tuple(replace(o, unseen=o.unseen and not shown) for o in question.options))
+
+
 # ---------------------------------------------------------------- what the person sees
 
 
@@ -272,14 +401,19 @@ def held_line(title: str, question: Question) -> str:
     rows = []
     for option in question.options:
         row = f"{option.number}) {shown_text(option.label)}"
-        if option.persistent:
+        if option.persistent or option.unseen:
             row += " [only on its screen]"
         elif option.free_text:
             row += ' [send "answer: <your words>"]'
         if option.detail:
             row += f"\n   {shown_text(option.detail)}"
         rows.append(row)
-    return (f"{title} is asking ({reply_hint(question)}): {shown_text(question.text)}\n"
+    call = ""
+    if question.server:
+        call = "\n" + (question.call or (
+            f"The tool call it is about can't be shown here: {question.call_problem}. Read it on {title}'s own "
+            f"screen (ctrl+o there shows calls in full), or decline and ask {title} for it.")) + "\n"
+    return (f"{title} is asking ({reply_hint(question)}): {shown_text(question.text)}\n" + call
             + "\n".join(rows))
 
 
@@ -297,8 +431,8 @@ def display_label(option: Option) -> str:
 
 @dataclass(frozen=True)
 class Match:
-    kind: str                    # "option", "free_text", "persistent", "needs_words", "no_free_text",
-                                 # "empty", "bad_words"
+    kind: str                    # "option", "free_text", "persistent", "unseen", "needs_words",
+                                 # "no_free_text", "empty", "bad_words"
     option: Option | None = None
     words: str | None = None
 
@@ -327,6 +461,8 @@ def _option_for(question: Question, text: str) -> Option | None:
 def _resolve(option: Option) -> Match:
     if option.persistent:
         return Match("persistent", option)
+    if option.unseen:
+        return Match("unseen", option)
     if option.free_text:
         return Match("needs_words", option)
     return Match("option", option)
@@ -367,22 +503,30 @@ def prompt_has_draft(styled: str) -> bool:
 
 
 class Driver:
-    def __init__(self, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic):
-        self.sleep, self.clock = sleep, clock
+    def __init__(self, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+                 with_call: Callable[[Question], Question] = lambda question: question):
+        """`with_call` adds the tool call an MCP server's confirmation is about, read anew each time (the
+        module's with_call, with the caller's way to find that call). Without it such a call counts as
+        unknown."""
+        self.sleep, self.clock, self.with_call = sleep, clock, with_call
+
+    def _read(self, pane: Pane) -> Question | None:
+        current = parse(pane.screen())
+        return self.with_call(current) if current is not None else None
 
     def check(self, pane: Pane, expected: Question) -> Question:
         """The checks made immediately before any key: the same dialog, untouched, no draft."""
-        current = parse(pane.screen())
+        current = self._read(pane)
         if current is None or current.fingerprint != expected.fingerprint:
             raise Changed(current)
-        if current.cursor != 0:
+        if current.cursor != expected.home:
             raise Busy("someone is using the question")
         if prompt_has_draft(pane.styled()):
             raise Busy("there is unsent text at the prompt")
         return current
 
     def _read_same(self, pane: Pane, expected: Question, *, allow_label_change: int | None = None) -> Question:
-        current = parse(pane.screen())
+        current = self._read(pane)
         if current is None:
             raise Changed(None)
         if current.fingerprint != expected.fingerprint:
@@ -401,10 +545,36 @@ class Driver:
             self.sleep(POLL_SECONDS / 2)
         raise Failed("the cursor could not be moved to that option")
 
+    def _switch(self, read: Callable[[], Question], pane: Pane, target: int) -> None:
+        """Move between Accept and Decline. Up and Down both go to the other one (the row wraps, seen
+        live), so a second key sent on a screen that lags would undo the first: one key, then wait until
+        the screen shows it."""
+        if read().cursor == target:
+            return
+        pane.keys("Down" if target else "Up")
+        deadline = self.clock() + SETTLE_SECONDS
+        while True:
+            self.sleep(POLL_SECONDS / 2)
+            if read().cursor == target:
+                return
+            if self.clock() >= deadline:
+                raise Failed("the cursor could not be moved to that option")
+
     def _restore(self, pane: Pane, expected: Question) -> None:
-        """Put the cursor back on option 1 when nothing else changed; leave anything else alone."""
+        """Put the cursor back where it was when nothing else changed; leave anything else alone. For an
+        Accept / Decline only the dialog itself has to be the same, not the call behind it: the cursor is
+        never left on Accept."""
+        def same_dialog() -> Question:
+            current = parse(pane.screen())
+            if current is None or (current.server, current.text) != (expected.server, expected.text):
+                raise Changed(current)
+            return current
+
         try:
-            self._move(pane, expected, 0)
+            if expected.server:
+                self._switch(same_dialog, pane, expected.home)
+            else:
+                self._move(pane, expected, expected.home)
         except (Changed, Failed, RuntimeError, OSError):
             pass
 
@@ -429,6 +599,11 @@ class Driver:
             current = parse(screen)
             if current is None:
                 return "closed"
+            current = self.with_call(current)
+            if current.server and not current.call and current.text == expected.text:
+                # The same words. Another call sent since then asks them again (calls are sent one by one,
+                # so the answered one has ended); without one, the old dialog is still drawn.
+                return current if set(current.sent) - set(expected.sent) else None
             if current.fingerprint != expected.fingerprint and not (
                     expected.free_text_option and len(current.options) == len(expected.options)
                     and current.cursor == expected.free_text_option.number - 1):
@@ -447,13 +622,18 @@ class Driver:
             raise ValueError("A persistent-permission option is never chosen from here")
         if option.free_text != (words is not None):
             raise ValueError("Own words go only into the dialog's own text row")
+        if option.unseen:
+            raise Unseen(f"what it approves can't be shown here, so {option.label} works only")
         self.check(pane, expected)
         target = option.number - 1
         moved = False
         try:
-            if target:
+            if target != expected.home:
                 moved = True
-                self._move(pane, expected, target)
+                if expected.server:
+                    self._switch(lambda: self._read_same(pane, expected), pane, target)
+                else:
+                    self._move(pane, expected, target)
             current = self._read_same(pane, expected)
             if current.cursor != target:
                 raise Failed("the dialog moved before the answer")
@@ -462,7 +642,7 @@ class Driver:
                 self._wait_for_words(pane, expected, target, words)
         except (Changed, Failed, RuntimeError, OSError) as exc:
             if moved:
-                # Back to option 1, one checked key at a time: _restore re-reads the dialog before every
+                # Back to where it was, one checked key at a time: _restore re-reads the dialog before every
                 # key and stops at the first difference, so words that did get typed are left alone.
                 self._restore(pane, expected)
             if isinstance(exc, Failed):
