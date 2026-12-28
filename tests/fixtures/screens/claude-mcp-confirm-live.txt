@@ -1,0 +1,17 @@
+❯ This is a test with no real database. Call the execute_sql tool once with project_id abcdefghijklmnopqrst and
+  exactly this query, then say what it returned: DELETE FROM test_rows WHERE id < 100; DROP TABLE old_rows;
+
+● Calling confirmtest · 13s…
+  ⎿  "DELETE FROM test_rows WHERE id < 100; DROP TABLE old_rows;"
+
+───────────────────────────────────────────────────────────────────────────────────────────────── zz elicitation test ─
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  MCP server “confirmtest” requests your input
+  This SQL includes destructive operations (DROP, DELETE, TRUNCATE or UPDATE without WHERE).
+  It may permanently remove data, tables, schemas or other objects.
+  Run it on project abcdefghijklmnopqrst?
+
+    Accept  ❯ Decline
+
+  ↑/↓ to navigate · esc to cancel

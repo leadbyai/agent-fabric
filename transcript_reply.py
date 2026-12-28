@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 # The most of a transcript read from its end. A turn far larger than this is not looked for.
@@ -259,6 +260,90 @@ def turn_running(path: Path, marker_id: str) -> bool | None:
     if turn is None:
         return None
     return not turn["ended"] and not turn["final"]
+
+
+# The result Claude Code writes for an MCP call that goes on in the background: the call is still open.
+BACKGROUNDED = re.compile(r'\AMCP tool ".{0,300}?\bbackground\b', re.DOTALL)
+
+
+@lru_cache(maxsize=256)
+def _open_calls(path: Path, _stamp: tuple[int, int]) -> tuple[dict, ...]:
+    """The tool calls in this transcript without a result, as {"id", "name", "input", "started", "moved",
+    "current", "rewritten"}. Cached per file state (`_stamp`), since a dialog may stay open for long.
+
+    started:   Claude Code recorded the call as sent ("call-started", written at once; the message with the
+               call itself may follow only when the call ends).
+    moved:     it goes on in the background.
+    current:   it belongs to the turn that is going on. A call of an earlier turn was given up.
+    rewritten: a hook has changed a call to this tool before. The input recorded is the model's own, and
+               the hook's change is written only once the call has ended."""
+    entries = _entries(path)
+    turn = max((i for i, entry in enumerate(entries) if _is_person(entry)), default=0)
+    calls: dict[str, dict] = {}
+    done: set[str] = set()
+    moved: set[str] = set()
+    rewritten: set[str] = set()
+
+    def seen(index: int, call_id: object, name: object, given: object, started: bool) -> None:
+        call = calls.setdefault(str(call_id), {"id": str(call_id), "name": str(name), "input": given,
+                                               "started": False, "current": index >= turn})
+        call["started"] = call["started"] or started
+        if call["input"] != given:
+            call["input"] = None  # recorded in two ways: which one was sent is not known
+
+    for index, entry in enumerate(entries):
+        if entry.get("type") == "call-started":
+            seen(index, entry.get("toolUseId"), entry.get("name"), entry.get("input"), True)
+        hook = entry.get("attachment")
+        if isinstance(hook, dict) and hook.get("hookEvent") == "PreToolUse" and "updatedInput" in str(hook):
+            rewritten.add(str(hook.get("hookName")).partition(":")[2])
+        content = (entry.get("message") or {}).get("content") if entry.get("type") in ("assistant", "user") else None
+        for part in content if isinstance(content, list) else []:
+            if not isinstance(part, dict):
+                continue
+            if entry["type"] == "assistant" and part.get("type") == "tool_use":
+                seen(index, part.get("id"), part.get("name"), part.get("input"), False)
+            elif entry["type"] == "user" and part.get("type") == "tool_result":
+                result = str(part.get("tool_use_id"))
+                (moved if BACKGROUNDED.match(_text(part.get("content"))) else done).add(result)
+    return tuple({**call, "moved": call["id"] in moved, "rewritten": call["name"] in rewritten}
+                 for call in calls.values() if call["id"] not in done)
+
+
+def asking_call(path: Path, server: str) -> tuple[dict | None, tuple[str, ...]]:
+    """(call, sent): the tool call that MCP server `server`'s confirmation on the pane's screen is about,
+    as {"id", "tool", "input"}, or None when that can't be told without doubt; and the ids of this turn's
+    calls that were sent and have no result yet.
+
+    A server asks while it handles a call, so the call is the only one that can be it when: exactly one
+    call is open in this conversation, it is to that server, Claude Code recorded it as sent, and none of
+    the session's helper agents (`<session id>/…/*.jsonl`) has a call to that server open. A call queued
+    behind it was not sent yet, and Claude Code records it only when it is. The results of calls made
+    together may be written only when the last one ends, so after the first of them there are two open
+    calls and no telling. Raises Unavailable when a transcript cannot be read."""
+    # Claude Code's name for a server in its tools' names; its own connectors have repeats joined.
+    key = re.sub(r"[^A-Za-z0-9_-]", "_", server)
+    if server.startswith("claude.ai "):
+        key = re.sub(r"_+", "_", key).strip("_")
+    prefix = f"mcp__{key}__"
+
+    def open_calls(file: Path) -> tuple[dict, ...]:
+        try:
+            state = file.stat()
+        except OSError as exc:
+            raise Unavailable("transcript unreadable") from exc
+        return _open_calls(file, (state.st_mtime_ns, state.st_size))
+
+    live = [call for call in open_calls(path)
+            if call["current"] or (call["moved"] and call["name"].startswith(prefix))]
+    sent = tuple(call["id"] for call in live if call["started"])
+    if (len(live) != 1 or live[0]["moved"] or live[0]["rewritten"] or not sent
+            or not live[0]["name"].startswith(prefix)):
+        return None, sent
+    for helper in path.with_suffix("").rglob("*.jsonl"):
+        if any(call["name"].startswith(prefix) for call in open_calls(helper)):
+            return None, sent
+    return {"id": live[0]["id"], "tool": live[0]["name"][len(prefix):], "input": live[0]["input"]}, sent
 
 
 def reply_for(path: Path, marker_id: str, pane_idle: bool) -> str | None:
