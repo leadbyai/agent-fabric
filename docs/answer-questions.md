@@ -133,16 +133,17 @@ offered as `1) Accept` `2) Decline`, answered by number or label like any other 
   three lines of a longer one, then "… (+2 more lines)") are not offered: the run holds, and the answer is
   given on the agent's own screen.
 - **The tool call is shown with it.** A yes approves that call, so the question carries the tool's name and
-  its whole input: redacted as everywhere else (which also hides a name of 32 or more characters; the
-  question says when something is hidden), line breaks kept, in a code block, up to 1,500 characters. The
-  call and its id are part of the fingerprint: an answer never reaches the same words about another call.
+  its whole input, line breaks kept, in a code block, up to 4,000 characters. It is never shown with a gap:
+  a call holding anything redaction would hide counts as one that can't be shown. UUIDs and long names made
+  of plain words are not taken for secrets here, because they say which row or table is meant. The call and
+  its id are part of the fingerprint: an answer never reaches the same words about another call.
 - **When the call can't be shown, Accept is `[only on its screen]`** and only Decline can be chosen; the
-  question says why and where to read the call. That is so when the call is too long, holds invisible or
-  text-direction characters or a wide gap, or can't be tied to the question without doubt. It is tied only
-  when the agent's transcript shows exactly one open call, recorded as sent (`call-started`: checked on
-  Claude Code 2.1.358; 2.1.346 has no such record), to the server that asks, and no helper agent of that
-  session has a call to that server open. With `OPENBOT_BRIDGE_TRANSCRIPT_FALLBACK=0`, or a pane on a
-  remote machine, the transcript is not read.
+  question says why and where to read the call. That is so when the call is too long, holds what looks like
+  a secret, holds invisible or text-direction characters or a wide gap, or can't be tied to the question
+  without doubt. It is tied only when the agent's transcript shows exactly one open call, recorded as sent
+  (`call-started`: checked on Claude Code 2.1.353 and 2.1.358; 2.1.346 has no such record), to the server
+  that asks, and no helper agent of that session has a call to that server open. With
+  `OPENBOT_BRIDGE_TRANSCRIPT_FALLBACK=0`, or a pane on a remote machine, the transcript is not read.
 - **Two calls made together:** the first one's question shows its call. The second one's may not, because
   Claude Code can write the first result only once both have ended; until then two calls are open.
 - **A `PreToolUse` hook that rewrites a call's input** is a limit: while the question is open the

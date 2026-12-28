@@ -584,17 +584,28 @@ class ConfirmTests(unittest.TestCase):
         self.assertIn('\n````\nquery:\n    SELECT 1; -- one\n    DROP TABLE `a`;\n    ```\ntables:\n  1: a\n  2:\n'
                       '    b: 2\nforce: true\nnote: ""\n````\n', qa.held_line("Demo", q))
 
-    def test_secrets_in_the_call_are_redacted_and_said_so(self):
-        q = self.shown(call={**CALL, "input": {"query": "SET x = 'Bearer abcdefghijklmnop123';", "password": "two words"}})
+    def test_a_call_with_a_secret_is_never_shown_with_a_gap(self):
+        for given in ({"query": "SET x = 'Bearer abcdefghijklmnop123';"}, {"password": "two words"},
+                      {"options": {"api_key": "k1"}}, {"query": "SELECT '" + "a1B2" * 10 + "';"},
+                      {"query": "SET token=reset_all_of_the_customer_rows_now;"}):
+            with self.subTest(given=given):
+                q = self.shown(call={**CALL, "input": given})
+                self.assertEqual((q.call, q.call_problem, q.options[0].answerable), ("", qa.CALL_SECRET, False))
+                line = qa.held_line("Demo", q)
+                for value in ("abcdefghijklmnop123", "two words", "k1", "a1B2", "reset_all_of"):
+                    self.assertNotIn(value, line)
+
+    def test_long_names_ids_and_rulers_are_shown_as_they_are(self):
+        query = ("-- " + "-" * 40 + "\nDELETE FROM old_orders_archive_of_the_last_season_2026\n"
+                 "WHERE id = '123e4567-e89b-42d3-a456-426614174000'; -- was: a…b")
+        q = self.shown(call={**CALL, "input": {"query": query}})
         line = qa.held_line("Demo", q)
-        self.assertNotIn("abcdefghijklmnop123", line)
-        self.assertNotIn("two words", line)
-        self.assertIn("(execute_sql): What looks like a secret, or has 32 or more characters in one piece, is "
-                      "shown as …\n", line)
+        for row in query.split("\n"):
+            self.assertIn(row, line)
         self.assertTrue(q.options[0].answerable)
 
     def test_without_the_whole_call_only_decline_is_offered(self):
-        long = {**CALL, "input": {"query": "DELETE FROM t; " * 200}}
+        long = {**CALL, "input": {"query": "DELETE FROM t; " * 300}}
         hidden = {**CALL, "input": {"query": "SELECT 1;‮ DROP TABLE t;"}}
         gap = {**CALL, "input": {"query": "SELECT 1;" + " " * 200 + "DROP TABLE t;"}}
         for call, why in ((None, qa.CALL_UNKNOWN), (long, qa.CALL_TOO_LONG), (hidden, qa.CALL_UNCLEAR),

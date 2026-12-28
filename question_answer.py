@@ -99,11 +99,17 @@ CONFIRM_ROW = re.compile(r"^  ([❯ ]) Accept  ([❯ ]) Decline$")
 CONFIRM_FOOTER = "  ↑/↓ to navigate · esc to cancel"
 # "It may permanently remove data" describes a deletion; it does not keep a permission.
 PERMANENT_LOSS = re.compile(r"(?i)\bpermanently (?:remove|delete|drop|erase|destroy|lose|overwrite)")
-MAX_CALL = 1500  # the tool call shown with a confirmation, after redaction
+MAX_CALL = 4000  # the tool call shown with a confirmation
 # Why a confirmation's tool call is not shown (and Accept not offered).
 CALL_UNKNOWN = "it couldn't be matched to this question without doubt"
 CALL_TOO_LONG = "it is too long to show here in full"
 CALL_UNCLEAR = "it has characters or gaps that could hide part of it"
+CALL_SECRET = "part of it looks like a secret"
+# Long runs that redaction would take for a secret although a person has to see them to judge a call: a
+# UUID (which row), a name of plain words and short numbers joined by "_" (which table), a comment's ruler.
+CALL_PLAIN = re.compile(
+    r"(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|"
+    r"(?:[a-z]{1,20}|\d{1,4})(?:_(?:[a-z]{1,20}|\d{1,4}))+|-+|=+")
 
 
 @dataclass(frozen=True)
@@ -298,18 +304,22 @@ def parse(screen: str) -> Question | None:
                     complete=complete)
 
 
+def _secret(text: str) -> bool:
+    """Whether redaction would hide anything in this text, apart from CALL_PLAIN."""
+    plain = activity_line.LONG_TOKEN.sub(lambda m: "x" if CALL_PLAIN.fullmatch(m.group()) else m.group(), text)
+    return activity_line.redact(plain) != plain
+
+
 def _input_lines(name: str, value: object, pad: str = "") -> list[str]:
-    """One argument of a tool call as "name: value" lines, redacted. Line breaks are kept (joining lines
-    could turn a command into what looks like a comment), the lines of a long text indented under it."""
+    """One argument of a tool call as "name: value" lines. Line breaks are kept (joining lines could turn
+    a command into what looks like a comment), the lines of a long text indented under it."""
     name = name if re.fullmatch(r"[\w.-]+", name) else json.dumps(name, ensure_ascii=False)
-    if activity_line.redact(f"{name}: x") != f"{name}: x":
-        return [f"{pad}{name}: …"]
     if isinstance(value, (dict, list)) and value:
         items = value.items() if isinstance(value, dict) else enumerate(value, start=1)
         return [f"{pad}{name}:"] + [line for key, item in items for line in _input_lines(str(key), item, pad + "  ")]
     if not isinstance(value, str) or not value:
         return [f"{pad}{name}: {json.dumps(value)}"]
-    lines = activity_line.redact(value.replace("\r\n", "\n")).split("\n")
+    lines = value.replace("\r\n", "\n").split("\n")
     if len(lines) == 1:
         return [f"{pad}{name}: {lines[0]}"]
     return [f"{pad}{name}:"] + [f"{pad}    {line}" for line in lines]
@@ -321,6 +331,8 @@ def _call_shown(call: dict) -> tuple[str, str]:
     if not isinstance(given, dict):
         return "", CALL_UNKNOWN
     shown = "\n".join(line for name, value in given.items() for line in _input_lines(str(name), value))
+    if _secret(shown):
+        return "", CALL_SECRET  # never shown with a gap: what is approved has to be seen whole
     if len(shown) > MAX_CALL:
         return "", CALL_TOO_LONG
     # Control, invisible and text-direction characters, and a gap wide enough to push text out of sight.
@@ -328,10 +340,7 @@ def _call_shown(call: dict) -> tuple[str, str]:
             for c in shown) or re.search(r"\S[^\S\n]{40,}\S", shown)):
         return "", CALL_UNCLEAR
     fence = "`" * max(3, 1 + max((len(run) for run in re.findall("`+", shown)), default=0))
-    hidden = ""
-    if "…" in shown:
-        hidden = " What looks like a secret, or has 32 or more characters in one piece, is shown as …"
-    return f"The tool call it is about ({call['tool']}):{hidden}\n{fence}\n{shown or '(no input)'}\n{fence}", ""
+    return f"The tool call it is about ({call['tool']}):\n{fence}\n{shown or '(no input)'}\n{fence}", ""
 
 
 def with_call(question: Question, call: dict | None, sent: tuple[str, ...] = ()) -> Question:
