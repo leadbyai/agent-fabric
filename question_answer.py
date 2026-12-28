@@ -100,11 +100,24 @@ CONFIRM_FOOTER = "  ↑/↓ to navigate · esc to cancel"
 # "It may permanently remove data" describes a deletion; it does not keep a permission.
 PERMANENT_LOSS = re.compile(r"(?i)\bpermanently (?:remove|delete|drop|erase|destroy|lose|overwrite)")
 MAX_CALL = 4000  # the tool call shown with a confirmation
+# How that call is drawn. OpenBot's code block neither wraps nor grows: what is wider than the person's
+# screen, or below about 20 rows, is out of sight until they scroll inside it. So every row is folded to
+# what a phone 360 px wide shows (measured in a chat), a folded row goes on under FOLD, and a longer call
+# is shown in several blocks.
+CALL_WIDTH = 30
+FOLD = "↪ "
+ROWS_PER_BLOCK = 18
+MAX_CALL_ROWS = 200
+MAX_BLANK_ROWS = 2  # in a row; more could push the rest of a call off the screen
 # Why a confirmation's tool call is not shown (and Accept not offered).
 CALL_UNKNOWN = "it couldn't be matched to this question without doubt"
 CALL_TOO_LONG = "it is too long to show here in full"
 CALL_UNCLEAR = "it has characters or gaps that could hide part of it"
 CALL_SECRET = "part of it looks like a secret"
+# What a shown call may hold: Latin, Greek, Cyrillic, common punctuation and symbols, Chinese, Japanese and
+# Korean, emoji. Elsewhere are characters that draw as nothing, many columns wide, or from right to left.
+SEEN = re.compile(r"[ -~¡-\u024f\u0370-\u052f\u2010-\u2027\u2030-\u205e\u20a0-\u20cf\u2100-\u23ff\u2500-\u27bf"
+                  r"\u3041-\u30ff\u4e00-\u9fff\uac00-\ud7a3\uff01-\uff5e\U0001f300-\U0001faff]")
 # Long runs that redaction would take for a secret although a person has to see them to judge a call: a
 # UUID (which row), a name of plain words and short numbers joined by "_" (which table), a comment's ruler.
 CALL_PLAIN = re.compile(
@@ -322,7 +335,42 @@ def _input_lines(name: str, value: object, pad: str = "") -> list[str]:
     lines = value.replace("\r\n", "\n").split("\n")
     if len(lines) == 1:
         return [f"{pad}{name}: {lines[0]}"]
-    return [f"{pad}{name}:"] + [f"{pad}    {line}" for line in lines]
+    return [f"{pad}{name}:"] + [f"{pad}  {line}" for line in lines]
+
+
+def _hides(char: str) -> bool:
+    """A character that is not in SEEN, or is a control or a mark drawn over its neighbour."""
+    return char not in "\n\t" and (not SEEN.fullmatch(char) or unicodedata.category(char)[0] in "CM")
+
+
+def _fold(line: str) -> list[str]:
+    """One line as rows no wider than CALL_WIDTH, cut after a space where there is one in the second half."""
+    rows, lead = [], ""
+    while True:
+        room, used, cut = CALL_WIDTH - len(lead), 0, 0
+        for char in line:
+            used += 2 if unicodedata.east_asian_width(char) in "WF" else 1
+            if used > room:
+                break
+            cut += 1
+        if cut == len(line):
+            return rows + [lead + line]
+        cut = line.rfind(" ", room // 2, cut) + 1 or cut
+        rows.append(lead + line[:cut])
+        line, lead = line[cut:], FOLD
+
+
+def _drawn(shown: str) -> list[str] | None:
+    """The call's text as the rows drawn in the chat, or None when part of it could go unseen."""
+    if FOLD.strip() in shown or any(map(_hides, shown)):
+        return None
+    rows = [row for line in shown.split("\n") for row in _fold(line.expandtabs(4))]
+    blank = 0
+    for row in rows:
+        blank = 0 if row.removeprefix(FOLD).strip() else blank + 1
+        if blank > MAX_BLANK_ROWS:
+            return None
+    return rows
 
 
 def _call_shown(call: dict) -> tuple[str, str]:
@@ -335,12 +383,18 @@ def _call_shown(call: dict) -> tuple[str, str]:
         return "", CALL_SECRET  # never shown with a gap: what is approved has to be seen whole
     if len(shown) > MAX_CALL:
         return "", CALL_TOO_LONG
-    # Control, invisible and text-direction characters, and a gap wide enough to push text out of sight.
-    if (any(c not in "\n\t" and (unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp"))
-            for c in shown) or re.search(r"\S[^\S\n]{40,}\S", shown)):
+    rows = _drawn(shown)
+    if rows is None:
         return "", CALL_UNCLEAR
+    if len(rows) > MAX_CALL_ROWS:
+        return "", CALL_TOO_LONG
     fence = "`" * max(3, 1 + max((len(run) for run in re.findall("`+", shown)), default=0))
-    return f"The tool call it is about ({call['tool']}):\n{fence}\n{shown or '(no input)'}\n{fence}", ""
+    blocks = ["\n".join(rows[i:i + ROWS_PER_BLOCK]) for i in range(0, len(rows), ROWS_PER_BLOCK)]
+    text = f"The tool call it is about ({call['tool']})"
+    if len(blocks) == 1:
+        return f"{text}:\n{fence}\n{blocks[0] or '(no input)'}\n{fence}", ""
+    return f"{text}, in {len(blocks)} parts:" + "".join(
+        f"\n\nPart {i} of {len(blocks)}:\n{fence}\n{block}\n{fence}" for i, block in enumerate(blocks, start=1)), ""
 
 
 def with_call(question: Question, call: dict | None, sent: tuple[str, ...] = ()) -> Question:

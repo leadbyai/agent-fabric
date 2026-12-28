@@ -3236,12 +3236,12 @@ class AnswerQuestionTests(BridgeTests):
              "Run it on project abcdefghijklmnopqrst?\n\n")
 
     def test_confirmation_is_shown_with_its_call_and_accepted(self):
+        from test_question_answer import SHOWN_CALL
         self.asks_to_confirm()
         status, body = self.post(self.chat("Please clean up the test rows", "r-orig"))
         self.assertEqual(self.reply_text(body), (
             self.MID_TURN + "\n\nDemo is asking (reply 1–2 to answer): " + self.ASKED
-            + "The tool call it is about (execute_sql):\n```\nproject_id: abcdefghijklmnopqrst\n"
-            "query: DELETE FROM test_rows WHERE id < 100; DROP TABLE old_rows;\n```\n1) Accept\n2) Decline\n\n"
+            + SHOWN_CALL + "1) Accept\n2) Decline\n\n"
             "Reply 1–2 to answer. Its reply to your message comes back with your answer. If you answer on its own "
             "screen instead, that reply won't come to this chat: it stays on Demo's own screen, and in its live "
             "session where one is set up."))
@@ -3300,6 +3300,55 @@ class AnswerQuestionTests(BridgeTests):
         from test_question_answer import CONFIRM_FORM
         self.assertEqual(self.held_lines_mid_turn(CONFIRM_FORM), [self.IS_IN + "."])
         self.assertEqual((self.typed, self.bridge.OFFERS), ([], {}))
+
+    def half_drawn_once(self):
+        """The first reading of the open dialog finds it half drawn, every later one whole."""
+        whole, seen = self.bridge.question_answer.parse, []
+
+        def parse(screen):
+            question = whole(screen)
+            if question is not None:
+                seen.append(question)
+            return question if len(seen) != 1 else None
+        patcher = patch.object(self.bridge.question_answer, "parse", parse)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_progress_line_never_counts_as_showing_the_question(self):
+        # OpenBot cuts that line to one short row. The next pass ends the run with the whole question.
+        self.asks_to_confirm()
+        self.half_drawn_once()
+        status, body = self.post(self.chat("Please clean up the test rows", "r-orig"))
+        held = [e["value"]["line"] for e in self.events(body) if e.get("name") == "agent-fabric.progress"
+                and e["value"].get("state") == "held" and e["value"].get("line")]
+        self.assertEqual(held, [self.IS_IN + "."])
+        self.assertIn("DROP TABLE", self.reply_text(body))
+        self.assertIsNotNone(self.bridge.offer_origin("Main", "wA:p1", "t1"))
+
+    def test_the_same_for_a_message_that_is_not_in_yet(self):
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        self.bridge.OFFERS.clear()                     # this chat was shown nothing
+        self.half_drawn_once()
+        status, body = self.post(self.chat("and the logs too", "r-later"))
+        self.assertTrue(self.reply_text(body).startswith("Your message wasn't sent to Demo because it's waiting on this"))
+        self.assertIn("DROP TABLE", self.reply_text(body))
+        self.assertNotIn("is asking", "".join(str(e["value"].get("line")) for e in self.events(body)
+                                              if e.get("name") == "agent-fabric.progress"))
+
+    def test_a_later_message_keeps_the_original_request_and_renews_the_time_limit(self):
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        offer = self.bridge.OFFERS[("Main", "wA:p1")]["t1"]
+        until, origin = offer["until"], offer["origin"]
+        later, result = self.in_background(self.chat("and the logs too", "r-later"))
+        time.sleep(0.4)
+        offer = self.bridge.OFFERS[("Main", "wA:p1")]["t1"]
+        self.assertGreater(offer["until"], until)
+        self.assertEqual((offer["origin"], origin["marker"]), (origin, self.marker()))
+        status, body = self.post(self.chat("1", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Accept.\n\nReply from Main/wA:p1")
+        self.release(later)
 
     def test_a_cursor_moved_while_a_later_message_is_held_still_counts_as_in_use(self):
         # The held line is read again and again; "untouched" stays where the cursor was when first shown.

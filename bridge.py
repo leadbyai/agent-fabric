@@ -596,6 +596,14 @@ def current_offer(session: str, pane_id: str, thread: str):
         return offer["question"]
 
 
+def extend_offer(session: str, pane_id: str, thread: str) -> None:
+    """The question is still open and this chat was shown it before: only the time limit starts again."""
+    with OFFERS_GUARD:
+        offer = OFFERS.get((session, pane_id), {}).get(thread)
+        if offer is not None:
+            offer["until"] = time.monotonic() + offer_seconds()
+
+
 def offer_origin(session: str, pane_id: str, thread: str) -> dict | None:
     with OFFERS_GUARD:
         offer = OFFERS.get((session, pane_id), {}).get(thread)
@@ -2131,27 +2139,33 @@ class Handler(BaseHTTPRequestHandler):
         return self.with_call(session, pane_id, agent, question_answer.parse(screen)) if screen else None
 
     def held_line_for(self, session: str, pane_id: str, agent: dict, submitted: bool = False) -> str:
-        """The held-progress line. In an answering chat it shows the question, every option and how to
-        reply, and remembers that this chat was shown this exact question; otherwise as before.
+        """The held-progress line. In an answering chat it shows the question again once a reply has shown
+        it in full. OpenBot cuts this line to one short row, so it never counts as showing a question: until
+        a reply has, it only says that the agent waits (the next pass ends the run with that reply).
         `submitted`: the message is already in, and the question came while the agent works on it."""
         title = agent_title(agent, pane_id)
         ctx = self.answer_ctx
         if ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude":
             question = self.open_dialog(session, pane_id, agent)
+            if question is not None and question_answer.problem(question):
+                return question_answer.cannot_answer_line(title, question)
             if question is not None:
-                return self.show_question(session, pane_id, title, question)
+                before = current_offer(session, pane_id, ctx["thread"])
+                if before is not None and before.fingerprint == question.fingerprint:
+                    extend_offer(session, pane_id, ctx["thread"])
+                    return question_answer.held_line(title, before)
+                if not any(o.answerable for o in question.options) and question.free_text_option is None:
+                    return question_answer.held_line(title, question)  # nothing in it can be chosen here
         return held_line(title, held_question(session, pane_id), submitted)
 
     def show_question(self, session: str, pane_id: str, title: str, question) -> str:
-        """The question in full, remembered as shown to this chat so it may be answered from it. A
+        """The question in full, remembered as shown to this chat so it may be answered from it. Only for a
+        text that goes out as a reply: a progress line is cut (held_line_for). A
         dialog the person could not see all of (its top is off the screen, or its question or an
         option is too long to show in full) is never offered: the text says to answer it on its own
         screen, and nothing is remembered, so no later message is typed into it."""
         if question_answer.problem(question):
             return question_answer.cannot_answer_line(title, question)
-        before = current_offer(session, pane_id, self.answer_ctx["thread"])
-        if before is not None and before.fingerprint == question.fingerprint:
-            question = before  # "untouched" stays where the cursor was when this chat was first shown it
         remember_offer(session, pane_id, self.answer_ctx["thread"], question)
         return question_answer.held_line(title, question)
 

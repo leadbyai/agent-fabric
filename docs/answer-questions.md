@@ -133,14 +133,19 @@ offered as `1) Accept` `2) Decline`, answered by number or label like any other 
   three lines of a longer one, then "… (+2 more lines)") are not offered: the run holds, and the answer is
   given on the agent's own screen.
 - **The tool call is shown with it.** A yes approves that call, so the question carries the tool's name and
-  its whole input, line breaks kept, in a code block, up to 4,000 characters. It is never shown with a gap:
-  a call holding anything redaction would hide counts as one that can't be shown. UUIDs and long names made
-  of plain words are not taken for secrets here, because they say which row or table is meant. The call and
-  its id are part of the fingerprint: an answer never reaches the same words about another call.
+  its whole input, line breaks kept, up to 4,000 characters. The call and its id are part of the
+  fingerprint: an answer never reaches the same words about another call.
+- **Nothing in it is out of sight.** OpenBot's code block neither wraps nor grows, so rows are folded to 30
+  columns (what a phone 360 px wide shows; a folded row goes on after "↪"), and a call of more than 18 rows
+  is shown in numbered parts. A call counts as one that can't be shown when it holds more than two blank rows
+  in a row, more than 200 rows, or a character outside ordinary letters, signs and emoji (some draw as
+  nothing, very wide, or from right to left).
+- **It is never shown with a gap.** A call holding anything redaction would hide counts as one that can't be
+  shown. UUIDs and long names of words joined by "_" are not taken for secrets here, because they say which
+  row or table is meant. Another run of 32 or more characters is, a long camelCase name included.
 - **When the call can't be shown, Accept is `[only on its screen]`** and only Decline can be chosen; the
   question says why and where to read the call. That is so when the call is too long, holds what looks like
-  a secret, holds invisible or text-direction characters or a wide gap, or can't be tied to the question
-  without doubt. It is tied only when the agent's transcript shows exactly one open call, recorded as sent
+  a secret or could hide part of itself (both above), or can't be tied to the question without doubt. It is tied only when the agent's transcript shows exactly one open call, recorded as sent
   (`call-started`: checked on Claude Code 2.1.353 and 2.1.358; 2.1.346 has no such record), to the server
   that asks, and no helper agent of that session has a call to that server open. With
   `OPENBOT_BRIDGE_TRANSCRIPT_FALLBACK=0`, or a pane on a remote machine, the transcript is not read.
@@ -161,6 +166,9 @@ captured screen is `tests/fixtures/screens/claude-mcp-confirm-live.txt`.
 
 ## Safety rules
 
+- **A progress line never counts as showing a question.** OpenBot cuts it to one short row. Only a reply
+  that carries the whole question makes it answerable. A message held behind a question this chat was shown
+  only renews its time limit, and the request the question belongs to is kept.
 - **Only a question this chat was shown.** The question reply records, per chat (OpenBot thread), the
   fingerprint of the question it showed: sha256 of the parsed question text and options (labels and
   descriptions, not the cursor). An answer counts only while that fingerprint is unchanged. `answer:`

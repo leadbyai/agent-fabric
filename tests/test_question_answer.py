@@ -3,6 +3,7 @@
 Offline: the pane is a small fake that redraws the real-shaped screens in tests/fixtures/screens the
 way Claude Code does (the cursor glyph moves, the text row shows typed words, Enter closes it)."""
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -35,6 +36,9 @@ CONFIRM_OVER_DRAFT = CONFIRM.replace(
     "\n  Send or clear your message to answer · ctrl+s to stash · esc to decline\n\n" + RULE + "\n❯ half a sentence\n" + RULE + "\n")
 CALL = {"id": "toolu_1", "tool": "execute_sql",
         "input": {"project_id": "abcdefghijklmnopqrst", "query": "DELETE FROM test_rows WHERE id < 100; DROP TABLE old_rows;"}}
+# That call as the chat shows it: no row wider than a phone, "↪" where a row goes on.
+SHOWN_CALL = ("The tool call it is about (execute_sql):\n```\nproject_id: abcdefghijklmnopqr\n↪ st\n"
+              "query: DELETE FROM test_rows \n↪ WHERE id < 100; DROP TABLE \n↪ old_rows;\n```\n")
 # A long multi-line Bash command (over 240 characters) whose risky part comes last.
 LONG_COMMAND = [
     "   cd /srv/project && git fetch --all --prune && git checkout release-candidate && \\",
@@ -574,14 +578,12 @@ class ConfirmTests(unittest.TestCase):
         self.assertEqual(qa.held_line("Demo", self.shown()), (
             "Demo is asking (reply 1–2 to answer): MCP server “confirmtest” requests your input: This SQL includes "
             "destructive operations (DROP, DELETE, TRUNCATE or UPDATE without WHERE). It may permanently remove data, "
-            "tables, schemas or other objects. Run it on project abcdefghijklmnopqrst?\n\n"
-            "The tool call it is about (execute_sql):\n```\nproject_id: abcdefghijklmnopqrst\n"
-            "query: DELETE FROM test_rows WHERE id < 100; DROP TABLE old_rows;\n```\n1) Accept\n2) Decline"))
+            "tables, schemas or other objects. Run it on project abcdefghijklmnopqrst?\n\n" + SHOWN_CALL + "1) Accept\n2) Decline"))
 
     def test_line_breaks_lists_and_backticks_in_the_call(self):
         q = self.shown(call={**CALL, "input": {"query": "SELECT 1; -- one\r\nDROP TABLE `a`;\n```", "tables": ["a", {"b": 2}],
                                                "force": True, "note": ""}})
-        self.assertIn('\n````\nquery:\n    SELECT 1; -- one\n    DROP TABLE `a`;\n    ```\ntables:\n  1: a\n  2:\n'
+        self.assertIn('\n````\nquery:\n  SELECT 1; -- one\n  DROP TABLE `a`;\n  ```\ntables:\n  1: a\n  2:\n'
                       '    b: 2\nforce: true\nnote: ""\n````\n', qa.held_line("Demo", q))
 
     def test_a_call_with_a_secret_is_never_shown_with_a_gap(self):
@@ -599,10 +601,46 @@ class ConfirmTests(unittest.TestCase):
         query = ("-- " + "-" * 40 + "\nDELETE FROM old_orders_archive_of_the_last_season_2026\n"
                  "WHERE id = '123e4567-e89b-42d3-a456-426614174000'; -- was: a…b")
         q = self.shown(call={**CALL, "input": {"query": query}})
-        line = qa.held_line("Demo", q)
-        for row in query.split("\n"):
-            self.assertIn(row, line)
+        self.assertIn(query.replace("\n", ""), re.sub(r"\n(?:↪ |  )", "", qa.held_line("Demo", q)))
         self.assertTrue(q.options[0].answerable)
+
+    def rows(self, query):
+        """The rows of each block shown for this query, or why the call is not shown."""
+        q = self.shown(call={**CALL, "input": {"query": query}})
+        self.assertEqual(q.options[0].answerable, bool(q.call))
+        return [block.split("\n") for block in re.findall(r"(?s)```\n(.*?)\n```", q.call)] or q.call_problem
+
+    def test_no_row_is_wider_than_a_phone_and_none_is_lost(self):
+        for query in ("SELECT 1; " + "x " * 1500 + "DROP TABLE clients;", "a.b" * 900, "漢字" * 200 + "; DROP TABLE t;",
+                      ("SELECT 1;" + " " * 39 + ".") * 4 + "DROP TABLE clients;"):
+            with self.subTest(query=query[:20]):
+                rows = [row for block in self.rows(query) for row in block]
+                self.assertLessEqual(max(sum(2 if ord(c) > 0x3000 else 1 for c in row) for row in rows), 30)
+                self.assertEqual("query: " + query, "".join(row.removeprefix("↪ ") for row in rows))
+        self.assertEqual(self.rows("a\tb"), [["query: a    b"]])          # a tab counts as it is drawn
+
+    def test_a_long_call_is_shown_in_blocks_that_need_no_scrolling(self):
+        # OpenBot's code block shows about 20 rows and scrolls the rest inside itself.
+        query = "\n".join(f"DELETE FROM t WHERE id = {n};" for n in range(40))
+        blocks = self.rows(query)
+        self.assertEqual([len(block) for block in blocks], [18, 18, 5])
+        self.assertEqual(blocks[2][-1], "  DELETE FROM t WHERE id = 39;")
+        line = qa.held_line("Demo", self.shown(call={**CALL, "input": {"query": query}}))
+        self.assertIn("(execute_sql), in 3 parts:\n\nPart 1 of 3:\n```\nquery:\n", line)
+        self.assertIn("\n```\n\nPart 3 of 3:\n```\n", line)
+
+    def test_nothing_can_push_the_rest_of_a_call_out_of_sight(self):
+        for name, between, why in (
+                ("tabs", "\t" * 39, qa.CALL_UNCLEAR), ("spaces", " " * 200, qa.CALL_UNCLEAR),
+                ("line breaks", "\n" * 700, qa.CALL_UNCLEAR), ("three blank rows", "\n\n\n\n", qa.CALL_UNCLEAR),
+                ("empty comments", "\n--" * 400, qa.CALL_TOO_LONG), ("Hangul filler", "\u3164" * 200, qa.CALL_UNCLEAR),
+                ("blank Braille", "\u2800" * 200, qa.CALL_UNCLEAR), ("variation selector", "\ufe0f", qa.CALL_UNCLEAR),
+                ("combining mark", "a\u0336", qa.CALL_UNCLEAR), ("no-break space", "\u00a0", qa.CALL_UNCLEAR),
+                ("wide sign", "\U0001242b", qa.CALL_UNCLEAR), ("right to left", "\u05d0", qa.CALL_UNCLEAR),
+                ("our own fold mark", "↪", qa.CALL_UNCLEAR), ("carriage return", "\r", qa.CALL_UNCLEAR)):
+            with self.subTest(name):
+                self.assertEqual(self.rows("SELECT 1;" + between + "DROP TABLE clients;"), why)
+        self.assertEqual(self.rows("SELECT 1;\n\n\nDROP TABLE clients;")[0][-1], "  DROP TABLE clients;")
 
     def test_without_the_whole_call_only_decline_is_offered(self):
         long = {**CALL, "input": {"query": "DELETE FROM t; " * 300}}
