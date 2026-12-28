@@ -3296,6 +3296,13 @@ class AnswerQuestionTests(BridgeTests):
         self.bridge.TRANSCRIPT_FALLBACK = False
         self.assert_only_decline("it couldn't be matched to this question without doubt")
 
+    def test_the_agent_is_told_that_only_this_reply_is_seen(self):
+        self.agent["agent_status"] = "idle"
+        self.post(self.chat("Is the queue filled?", "r-orig"))
+        prompt = self.prompts[-1][2]
+        self.assertEqual(prompt.count(self.bridge.ONLY_THIS_REPLY), 1)
+        self.assertTrue(prompt.endswith("start with it. Keep the response concise."), prompt[-200:])
+
     def test_a_form_is_held_as_before(self):
         from test_question_answer import CONFIRM_FORM
         self.assertEqual(self.held_lines_mid_turn(CONFIRM_FORM), [self.IS_IN + "."])

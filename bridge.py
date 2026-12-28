@@ -490,6 +490,14 @@ def not_delivered_line(title: str) -> str:
     return f"Not delivered: nothing was sent to {title}. Please resend this message."
 
 
+# A person reads only the reply to their own message. A turn that another agent's message starts later has
+# no request here, so what is written in it stays on the agent's screen.
+ONLY_THIS_REPLY = (
+    "The person sees only this reply. What you write later, for example after another agent has answered you, "
+    "does not reach this chat. So don't promise to message them: finish first, or say when to ask you again. "
+    "If something they should know happened since your last reply here, start with it. ")
+
+
 def held_line(title: str, question: str | None, submitted: bool = False) -> str:
     """What OpenBot shows in place of "Thinking" while a message is held, or (`submitted`) while the
     agent that is working on it waits for an answer."""
@@ -3080,7 +3088,7 @@ class Handler(BaseHTTPRequestHandler):
                 "For this integration test, enclose your final response between "
                 "these exact lines, with no formatting around them:\n"
                 f"{begin}\n<your response>\n{end}\n"
-                f"{screenshot_instructions}Keep the response concise."
+                f"{screenshot_instructions}{'' if self.client else ONLY_THIS_REPLY}Keep the response concise."
             )
             if not self.client_still_allowed(session, pane_id):
                 raise RuntimeError("This client key was revoked while the request waited. No prompt submitted.")
