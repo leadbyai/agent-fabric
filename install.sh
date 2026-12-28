@@ -20,7 +20,7 @@ declare -A EXTRA_SHA256=(
   [openbot_browser_cli.py]="f095971783a6f8810a1091c93d8dd5a92177a0bec4a737e67d8b4732410eddf5"
   [transcript_reply.py]="e3586200216f534dc9c0f13774296adf892e960fd48fd439bacbb71db3e200b8"
   [client_keys.py]="96b64f1b93d0d4efd1033dfd7807aa1c830b8c4ad93cfc75bffeed82017ffe28"
-  [question_answer.py]="26517d9c61d9797d8816d5a9eaece1ebbfcab04540ce734fbd9bfc5d22390e95"
+  [question_answer.py]="3232887941a7bac86bf25a7605c9558e3b8b2c46f348d65e375261f17996e018"
 )
 RUN_USER=""
 HERDR_SESSIONS=""

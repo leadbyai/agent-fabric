@@ -3290,7 +3290,7 @@ class AnswerQuestionTests(BridgeTests):
                                  self.sql("toolu_1", "SELECT 1;"), self.sql("toolu_2", "DROP TABLE b;"))
 
     def test_a_command_too_long_to_show_can_only_be_declined(self):
-        self.assert_only_decline("it is too long to show here in full", self.sql("toolu_1", "DELETE FROM t; " * 200))
+        self.assert_only_decline("it is too long to show here in full", self.sql("toolu_1", "DELETE FROM t; " * 300))
 
     def test_without_the_transcript_it_can_only_be_declined(self):
         self.bridge.TRANSCRIPT_FALLBACK = False
