@@ -3217,6 +3217,208 @@ class AnswerQuestionTests(BridgeTests):
         from test_question_answer import long_command_dialog
         self.hold_mid_turn(long_command_dialog(top_on_screen=False))
 
+    def held_lines_mid_turn(self, screen=None):
+        """What the chat reads while nobody answers a mid-turn question that can't be answered from it."""
+        self.bridge.QUESTION_HOLD_SECONDS = 0.1
+        self.asks_mid_turn(screen)
+        status, body = self.post(self.chat("Please roll out the reply checks", "r-line"))
+        return self.held_lines(body)
+
+    IS_IN = "Demo has your message and is waiting for an answer on its own screen"
+
+    def test_the_held_line_of_a_message_that_is_already_in(self):
+        # The agent has the message and works on it: "goes in once it's answered" would be untrue.
+        self.bridge.ANSWER_QUESTIONS = False
+        self.assertEqual(self.held_lines_mid_turn(), [self.IS_IN + "."])
+
+    def test_the_held_line_of_a_message_that_is_already_in_with_the_question_text(self):
+        self.bridge.ANSWER_QUESTIONS, self.bridge.SHOW_QUESTION_TEXT = False, True
+        (line,) = self.held_lines_mid_turn()
+        self.assertTrue(line.startswith(self.IS_IN + ": Which rollout should we use"), line)
+
+    # ---------------------------------------------------------------- an MCP server's Accept / Decline
+
+    def asks_to_confirm(self, *rows, screen=None):
+        """The next prompt starts a turn whose tool call makes an MCP server ask for confirmation.
+        `rows`: the agent's transcript while the dialog is open (default: that one call, sent)."""
+        from test_question_answer import CALL, CONFIRM, FakeConfirm
+        self.FakeDialog = FakeConfirm
+        self.transcript = Path(self.tmp.name) / "session.jsonl"
+        self.sent(*(rows or [self.sql(CALL["id"], CALL["input"]["query"])]))
+        self.process_info = {"foreground_processes": [{"argv": ["claude"], "pid": 1, "cwd": "/w"}]}
+        patcher = patch.object(self.bridge.transcript_reply, "transcript_path", lambda info, sid=None: self.transcript)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.asks_mid_turn(screen or CONFIRM)
+
+    def sent(self, *rows):
+        person = {"type": "user", "message": {"content": "Please clean up the test rows"}}
+        self.transcript.write_text("".join(json.dumps(row) + "\n" for row in (person, *rows)))
+
+    @staticmethod
+    def sql(ident, query):
+        return {"type": "call-started", "toolUseId": ident, "name": "mcp__confirmtest__execute_sql",
+                "input": {"project_id": "abcdefghijklmnopqrst", "query": query}}
+
+    ASKED = ("MCP server “confirmtest” requests your input: This SQL includes destructive operations (DROP, DELETE, "
+             "TRUNCATE or UPDATE without WHERE). It may permanently remove data, tables, schemas or other objects. "
+             "Run it on project abcdefghijklmnopqrst?\n\n")
+
+    def test_confirmation_is_shown_with_its_call_and_accepted(self):
+        from test_question_answer import SHOWN_CALL
+        self.asks_to_confirm()
+        status, body = self.post(self.chat("Please clean up the test rows", "r-orig"))
+        self.assertEqual(self.reply_text(body), (
+            self.MID_TURN + "\n\nDemo is asking (reply 1–2 to answer): " + self.ASKED
+            + SHOWN_CALL + "1) Accept\n2) Decline\n\n"
+            "Reply 1–2 to answer. Its reply to your message comes back with your answer. If you answer on its own "
+            "screen instead, that reply won't come to this chat: it stays on Demo's own screen, and in its live "
+            "session where one is set up."))
+        status, body = self.post(self.chat("1", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Accept.\n\nReply from Main/wA:p1")
+        self.assertEqual(([a[3:] for a in self.typed], self.dialog.chosen), ([("Up",), ("Enter",)], 1))
+        self.assertEqual(len(self.prompts), 1)
+
+    def test_confirmation_is_declined_by_its_label(self):
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        status, body = self.post(self.chat("decline", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Decline.\n\nReply from Main/wA:p1")
+        self.assertEqual(([a[3:] for a in self.typed], self.dialog.chosen), ([("Enter",)], 2))
+
+    def test_a_command_that_changed_since_it_was_shown_is_not_approved(self):
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        self.sent(self.sql("toolu_2", "DROP TABLE everything;"))   # the same words, another call
+        status, body = self.post(self.chat("1", "r-answer"))
+        reply = self.reply_text(body)
+        self.assertTrue(reply.startswith("Not answered: Demo's question changed before your answer. Nothing was typed."))
+        self.assertIn("query: DROP TABLE everything;\n", reply)
+        self.assertEqual(self.typed, [])
+        status, body = self.post(self.chat("1", "r-answer-2"))     # now this chat was shown that command
+        self.assertTrue(self.reply_text(body).startswith("Answered: Accept"))
+
+    def assert_only_decline(self, why, *rows):
+        self.asks_to_confirm(*rows)
+        status, body = self.post(self.chat("Please clean up the test rows", "r-orig"))
+        self.assertIn("Demo is asking (reply 2 to answer): " + self.ASKED
+                      + f"The tool call it is about can't be shown here: {why}. Read it on Demo's own screen "
+                      "(ctrl+o there shows calls in full), or decline and ask Demo for it.\n"
+                      "1) Accept [only on its screen]\n2) Decline\n\nReply 2 to answer.", self.reply_text(body))
+        status, body = self.post(self.chat("1", "r-accept"))
+        self.assertEqual(self.reply_text(body), (
+            "Not answered: what Accept would approve can't be shown here, so it can't be chosen from OpenBot. "
+            "Choose another option (reply 2 to answer), or answer it on Demo's own screen. Nothing was typed."))
+        self.assertEqual(self.typed, [])
+        status, body = self.post(self.chat("2", "r-decline"))
+        self.assertEqual(self.reply_text(body), "Answered: Decline.\n\nReply from Main/wA:p1")
+        self.assertEqual(self.dialog.chosen, 2)
+
+    def test_with_two_calls_open_it_can_only_be_declined(self):
+        self.assert_only_decline("it couldn't be matched to this question without doubt",
+                                 self.sql("toolu_1", "SELECT 1;"), self.sql("toolu_2", "DROP TABLE b;"))
+
+    def test_a_command_too_long_to_show_can_only_be_declined(self):
+        self.assert_only_decline("it is too long to show here in full", self.sql("toolu_1", "DELETE FROM t; " * 300))
+
+    def test_without_the_transcript_it_can_only_be_declined(self):
+        self.bridge.TRANSCRIPT_FALLBACK = False
+        self.assert_only_decline("it couldn't be matched to this question without doubt")
+
+    def prompt_for(self, token=None, group=False):
+        self.agent["agent_status"] = "idle"
+        status, body = self.post(self.chat("Is the queue filled?", "r-orig", group=group), token)
+        self.assertEqual((status, len(self.prompts)), (200, 1))
+        return self.prompts[-1][2]
+
+    def test_the_owners_own_chat_is_told_that_only_this_reply_is_seen(self):
+        prompt = self.prompt_for()
+        self.assertEqual(prompt.count(self.bridge.ONLY_THIS_REPLY), 1)
+        self.assertTrue(prompt.endswith("start with it. Keep the response concise."), prompt[-200:])
+
+    def test_a_group_chat_is_not_told_so(self):
+        # "Start with what they missed" would put the owner's work in front of others.
+        self.assertNotIn("The person sees only this reply", self.prompt_for(group=True))
+
+    def test_nor_is_a_route_that_is_not_listed(self):
+        self.bridge.ANSWER_ROUTES = frozenset({("Main", "w3:p1")})
+        self.assertNotIn("The person sees only this reply", self.prompt_for())
+
+    def test_nor_is_a_client_key(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/wA:p1 {hashlib.sha256(web.encode()).hexdigest()}\n")
+        prompt = self.prompt_for(token=web)
+        self.assertNotIn("The person sees only this reply", prompt)
+        self.assertTrue(prompt.endswith("Keep the response concise."), prompt[-200:])
+
+    def test_a_form_is_held_as_before(self):
+        from test_question_answer import CONFIRM_FORM
+        self.assertEqual(self.held_lines_mid_turn(CONFIRM_FORM), [self.IS_IN + "."])
+        self.assertEqual((self.typed, self.bridge.OFFERS), ([], {}))
+
+    def half_drawn_once(self):
+        """The first reading of the open dialog finds it half drawn, every later one whole."""
+        whole, seen = self.bridge.question_answer.parse, []
+
+        def parse(screen):
+            question = whole(screen)
+            if question is not None:
+                seen.append(question)
+            return question if len(seen) != 1 else None
+        patcher = patch.object(self.bridge.question_answer, "parse", parse)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_progress_line_never_counts_as_showing_the_question(self):
+        # OpenBot cuts that line to one short row. The next pass ends the run with the whole question.
+        self.asks_to_confirm()
+        self.half_drawn_once()
+        status, body = self.post(self.chat("Please clean up the test rows", "r-orig"))
+        held = [e["value"]["line"] for e in self.events(body) if e.get("name") == "agent-fabric.progress"
+                and e["value"].get("state") == "held" and e["value"].get("line")]
+        self.assertEqual(held, [self.IS_IN + "."])
+        self.assertIn("DROP TABLE", self.reply_text(body))
+        self.assertIsNotNone(self.bridge.offer_origin("Main", "wA:p1", "t1"))
+
+    def test_the_same_for_a_message_that_is_not_in_yet(self):
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        self.bridge.OFFERS.clear()                     # this chat was shown nothing
+        self.half_drawn_once()
+        status, body = self.post(self.chat("and the logs too", "r-later"))
+        self.assertTrue(self.reply_text(body).startswith("Your message wasn't sent to Demo because it's waiting on this"))
+        self.assertIn("DROP TABLE", self.reply_text(body))
+        self.assertNotIn("is asking", "".join(str(e["value"].get("line")) for e in self.events(body)
+                                              if e.get("name") == "agent-fabric.progress"))
+
+    def test_a_later_message_keeps_the_original_request_and_renews_the_time_limit(self):
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        offer = self.bridge.OFFERS[("Main", "wA:p1")]["t1"]
+        until, origin = offer["until"], offer["origin"]
+        later, result = self.in_background(self.chat("and the logs too", "r-later"))
+        time.sleep(0.4)
+        offer = self.bridge.OFFERS[("Main", "wA:p1")]["t1"]
+        self.assertGreater(offer["until"], until)
+        self.assertEqual((offer["origin"], origin["marker"]), (origin, self.marker()))
+        status, body = self.post(self.chat("1", "r-answer"))
+        self.assertEqual(self.reply_text(body), "Answered: Accept.\n\nReply from Main/wA:p1")
+        self.release(later)
+
+    def test_a_cursor_moved_while_a_later_message_is_held_still_counts_as_in_use(self):
+        # The held line is read again and again; "untouched" stays where the cursor was when first shown.
+        self.asks_to_confirm()
+        self.post(self.chat("Please clean up the test rows", "r-orig"))
+        later, result = self.in_background(self.chat("and the logs too", "r-later"))
+        time.sleep(0.2)
+        self.dialog.cursor = 0                         # someone at the agent's screen is on Accept
+        time.sleep(0.3)
+        status, body = self.post(self.chat("1", "r-answer"))
+        self.assertIn("someone is using the question on Demo's own screen", self.reply_text(body))
+        self.assertEqual(self.typed, [])
+        self.release(later)
+
     # ---------------------------------------------------------------- live-captured dialogs
 
     def test_live_approval_yes_once_end_to_end(self):

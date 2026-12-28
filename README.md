@@ -133,8 +133,9 @@ Without these options the install is exactly as above (loopback bind, one bridge
   answers the question and never sends keys to the pane. Limits: `OPENBOT_BRIDGE_QUESTION_HOLD_SECONDS`
   (default 1800, shared by every message held for one question; `0` restores the old refusal) and
   `OPENBOT_BRIDGE_QUESTION_HOLD_MAX` (default 3 messages per agent). Beyond either limit, the message is
-  refused with a reason and is not submitted. A question asked mid-turn is shown the same way, and the
-  reply still arrives once it is answered, within the same hold limit.
+  refused with a reason and is not submitted. A question asked mid-turn, after the message went in, shows
+  "<agent> has your message and is waiting for an answer on its own screen.", and the reply still arrives
+  once it is answered, within the same hold limit.
 - **Answering from OpenBot (off by default).** With `OPENBOT_BRIDGE_ANSWER_QUESTIONS=1` and the route listed
   in `OPENBOT_BRIDGE_ANSWER_ROUTES` (`session/pane` or `session/*`), a message from the Bot owner's
   one-to-one chat to a Claude Code agent waiting on a question is not held or sent: its run ends at once

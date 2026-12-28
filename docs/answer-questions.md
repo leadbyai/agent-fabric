@@ -79,7 +79,8 @@ that run holds (progress line only) and keeps OpenBot's thread lock, so nothing 
   may choose, the run ends at once with: "<agent> needs an answer before it can finish your message.",
   then the full question with every option and description, then "Reply 1–N to answer" (and the
   `answer:` form when offered). Otherwise (switch off, route not listed, a group chat, a client key, a
-  dialog that is cut, or one whose only options keep a permission) the run holds exactly as before.
+  dialog that is cut, or one whose only options keep a permission) the run holds as before, with the
+  line "<agent> has your message and is waiting for an answer on its own screen."
 - The message was submitted once. Its ledger row is finished with that reply and
   `reply_source=question`, so a retried run replays it and nothing is sent again. The offer for that
   chat remembers the request's marker and agent session along with the fingerprint.
@@ -121,15 +122,61 @@ Such a dialog is never fingerprinted, so no later message can answer it. The mes
 run says: "<agent> is waiting on a question that can't be answered from here: <reason>. Answer it on
 its own screen."
 
+## An MCP server asks for confirmation
+
+While a tool call runs, its MCP server may ask the person to confirm it. Claude Code draws that as
+"MCP server “…” requests your input", the server's message, and an unnumbered Accept / Decline. It is
+offered as `1) Accept` `2) Decline`, answered by number or label like any other question.
+
+- **Only the pure confirmation.** A form (any field to fill in or choose), a link to open, a message with
+  a blank or indented line (it can't be told from a form's field), and a message Claude Code cut (it drew
+  three lines of a longer one, then "… (+2 more lines)") are not offered: the run holds, and the answer is
+  given on the agent's own screen.
+- **The tool call is shown with it.** A yes approves that call, so the question carries the tool's name and
+  its whole input, line breaks kept, up to 4,000 characters. The call and its id are part of the
+  fingerprint: an answer never reaches the same words about another call.
+- **Nothing in it is out of sight.** OpenBot's code block neither wraps nor grows, so rows are folded to 30
+  columns (what a phone 360 px wide shows; a folded row goes on after "↪"), and a call of more than 18 rows
+  is shown in numbered parts. A call counts as one that can't be shown when it holds more than two blank rows
+  in a row, more than 200 rows, or a character outside ordinary letters, signs and emoji (some draw as
+  nothing, very wide, or from right to left).
+- **It is never shown with a gap.** A call holding anything redaction would hide counts as one that can't be
+  shown. UUIDs and long names of words joined by "_" are not taken for secrets here, because they say which
+  row or table is meant. Another run of 32 or more characters is, a long camelCase name included.
+- **When the call can't be shown, Accept is `[only on its screen]`** and only Decline can be chosen; the
+  question says why and where to read the call. That is so when the call is too long, holds what looks like
+  a secret or could hide part of itself (both above), or can't be tied to the question without doubt. It is tied only when the agent's transcript shows exactly one open call, recorded as sent
+  (`call-started`: checked on Claude Code 2.1.353 and 2.1.358; 2.1.346 has no such record), to the server
+  that asks, and no helper agent of that session has a call to that server open. With
+  `OPENBOT_BRIDGE_TRANSCRIPT_FALLBACK=0`, or a pane on a remote machine, the transcript is not read.
+- **Two calls made together:** the first one's question shows its call. The second one's may not, because
+  Claude Code can write the first result only once both have ended; until then two calls are open.
+- **A `PreToolUse` hook that rewrites a call's input** is a limit: while the question is open the
+  transcript holds only the input the model wrote, so that is what the chat shows. Once a hook's change to
+  a tool is in the transcript, Accept is no longer offered for that tool, but the first such call is not
+  caught. Don't list a route whose agent has a hook that rewrites MCP calls.
+- **Keys.** The cursor starts on Accept or Decline, so "untouched" means where it was when this chat was
+  shown the question. Up and Down both go to the other choice. One key is sent, the screen is read until it
+  shows the move, then one `Enter`; a refused or failed attempt puts the cursor back.
+
+Checked live on Claude Code 2.1.358 with a local test server whose tools only ask: accepted and declined
+through `question_answer.Driver`, two calls together and in a row, a helper agent's call, and refusals (the
+cursor moved by hand; the call changed before and during the answer, simulated by the check's script). The
+captured screen is `tests/fixtures/screens/claude-mcp-confirm-live.txt`.
+
 ## Safety rules
 
+- **A progress line never counts as showing a question.** OpenBot cuts it to one short row. Only a reply
+  that carries the whole question makes it answerable. A message held behind a question this chat was shown
+  only renews its time limit, and the request the question belongs to is kept.
 - **Only a question this chat was shown.** The question reply records, per chat (OpenBot thread), the
   fingerprint of the question it showed: sha256 of the parsed question text and options (labels and
   descriptions, not the cursor). An answer counts only while that fingerprint is unchanged. `answer:`
   sent before the chat has seen the question shows it first and types nothing.
 - **Checked in one step, immediately before any key**, under a per-pane lock: Herdr reports the pane
   `blocked` and the same agent session; the dialog on screen has the same fingerprint; its cursor still
-  rests on option 1 (nobody is using it on the agent's own screen); and the prompt has no unsent draft
+  rests on option 1, or for an Accept / Decline where it was when shown (nobody is using it on the
+  agent's own screen); and the prompt has no unsent draft
   (read with styling, as `model_control.py` does, so a dim placeholder is not a draft). If anything
   changed, nothing is typed and the reply shows the new question, which that chat may then answer.
 - **Only that pane gets keys**: `Down`/`Up` to the option, each move re-read and checked, then one

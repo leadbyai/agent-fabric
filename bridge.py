@@ -492,12 +492,24 @@ def not_delivered_line(title: str) -> str:
     return f"Not delivered: nothing was sent to {title}. Please resend this message."
 
 
-def held_line(title: str, question: str | None) -> str:
-    """What OpenBot shows in place of "Thinking" while a message is held."""
-    waiting = f"{title} is waiting for an answer on its own screen"
+# A person reads only the reply to their own message. A turn that another agent's message starts later has
+# no request here, so what is written in it stays on the agent's screen. Said only in a chat that may answer
+# this agent's questions (the owner's own one-to-one chat): what happened in between is for nobody else.
+ONLY_THIS_REPLY = (
+    "The person sees only this reply. What you write later, for example after another agent has answered you, "
+    "does not reach this chat. So don't promise to message them: say what is still open and when to ask you "
+    "again. "
+    "If something they should know happened since your last reply here, start with it. ")
+
+
+def held_line(title: str, question: str | None, submitted: bool = False) -> str:
+    """What OpenBot shows in place of "Thinking" while a message is held, or (`submitted`) while the
+    agent that is working on it waits for an answer."""
+    waiting = (f"{title} has your message and is waiting for an answer on its own screen" if submitted
+               else f"{title} is waiting for an answer on its own screen")
     if question and SHOW_QUESTION_TEXT:
         return f"{waiting}: {question}"
-    return f"{waiting}. Your message goes in once it's answered."
+    return f"{waiting}." if submitted else f"{waiting}. Your message goes in once it's answered."
 
 
 def held_question(session: str, pane_id: str) -> str | None:
@@ -594,6 +606,14 @@ def current_offer(session: str, pane_id: str, thread: str):
             OFFERS[(session, pane_id)].pop(thread, None)
             return None
         return offer["question"]
+
+
+def extend_offer(session: str, pane_id: str, thread: str) -> None:
+    """The question is still open and this chat was shown it before: only the time limit starts again."""
+    with OFFERS_GUARD:
+        offer = OFFERS.get((session, pane_id), {}).get(thread)
+        if offer is not None:
+            offer["until"] = time.monotonic() + offer_seconds()
 
 
 def offer_origin(session: str, pane_id: str, thread: str) -> dict | None:
@@ -2061,7 +2081,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError(
                         f"{agent_title(agent, pane_id)} is still waiting for an answer on its own screen. "
                         "The request was submitted once. Answer it there; the reply stays in Herdr.")
-                line = self.held_line_for(session, pane_id, agent)
+                line = self.held_line_for(session, pane_id, agent, submitted=True)
                 if line != last_question:
                     last_question = line
                     self.send_submitted_event({"type": "CUSTOM", "name": "agent-fabric.progress",
@@ -2153,20 +2173,46 @@ class Handler(BaseHTTPRequestHandler):
             return False, "not_one_to_one"  # a group chat, or a request shape that can't be told apart
         return True, ""
 
-    def held_line_for(self, session: str, pane_id: str, agent: dict) -> str:
-        """The held-progress line. In an answering chat it shows the question, every option and how to
-        reply, and remembers that this chat was shown this exact question; otherwise as before."""
+    def with_call(self, session: str, pane_id: str, agent: dict, question):
+        """An MCP server's confirmation with the tool call it is about, read from the agent's own
+        transcript; without one when that call can't be told (its Accept is then not offered). Any other
+        question, or None, as it is."""
+        if question is None or not question.server:
+            return question
+        identity = agent.get("agent_session")
+        native_session = identity.get("value") if isinstance(identity, dict) else None
+        found = self.read_transcript(session, pane_id, "-", native_session,
+                                     lambda path: transcript_reply.asking_call(path, question.server))
+        return question_answer.with_call(question, *(found or (None, ())))
+
+    def open_dialog(self, session: str, pane_id: str, agent: dict):
+        """The question on this pane's screen now, or None."""
+        screen = pane_screen(session, pane_id)
+        return self.with_call(session, pane_id, agent, question_answer.parse(screen)) if screen else None
+
+    def held_line_for(self, session: str, pane_id: str, agent: dict, submitted: bool = False) -> str:
+        """The held-progress line. In an answering chat it shows the question again once a reply has shown
+        it in full. OpenBot cuts this line to one short row, so it never counts as showing a question: until
+        a reply has, it only says that the agent waits (the next pass ends the run with that reply).
+        `submitted`: the message is already in, and the question came while the agent works on it."""
         title = agent_title(agent, pane_id)
         ctx = self.answer_ctx
         if ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude":
-            screen = pane_screen(session, pane_id)
-            question = question_answer.parse(screen) if screen else None
+            question = self.open_dialog(session, pane_id, agent)
+            if question is not None and question_answer.problem(question):
+                return question_answer.cannot_answer_line(title, question)
             if question is not None:
-                return self.show_question(session, pane_id, title, question)
-        return held_line(title, held_question(session, pane_id))
+                before = current_offer(session, pane_id, ctx["thread"])
+                if before is not None and before.fingerprint == question.fingerprint:
+                    extend_offer(session, pane_id, ctx["thread"])
+                    return question_answer.held_line(title, before)
+                if not any(o.answerable for o in question.options) and question.free_text_option is None:
+                    return question_answer.held_line(title, question)  # nothing in it can be chosen here
+        return held_line(title, held_question(session, pane_id), submitted)
 
     def show_question(self, session: str, pane_id: str, title: str, question) -> str:
-        """The question in full, remembered as shown to this chat so it may be answered from it. A
+        """The question in full, remembered as shown to this chat so it may be answered from it. Only for a
+        text that goes out as a reply: a progress line is cut (held_line_for). A
         dialog the person could not see all of (its top is off the screen, or its question or an
         option is too long to show in full) is never offered: the text says to answer it on its own
         screen, and nothing is remembered, so no later message is typed into it."""
@@ -2184,8 +2230,7 @@ class Handler(BaseHTTPRequestHandler):
         ctx = self.answer_ctx
         if not (ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude"):
             return None
-        screen = pane_screen(session, pane_id)
-        question = question_answer.parse(screen) if screen else None
+        question = self.open_dialog(session, pane_id, agent)
         if question is None or question_answer.problem(question):
             return None
         if not any(option.answerable for option in question.options) and question.free_text_option is None:
@@ -2209,8 +2254,7 @@ class Handler(BaseHTTPRequestHandler):
         ctx = self.answer_ctx
         if not (ctx and ctx["eligible"] and str(agent.get("agent") or "") == "claude"):
             return None
-        screen = pane_screen(session, pane_id)
-        question = question_answer.parse(screen) if screen else None
+        question = self.open_dialog(session, pane_id, agent)
         if question is None:
             return None
         already = current_offer(session, pane_id, ctx["thread"])
@@ -2336,7 +2380,7 @@ class Handler(BaseHTTPRequestHandler):
             if offer is None:
                 # Own words for a question this chat has not been shown: show it; type nothing.
                 try:
-                    shown = question_answer.parse(pane.screen())
+                    shown = self.with_call(session, pane_id, current, question_answer.parse(pane.screen()))
                 except (RuntimeError, OSError, subprocess.TimeoutExpired):
                     shown = None
                 if shown is None:
@@ -2353,7 +2397,9 @@ class Handler(BaseHTTPRequestHandler):
                 return refusal
             option, words = found.option, found.words
             try:
-                after = question_answer.Driver().answer(pane, offer, option, words)
+                driver = question_answer.Driver(
+                    with_call=lambda question: self.with_call(session, pane_id, current, question))
+                after = driver.answer(pane, offer, option, words)
             except question_answer.Changed as exc:
                 self.audit_answer(session, pane_id, offer, option, "changed", words)
                 if exc.question is None:
@@ -2435,6 +2481,10 @@ class Handler(BaseHTTPRequestHandler):
             return (f"Not answered: option {option.number} ({question_answer.display_label(option)}) would "
                     f"keep a permission for later, so it can't be chosen from OpenBot. Choose another option "
                     f"({hint}), or answer it on {title}'s own screen.")
+        if found.kind == "unseen":
+            return (f"Not answered: what {question_answer.display_label(option)} would approve can't be shown here, "
+                    f"so it can't be chosen from OpenBot. Choose another option ({hint}), or answer it on "
+                    f"{title}'s own screen. Nothing was typed.")
         if found.kind == "needs_words":
             return (f"Not answered: option {option.number} takes your own words. Send them as "
                     f"\"answer: <your words>\". Nothing was typed.")
@@ -3094,7 +3144,9 @@ class Handler(BaseHTTPRequestHandler):
                 "For this integration test, enclose your final response between "
                 "these exact lines, with no formatting around them:\n"
                 f"{begin}\n<your response>\n{end}\n"
-                f"{screenshot_instructions}Keep the response concise."
+                f"{screenshot_instructions}"
+                f"{ONLY_THIS_REPLY if self.answer_ctx and self.answer_ctx['eligible'] else ''}"
+                "Keep the response concise."
             )
             if not self.client_still_allowed(session, pane_id):
                 raise RuntimeError("This client key was revoked while the request waited. No prompt submitted.")

@@ -3,6 +3,7 @@
 Offline: the pane is a small fake that redraws the real-shaped screens in tests/fixtures/screens the
 way Claude Code does (the cursor glyph moves, the text row shows typed words, Enter closes it)."""
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -21,6 +22,23 @@ PERMISSION = (SCREENS / "claude-permission.txt").read_text()
 PERMISSION_LIVE = (SCREENS / "claude-permission-live.txt").read_text()
 QUESTION_LIVE = (SCREENS / "claude-question-live.txt").read_text()
 RULE = "─" * 119
+# An MCP server's confirmation, captured live from Claude Code 2.1.358 the same way (a test server whose tools
+# only ask), and what the same dialog looks like as a form, with a link, cut, and over unsent text.
+CONFIRM = (SCREENS / "claude-mcp-confirm-live.txt").read_text()
+CONFIRM_ROW = "    Accept  ❯ Decline\n"
+CONFIRM_ON_ACCEPT = CONFIRM.replace(CONFIRM_ROW, "  ❯ Accept    Decline\n")
+CONFIRM_FORM = CONFIRM.replace(CONFIRM_ROW, "    Reason*:  not set\n\n" + CONFIRM_ROW)
+CONFIRM_LINK = (CONFIRM.replace("requests your input", "wants to open a URL").replace("↑/↓ to navigate", "←/→ to switch")
+                .replace(CONFIRM_ROW, "  ❯ Accept    Decline\n"))
+CONFIRM_CUT = CONFIRM.replace(CONFIRM_ROW, "@").replace("\n\n@", "\n  … (+2 more lines)\n\n" + CONFIRM_ROW)
+CONFIRM_OVER_DRAFT = CONFIRM.replace(
+    "  ↑/↓ to navigate · esc to cancel\n",
+    "\n  Send or clear your message to answer · ctrl+s to stash · esc to decline\n\n" + RULE + "\n❯ half a sentence\n" + RULE + "\n")
+CALL = {"id": "toolu_1", "tool": "execute_sql",
+        "input": {"project_id": "abcdefghijklmnopqrst", "query": "DELETE FROM test_rows WHERE id < 100; DROP TABLE old_rows;"}}
+# That call as the chat shows it: no row wider than a phone, "↪" where a row goes on.
+SHOWN_CALL = ("The tool call it is about (execute_sql):\n```\nproject_id: abcdefghijklmnopqr\n↪ st\n"
+              "query: DELETE FROM test_rows \n↪ WHERE id < 100; DROP TABLE \n↪ old_rows;\n```\n")
 # A long multi-line Bash command (over 240 characters) whose risky part comes last.
 LONG_COMMAND = [
     "   cd /srv/project && git fetch --all --prune && git checkout release-candidate && \\",
@@ -96,6 +114,36 @@ class FakeDialog:
         label = qa.OPTION_ROW.match(self.lines[self.rows[self.cursor]]).group("label")
         if qa.FREE_TEXT_LABEL.match(label):
             self.typed += text
+
+
+class FakeConfirm(FakeDialog):
+    """An MCP server's Accept / Decline as Claude Code 2.1.358 behaves (seen live): Up and Down both go to
+    the other choice. `lag`: how many screen reads still show the old cursor after a key."""
+
+    def __init__(self, fixture: str = CONFIRM, *, lag: int = 0, **kwargs):
+        super().__init__(fixture, **kwargs)
+        self.cursor = 0 if "❯ Accept" in fixture else 1
+        self.lag, self.stale, self.drawn = lag, 0, self.cursor
+
+    def screen(self) -> str:
+        if self.on_screen:
+            self.on_screen(self)
+        if self.closed:
+            return self.then if self.then is not None else "● Thanks, carrying on.\n\n" + RULE + "\n❯ \n" + RULE + "\n"
+        if self.stale:
+            self.stale -= 1
+        else:
+            self.drawn = self.cursor
+        row = "  ❯ Accept    Decline" if self.drawn == 0 else "    Accept  ❯ Decline"
+        return "\n".join(row if qa.CONFIRM_ROW.match(line) else line for line in self.lines) + "\n"
+
+    def keys(self, *names: str) -> None:
+        for name in names:
+            self.keys_sent.append(name)
+            if name in ("Up", "Down"):
+                self.cursor, self.stale = 1 - self.cursor, self.lag
+            elif name == "Enter":
+                self.closed, self.chosen = True, self.cursor + 1
 
 
 def driver():
@@ -456,6 +504,238 @@ class DriverTests(unittest.TestCase):
         with self.assertRaises(qa.Failed) as caught:
             qa.Driver(sleep=lambda s: None, clock=lambda: next(clock)).answer(pane, q, q.options[0])
         self.assertTrue(caught.exception.submitted)
+
+
+class ConfirmTests(unittest.TestCase):
+    """An MCP server's Accept / Decline confirmation."""
+
+    def shown(self, screen=CONFIRM, call=CALL):
+        return qa.with_call(qa.parse(screen), call, (call["id"],) if call else ())
+
+    def answer(self, pane, question, number, calls=lambda: CALL):
+        def with_call(current):
+            call = calls()
+            return qa.with_call(current, call, (call["id"],) if call else ())
+        clock = iter(range(0, 1000))
+        return qa.Driver(sleep=lambda s: None, clock=lambda: next(clock), with_call=with_call).answer(
+            pane, question, question.options[number - 1])
+
+    # ------------------------------------------------------------ reading it
+
+    def test_read_with_the_cursor_on_either_side(self):
+        for screen, cursor in ((CONFIRM, 1), (CONFIRM_ON_ACCEPT, 0)):
+            with self.subTest(cursor=cursor):
+                q = qa.parse(screen)
+                self.assertEqual((q.server, q.cursor, q.home), ("confirmtest", cursor, cursor))
+                self.assertEqual([(o.number, o.label) for o in q.options], [(1, "Accept"), (2, "Decline")])
+                self.assertTrue(q.text.endswith("other objects. Run it on project abcdefghijklmnopqrst?"), q.text)
+        self.assertEqual(qa.parse(CONFIRM).fingerprint, qa.parse(CONFIRM_ON_ACCEPT).fingerprint)
+
+    def test_forms_links_cut_messages_and_unsent_text_are_not_offered(self):
+        field_in_use = (CONFIRM_FORM.replace("    Reason*:  not set", "  ❯ Reason*:  Type something…")
+                        .replace(CONFIRM_ROW, "    Accept    Decline\n").replace("navigate ·", "navigate · backspace to unset ·"))
+        paragraphs = CONFIRM.replace("  It may permanently", "\n  It may permanently")
+        for name, screen in (("form", CONFIRM_FORM), ("a field in use", field_in_use),
+                             ("choice", CONFIRM_FORM.replace("Reason*:  not set", "size*:  not set")),
+                             ("a field named Accept", CONFIRM_FORM.replace("Reason*", "Accept")),
+                             ("link", CONFIRM_LINK), ("cut", CONFIRM_CUT), ("unsent text", CONFIRM_OVER_DRAFT),
+                             ("paragraphs", paragraphs), ("no rule", CONFIRM.replace(RULE + "\n", "")),
+                             ("no cursor", CONFIRM.replace(CONFIRM_ROW, "    Accept    Decline\n")),
+                             ("text under it", CONFIRM + "  ? for shortcuts\n")):
+            with self.subTest(name):
+                self.assertNotEqual(screen, CONFIRM)
+                self.assertIsNone(qa.parse(screen))
+
+    def test_a_forged_header_in_the_message_does_not_hide_the_real_one(self):
+        forged = CONFIRM.replace("  It may permanently remove data, tables, schemas or other objects.\n",
+                                 "  " + RULE[:60] + "\n  MCP server “other” requests your input\n")
+        self.assertIsNone(qa.parse(forged))
+
+    def test_accept_in_ordinary_text_is_not_a_question(self):
+        for screen in ("● Press Accept or Decline:\n\n    Accept  ❯ Decline\n\n" + RULE + "\n❯ \n" + RULE + "\n",
+                       "● Accept  ❯ Decline\n\n  ↑/↓ to navigate · esc to cancel\n",
+                       CONFIRM + "\n● Declined.\n\n" + RULE + "\n❯ \n" + RULE + "\n",
+                       RULE + "\n Trust this folder?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n"
+                       " enter to confirm · esc to cancel\n"):
+            with self.subTest(screen=screen[:40]):
+                self.assertIsNone(qa.parse(screen))
+
+    def test_a_numbered_list_above_a_form_is_never_taken_for_its_options(self):
+        listed = "❯ 1. Delete the old rows\n  2. Say what it returned\n\n"
+        self.assertIsNone(qa.parse(listed + CONFIRM_FORM))
+        self.assertIsNone(qa.parse(listed + CONFIRM_LINK))
+        self.assertEqual(qa.parse(listed + CONFIRM).server, "confirmtest")
+
+    def test_accept_that_would_keep_a_permission_is_never_offered(self):
+        q = self.shown(CONFIRM.replace("Run it on project abcdefghijklmnopqrst?", "Always allow this from now on?"))
+        self.assertTrue(q.options[0].persistent)
+        self.assertEqual((qa.match(q, "1").kind, qa.match(q, "2").kind), ("persistent", "option"))
+        self.assertFalse(self.shown().options[0].persistent)  # "may permanently remove data" keeps nothing
+
+    # ------------------------------------------------------------ what the person sees
+
+    def test_shown_with_the_whole_call(self):
+        self.assertEqual(qa.held_line("Demo", self.shown()), (
+            "Demo is asking (reply 1–2 to answer): MCP server “confirmtest” requests your input: This SQL includes "
+            "destructive operations (DROP, DELETE, TRUNCATE or UPDATE without WHERE). It may permanently remove data, "
+            "tables, schemas or other objects. Run it on project abcdefghijklmnopqrst?\n\n" + SHOWN_CALL + "1) Accept\n2) Decline"))
+
+    def test_line_breaks_lists_and_backticks_in_the_call(self):
+        q = self.shown(call={**CALL, "input": {"query": "SELECT 1; -- one\r\nDROP TABLE `a`;\n```", "tables": ["a", {"b": 2}],
+                                               "force": True, "note": ""}})
+        self.assertIn('\n````\nquery:\n  SELECT 1; -- one\n  DROP TABLE `a`;\n  ```\ntables:\n  1: a\n  2:\n'
+                      '    b: 2\nforce: true\nnote: ""\n````\n', qa.held_line("Demo", q))
+
+    def test_a_call_with_a_secret_is_never_shown_with_a_gap(self):
+        for given in ({"query": "SET x = 'Bearer abcdefghijklmnop123';"}, {"password": "two words"},
+                      {"options": {"api_key": "k1"}}, {"query": "SELECT '" + "a1B2" * 10 + "';"},
+                      {"query": "SET token=reset_all_of_the_customer_rows_now;"}):
+            with self.subTest(given=given):
+                q = self.shown(call={**CALL, "input": given})
+                self.assertEqual((q.call, q.call_problem, q.options[0].answerable), ("", qa.CALL_SECRET, False))
+                line = qa.held_line("Demo", q)
+                for value in ("abcdefghijklmnop123", "two words", "k1", "a1B2", "reset_all_of"):
+                    self.assertNotIn(value, line)
+
+    def test_long_names_ids_and_rulers_are_shown_as_they_are(self):
+        query = ("-- " + "-" * 40 + "\nDELETE FROM old_orders_archive_of_the_last_season_2026\n"
+                 "WHERE id = '123e4567-e89b-42d3-a456-426614174000'; -- was: a…b")
+        q = self.shown(call={**CALL, "input": {"query": query}})
+        self.assertIn(query.replace("\n", ""), re.sub(r"\n(?:↪ |  )", "", qa.held_line("Demo", q)))
+        self.assertTrue(q.options[0].answerable)
+
+    def rows(self, query):
+        """The rows of each block shown for this query, or why the call is not shown."""
+        q = self.shown(call={**CALL, "input": {"query": query}})
+        self.assertEqual(q.options[0].answerable, bool(q.call))
+        return [block.split("\n") for block in re.findall(r"(?s)```\n(.*?)\n```", q.call)] or q.call_problem
+
+    def test_no_row_is_wider_than_a_phone_and_none_is_lost(self):
+        for query in ("SELECT 1; " + "x " * 1500 + "DROP TABLE clients;", "a.b" * 900, "漢字" * 200 + "; DROP TABLE t;",
+                      ("SELECT 1;" + " " * 39 + ".") * 4 + "DROP TABLE clients;"):
+            with self.subTest(query=query[:20]):
+                rows = [row for block in self.rows(query) for row in block]
+                self.assertLessEqual(max(sum(2 if ord(c) > 0x3000 else 1 for c in row) for row in rows), 30)
+                self.assertEqual("query: " + query, "".join(row.removeprefix("↪ ") for row in rows))
+        self.assertEqual(self.rows("a\tb"), [["query: a    b"]])          # a tab counts as it is drawn
+
+    def test_a_long_call_is_shown_in_blocks_that_need_no_scrolling(self):
+        # OpenBot's code block shows about 20 rows and scrolls the rest inside itself.
+        query = "\n".join(f"DELETE FROM t WHERE id = {n};" for n in range(40))
+        blocks = self.rows(query)
+        self.assertEqual([len(block) for block in blocks], [18, 18, 5])
+        self.assertEqual(blocks[2][-1], "  DELETE FROM t WHERE id = 39;")
+        line = qa.held_line("Demo", self.shown(call={**CALL, "input": {"query": query}}))
+        self.assertIn("(execute_sql), in 3 parts:\n\nPart 1 of 3:\n```\nquery:\n", line)
+        self.assertIn("\n```\n\nPart 3 of 3:\n```\n", line)
+
+    def test_nothing_can_push_the_rest_of_a_call_out_of_sight(self):
+        for name, between, why in (
+                ("tabs", "\t" * 39, qa.CALL_UNCLEAR), ("spaces", " " * 200, qa.CALL_UNCLEAR),
+                ("line breaks", "\n" * 700, qa.CALL_UNCLEAR), ("three blank rows", "\n\n\n\n", qa.CALL_UNCLEAR),
+                ("empty comments", "\n--" * 400, qa.CALL_TOO_LONG), ("Hangul filler", "\u3164" * 200, qa.CALL_UNCLEAR),
+                ("blank Braille", "\u2800" * 200, qa.CALL_UNCLEAR), ("variation selector", "\ufe0f", qa.CALL_UNCLEAR),
+                ("combining mark", "a\u0336", qa.CALL_UNCLEAR), ("no-break space", "\u00a0", qa.CALL_UNCLEAR),
+                ("wide sign", "\U0001242b", qa.CALL_UNCLEAR), ("right to left", "\u05d0", qa.CALL_UNCLEAR),
+                ("our own fold mark", "↪", qa.CALL_UNCLEAR), ("carriage return", "\r", qa.CALL_UNCLEAR)):
+            with self.subTest(name):
+                self.assertEqual(self.rows("SELECT 1;" + between + "DROP TABLE clients;"), why)
+        self.assertEqual(self.rows("SELECT 1;\n\n\nDROP TABLE clients;")[0][-1], "  DROP TABLE clients;")
+
+    def test_without_the_whole_call_only_decline_is_offered(self):
+        long = {**CALL, "input": {"query": "DELETE FROM t; " * 300}}
+        hidden = {**CALL, "input": {"query": "SELECT 1;‮ DROP TABLE t;"}}
+        gap = {**CALL, "input": {"query": "SELECT 1;" + " " * 200 + "DROP TABLE t;"}}
+        for call, why in ((None, qa.CALL_UNKNOWN), (long, qa.CALL_TOO_LONG), (hidden, qa.CALL_UNCLEAR),
+                          (gap, qa.CALL_UNCLEAR), ({**CALL, "input": None}, qa.CALL_UNKNOWN)):
+            with self.subTest(why=why):
+                q = self.shown(call=call)
+                line = qa.held_line("Demo", q)
+                self.assertIn("(reply 2 to answer)", line)
+                self.assertIn(f"\n\nThe tool call it is about can't be shown here: {why}. Read it on Demo's own screen "
+                              "(ctrl+o there shows calls in full), or decline and ask Demo for it.\n"
+                              "1) Accept [only on its screen]\n2) Decline", line)
+                self.assertEqual((qa.match(q, "1").kind, qa.match(q, "accept").kind, qa.match(q, "2").kind),
+                                 ("unseen", "unseen", "option"))
+                pane = FakeConfirm()
+                with self.assertRaises(qa.Unseen):
+                    self.answer(pane, q, 1, lambda: call)
+                self.assertEqual(pane.keys_sent, [])
+                self.assertIsNone(self.answer(pane, q, 2, lambda: call))
+                self.assertEqual((pane.keys_sent, pane.chosen), (["Enter"], 2))
+
+    def test_the_call_is_part_of_the_fingerprint(self):
+        shown = {self.shown(call=call).fingerprint for call in (
+            CALL, None, {**CALL, "id": "toolu_2"}, {**CALL, "input": {**CALL["input"], "query": "DROP TABLE b;"}})}
+        self.assertEqual(len(shown), 4)
+        q = qa.parse(QUESTION)
+        self.assertEqual(qa.with_call(q, CALL), q)  # any other question is left as it is
+
+    # ------------------------------------------------------------ driving it
+
+    def test_accept_and_decline_from_either_side(self):
+        for screen, number, keys in ((CONFIRM, 1, ["Up", "Enter"]), (CONFIRM, 2, ["Enter"]),
+                                     (CONFIRM_ON_ACCEPT, 1, ["Enter"]), (CONFIRM_ON_ACCEPT, 2, ["Down", "Enter"])):
+            with self.subTest(keys=keys, number=number):
+                pane = FakeConfirm(screen, lag=3)  # a lagging screen never makes it press a second key
+                self.assertIsNone(self.answer(pane, self.shown(screen), number))
+                self.assertEqual((pane.keys_sent, pane.chosen), (keys, number))
+
+    def test_a_changed_call_is_never_approved(self):
+        other = {**CALL, "id": "toolu_2", "input": {"query": "DROP TABLE everything;"}}
+        for call in (other, None):
+            with self.subTest(call=call):
+                pane = FakeConfirm()
+                with self.assertRaises(qa.Changed) as caught:
+                    self.answer(pane, self.shown(), 1, lambda: call)
+                self.assertEqual(caught.exception.question.fingerprint, self.shown(call=call).fingerprint)
+                self.assertEqual(pane.keys_sent, [])
+
+    def test_a_cursor_moved_since_it_was_shown_types_nothing(self):
+        for screen in (CONFIRM, CONFIRM_ON_ACCEPT):
+            pane = FakeConfirm(screen)
+            pane.cursor = 1 - pane.cursor
+            for number in (1, 2):
+                with self.assertRaises(qa.Busy):
+                    self.answer(pane, self.shown(screen), number)
+            self.assertEqual(pane.keys_sent, [])
+
+    def test_a_call_that_changes_part_way_puts_the_cursor_back(self):
+        pane = FakeConfirm()
+        with self.assertRaises(qa.Failed) as caught:
+            self.answer(pane, self.shown(), 1, lambda: None if pane.keys_sent else CALL)
+        self.assertFalse(caught.exception.submitted)
+        self.assertEqual((pane.keys_sent, pane.cursor), (["Up", "Down"], 1))  # never left on Accept
+
+    def test_a_key_that_does_nothing_is_not_repeated(self):
+        pane = FakeConfirm()
+        pane.keys = lambda *names: pane.keys_sent.extend(names)
+        with self.assertRaises(qa.Failed):
+            self.answer(pane, self.shown(), 1)
+        self.assertEqual(pane.keys_sent, ["Up"])
+
+    def test_the_same_question_again_for_the_next_call(self):
+        # Two calls made together: the next one asks in the same words before the first result is written.
+        pane = FakeConfirm(then=CONFIRM)
+        sent = lambda: ("toolu_1", "toolu_2") if pane.closed else ("toolu_1",)  # noqa: E731
+        drive = qa.Driver(sleep=lambda s: None, with_call=lambda q: qa.with_call(
+            q, None if pane.closed else CALL, sent()))
+        q = self.shown()
+        after = drive.answer(pane, q, q.options[0])
+        self.assertEqual((after.server, after.options[0].answerable), ("confirmtest", False))
+
+    def test_an_answered_dialog_that_is_still_drawn_is_not_the_next_question(self):
+        # Its call has a result already, the screen is a moment behind: wait for the dialog to go.
+        pane = FakeConfirm(then=CONFIRM)
+        reads = []
+        pane.on_screen = lambda dialog: reads.append(1) if dialog.closed else None
+
+        def screen(real=pane.screen):
+            return real() if len(reads) < 3 else "● Done.\n"
+
+        pane.screen = screen
+        self.assertIsNone(self.answer(pane, self.shown(), 1, lambda: None if pane.closed else CALL))
+        self.assertEqual(len(reads), 3)
 
 
 if __name__ == "__main__":
