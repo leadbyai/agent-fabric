@@ -3296,12 +3296,32 @@ class AnswerQuestionTests(BridgeTests):
         self.bridge.TRANSCRIPT_FALLBACK = False
         self.assert_only_decline("it couldn't be matched to this question without doubt")
 
-    def test_the_agent_is_told_that_only_this_reply_is_seen(self):
+    def prompt_for(self, token=None, group=False):
         self.agent["agent_status"] = "idle"
-        self.post(self.chat("Is the queue filled?", "r-orig"))
-        prompt = self.prompts[-1][2]
+        status, body = self.post(self.chat("Is the queue filled?", "r-orig", group=group), token)
+        self.assertEqual((status, len(self.prompts)), (200, 1))
+        return self.prompts[-1][2]
+
+    def test_the_owners_own_chat_is_told_that_only_this_reply_is_seen(self):
+        prompt = self.prompt_for()
         self.assertEqual(prompt.count(self.bridge.ONLY_THIS_REPLY), 1)
         self.assertTrue(prompt.endswith("start with it. Keep the response concise."), prompt[-200:])
+
+    def test_a_group_chat_is_not_told_so(self):
+        # "Start with what they missed" would put the owner's work in front of others.
+        self.assertNotIn("The person sees only this reply", self.prompt_for(group=True))
+
+    def test_nor_is_a_route_that_is_not_listed(self):
+        self.bridge.ANSWER_ROUTES = frozenset({("Main", "w3:p1")})
+        self.assertNotIn("The person sees only this reply", self.prompt_for())
+
+    def test_nor_is_a_client_key(self):
+        import hashlib
+        web = "C" * 43
+        self.use_client_keys(f"openwebui Main/wA:p1 {hashlib.sha256(web.encode()).hexdigest()}\n")
+        prompt = self.prompt_for(token=web)
+        self.assertNotIn("The person sees only this reply", prompt)
+        self.assertTrue(prompt.endswith("Keep the response concise."), prompt[-200:])
 
     def test_a_form_is_held_as_before(self):
         from test_question_answer import CONFIRM_FORM

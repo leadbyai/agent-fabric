@@ -491,10 +491,12 @@ def not_delivered_line(title: str) -> str:
 
 
 # A person reads only the reply to their own message. A turn that another agent's message starts later has
-# no request here, so what is written in it stays on the agent's screen.
+# no request here, so what is written in it stays on the agent's screen. Said only in a chat that may answer
+# this agent's questions (the owner's own one-to-one chat): what happened in between is for nobody else.
 ONLY_THIS_REPLY = (
     "The person sees only this reply. What you write later, for example after another agent has answered you, "
-    "does not reach this chat. So don't promise to message them: finish first, or say when to ask you again. "
+    "does not reach this chat. So don't promise to message them: say what is still open and when to ask you "
+    "again. "
     "If something they should know happened since your last reply here, start with it. ")
 
 
@@ -3088,7 +3090,9 @@ class Handler(BaseHTTPRequestHandler):
                 "For this integration test, enclose your final response between "
                 "these exact lines, with no formatting around them:\n"
                 f"{begin}\n<your response>\n{end}\n"
-                f"{screenshot_instructions}{'' if self.client else ONLY_THIS_REPLY}Keep the response concise."
+                f"{screenshot_instructions}"
+                f"{ONLY_THIS_REPLY if self.answer_ctx and self.answer_ctx['eligible'] else ''}"
+                "Keep the response concise."
             )
             if not self.client_still_allowed(session, pane_id):
                 raise RuntimeError("This client key was revoked while the request waited. No prompt submitted.")
